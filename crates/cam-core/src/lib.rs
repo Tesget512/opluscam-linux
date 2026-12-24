@@ -10,7 +10,10 @@ pub mod types;
 
 pub use aaa::{AeState, AwbGains, CdafController, FocusPhase, FrameStats};
 pub use lut::Lut3d;
-pub use profile::{AnalogueGainModel, CameraProfile, DeviceProfile, DistortionModel, FocusProfile};
+pub use profile::{
+    AnalogueGainModel, CameraProfile, DeviceMeta, DeviceProfile, DistortionModel, FlashProfile,
+    FocusProfile, VideoHwProfile,
+};
 pub use raw10::{
     pack_raw10_line, rdi_bytes_per_line, unpack_raw10_frame, unpack_raw10_line, RawFrame,
 };

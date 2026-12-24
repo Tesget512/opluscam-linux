@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 /// Hardware-independent flash, continuous torch, and microscope illumination interface.
 pub trait FlashController: Send {
     fn set_mode(&mut self, mode: FlashMode, torch_ratio: f32) -> Result<(), BackendError>;
-    fn trigger_strobe(&mut self, intensity_ratio: f32, timeout_ms: u32) -> Result<(), BackendError>;
+    fn trigger_strobe(&mut self, intensity_ratio: f32, timeout_ms: u32)
+        -> Result<(), BackendError>;
     fn current_mode(&self) -> FlashMode;
 }
 

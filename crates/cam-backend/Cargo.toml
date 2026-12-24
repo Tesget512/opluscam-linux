@@ -10,6 +10,4 @@ libcamera = []
 
 [dependencies]
 cam-core = { path = "../cam-core" }
-libc = "0.2"
 thiserror.workspace = true
-tracing.workspace = true

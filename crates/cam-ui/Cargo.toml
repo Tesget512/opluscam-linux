@@ -10,7 +10,7 @@ path = "src/main.rs"
 
 [features]
 default = []
-gtk-ui = ["dep:gtk4", "dep:libadwaita"]
+gtk-ui = ["dep:gtk4", "dep:libadwaita", "dep:tracing"]
 
 [dependencies]
 cam-backend = { path = "../cam-backend" }
@@ -20,4 +20,4 @@ cam-photo = { path = "../cam-photo" }
 cam-video = { path = "../cam-video" }
 gtk4 = { version = "0.9", features = ["v4_14"], optional = true }
 libadwaita = { version = "0.7", features = ["v1_5"], optional = true }
-tracing.workspace = true
+tracing = { workspace = true, optional = true }

@@ -1,5 +1,7 @@
 use crate::{BackendError, CameraBackend, CaptureControls};
-use cam_core::{rdi_bytes_per_line, BayerOrder, CameraProfile, CameraRole, DeviceProfile, RawFrame};
+use cam_core::{
+    rdi_bytes_per_line, BayerOrder, CameraProfile, CameraRole, DeviceProfile, RawFrame,
+};
 
 /// Media controller link flag constants matching `<linux/media.h>`.
 pub const MEDIA_LNK_FL_ENABLED: u32 = 1 << 0;
