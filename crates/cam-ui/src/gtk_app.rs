@@ -6,7 +6,6 @@ use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
 use libadwaita as adw;
-use libadwaita::prelude::*;
 use std::cell::RefCell;
 use std::rc::Rc;
 
