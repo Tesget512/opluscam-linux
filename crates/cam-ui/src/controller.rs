@@ -262,6 +262,9 @@ mod tests {
         assert!(plan.encoder.is_hardware());
         let rec_frame = session.step_preview_frame().unwrap();
         assert!(rec_frame.nv12.is_some());
-        assert!(session.toggle_recording("/tmp/VID_selftest.mp4").unwrap().is_none());
+        assert!(session
+            .toggle_recording("/tmp/VID_selftest.mp4")
+            .unwrap()
+            .is_none());
     }
 }
