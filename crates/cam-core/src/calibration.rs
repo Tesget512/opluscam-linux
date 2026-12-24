@@ -650,7 +650,7 @@ mod tests {
         assert!(photo.map_channel(TONE_RANGE) >= 250);
         // Indoor linear 0.18 middle grey should render cleanly around sRGB 120..145 (not dark/grey!)
         let mid = photo.map_channel(0.18);
-        assert!(mid >= 115 && mid <= 155, "unexpected midtone sRGB={mid}");
+        assert!((115..=155).contains(&mid), "unexpected midtone sRGB={mid}");
         for pair in photo.srgb_u8.windows(2) {
             assert!(pair[1] >= pair[0]);
         }
