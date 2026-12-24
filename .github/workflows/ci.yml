@@ -42,7 +42,9 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Unit & offline replay regression tests
-        run: cargo test --workspace --all-targets
+        run: |
+          cargo test --workspace --all-targets
+          cargo run -p cam-ui -- --headless-selftest
 
       - name: Build & test GTK4 UI and Vulkan/GStreamer feature-gated crates
         run: |

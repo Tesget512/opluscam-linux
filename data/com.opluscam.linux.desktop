@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=OplusCam Linux
+GenericName=Camera
+Comment=Distro-independent mainline Linux mobile native camera (libcamera / V4L2-MC / Vulkan GPU-ISP)
+Exec=opluscam-linux
+Icon=camera-photo-symbolic
+Terminal=false
+Categories=AudioVideo;Photography;Utility;
+Keywords=Camera;Photo;Video;RAW;DNG;Microscope;Wayland;
+StartupNotify=true
+X-Purism-FormFactor=Workstation;Mobile;

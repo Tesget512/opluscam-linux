@@ -1,7 +1,7 @@
-use cam_backend::{CameraBackend, MockReplayBackend, MockSceneConfig};
-use cam_core::{CameraRole, DeviceProfile};
-use cam_isp::{process_frame_cpu, IspConfig};
-use cam_ui::{CameraUiState, APPLICATION_ID};
+use cam_backend::{MockReplayBackend, MockSceneConfig};
+use cam_core::{CameraMode, DeviceProfile, StillFormat, VideoCodec, VideoProfile};
+use cam_ui::{CameraSessionController, APPLICATION_ID};
+use cam_video::EncoderCapabilities;
 
 fn main() {
     let default_toml = include_str!("../../../configs/profiles/realme-gt2-pro-ferrari.toml");
@@ -17,28 +17,42 @@ fn main() {
     }
 
     // Headless offline replay self-test mode (runs cleanly without Wayland/display).
-    let ui = CameraUiState::from_profile(&profile);
-    let mut backend = MockReplayBackend::from_profile(&profile, MockSceneConfig::default());
-    let cam = backend
-        .select_camera(CameraRole::RearMain)
-        .expect("rear main camera available")
-        .clone();
-    backend.start_stream(64, 48).expect("mock stream starts");
-    let frame = backend.next_frame().expect("mock frame generated");
-    let out = process_frame_cpu(
-        &frame,
-        &IspConfig {
-            rotation_cw: cam.upright_rotation_cw(),
-            ..Default::default()
-        },
-    )
-    .expect("CPU reference ISP succeeds");
+    let backend = MockReplayBackend::from_profile(&profile, MockSceneConfig::default());
+    let mut session = CameraSessionController::new(
+        profile.clone(),
+        backend,
+        EncoderCapabilities::sm8450_iris_vpu20(),
+    );
+    session.select_mode(CameraMode::Night).expect("night mode");
+    session.ui_mut().pro.still_format = StillFormat::RawPlusJpeg;
+    session.start_preview(64, 48).expect("mock stream starts");
+    let preview = session.step_preview_frame().expect("preview succeeds");
+    let still = session.capture_still(4).expect("night capture succeeds");
+
+    session.select_mode(CameraMode::Video).expect("video mode");
+    session.ui_mut().video_profile = VideoProfile {
+        width: 48,
+        height: 64,
+        fps: 30,
+        bitrate_bps: 8_000_000,
+        codec: VideoCodec::H264,
+    };
+    session.start_preview(64, 48).expect("video preview starts");
+    let plan = session
+        .toggle_recording("/tmp/VID_selftest.mp4")
+        .expect("video session plan succeeds")
+        .expect("recording active");
+    let _ = session.step_preview_frame().expect("NV12 video frame ok");
+
     println!(
-        "{APPLICATION_ID}: headless self-test OK (device={}, focal={}, frame={}x{}, luma={:.3})",
+        "{APPLICATION_ID}: headless self-test OK (device={}, preview={}x{}, luma={:.3}, merged={}, jpeg={}B, dng={}B, video_enc={})",
         profile.device.codename,
-        ui.focal.label(),
-        out.width,
-        out.height,
-        out.stats.mean_luma
+        preview.width,
+        preview.height,
+        preview.stats.mean_luma,
+        still.frames_merged,
+        still.jpeg_bytes.as_ref().map_or(0, Vec::len),
+        still.dng_bytes.as_ref().map_or(0, Vec::len),
+        plan.encoder.gst_element()
     );
 }
