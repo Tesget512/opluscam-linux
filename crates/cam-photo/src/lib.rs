@@ -114,8 +114,8 @@ mod tests {
         assert_eq!(summary.orientation, 6); // 90 CW
         assert_eq!(summary.cfa_pattern, [0, 1, 1, 2]); // IMX766 RGGB
         assert_eq!(summary.dng_version, [1, 4, 0, 0]);
-        assert_eq!(summary.black_level, 64);
-        assert_eq!(summary.white_level, 1023);
+        assert_eq!(summary.black_level, cam.black_level as u32);
+        assert_eq!(summary.white_level, cam.white_level as u32);
         assert_eq!(summary.strip_byte_count, 64 * 48 * 2);
     }
 }
