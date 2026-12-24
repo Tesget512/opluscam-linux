@@ -1,14 +1,23 @@
 //! Core domain types, MIPI RAW10 codecs, declarative device profiles,
-//! 3D `.cube` LUT parsing, and 3A (AE/AWB/CDAF) algorithms shared across
-//! `com.opluscam.linux`.
+//! per-sensor color calibration & tone curves, 3D `.cube` LUT parsing,
+//! and 3A (AE/AWB/CAF) algorithms shared across `com.opluscam.linux`.
 
 pub mod aaa;
+pub mod calibration;
 pub mod lut;
 pub mod profile;
 pub mod raw10;
 pub mod types;
 
-pub use aaa::{AeState, AwbGains, CdafController, FocusPhase, FrameStats};
+pub use aaa::{
+    AeState, AwbController, AwbGains, CdafController, FocusPhase, FrameStats, MAX_DIGITAL_GAIN,
+    STAT_ZONES_TOTAL, STAT_ZONES_X, STAT_ZONES_Y,
+};
+pub use calibration::{
+    apply_color_look, lift_digital, linear_to_srgb, reconstruct_clipped_rgb, CcmEntry, LocusPoint,
+    SensorCalibration, ShadingTable, ToneCurveLut, LSC_COLS, LSC_NODES, LSC_ROWS, TONE_BIT_BASE,
+    TONE_BIT_SHIFT, TONE_LUT_LEN, TONE_RANGE,
+};
 pub use lut::Lut3d;
 pub use profile::{
     AnalogueGainModel, CameraProfile, DeviceMeta, DeviceProfile, DistortionModel, FlashProfile,

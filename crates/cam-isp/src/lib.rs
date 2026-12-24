@@ -6,7 +6,7 @@ pub mod shaders;
 #[cfg(feature = "vulkan")]
 pub mod vulkan;
 
-use cam_core::{AwbGains, ColorFilter, DistortionModel, FrameStats, Lut3d, RawFrame};
+use cam_core::{AwbGains, ColorFilter, DistortionModel, FrameStats, Lut3d, RawFrame, LSC_NODES};
 use thiserror::Error;
 
 /// Standard DRM fourcc / modifier constants for DMA-BUF negotiation.
@@ -34,12 +34,20 @@ pub struct LensShadingGrid {
 impl Default for LensShadingGrid {
     fn default() -> Self {
         Self {
-            rgb_gains: vec![[1.0, 1.0, 1.0]; 17 * 13],
+            rgb_gains: vec![[1.0, 1.0, 1.0]; LSC_NODES],
         }
     }
 }
 
 impl LensShadingGrid {
+    pub fn from_nodes(nodes: Vec<[f32; 3]>) -> Self {
+        if nodes.len() == LSC_NODES {
+            Self { rgb_gains: nodes }
+        } else {
+            Self::default()
+        }
+    }
+
     pub fn sample(&self, u: f32, v: f32, attenuation: f32) -> [f32; 3] {
         let gx = (u * 16.0).clamp(0.0, 16.0);
         let gy = (v * 12.0).clamp(0.0, 12.0);
@@ -79,6 +87,14 @@ pub struct IspConfig {
     pub ccm: [[f32; 3]; 3],
     pub lsc: LensShadingGrid,
     pub lsc_attenuation: f32,
+    /// Nonlinear shadow-lifting digital gain (`1.0 ..= 8.0`) applied after sensor gain.
+    pub digital_gain: f32,
+    /// Selects Rec.709 video tone curve & video-tuned micro-sharpening when true.
+    pub is_video_pipeline: bool,
+    /// Real-time EIS translational stabilization offset in normalized sensor UV (`[-0.06, 0.06]`).
+    pub eis_offset: (f32, f32),
+    /// Edge-aware micro-sharpening strength (`0.0 ..= 0.8`).
+    pub sharpen_strength: f32,
     pub rotation_cw: u32,
     pub mirror_x: bool,
     pub digital_zoom: f32,
@@ -101,9 +117,17 @@ impl Default for IspConfig {
     fn default() -> Self {
         Self {
             wb_gains: AwbGains::default(),
-            ccm: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            ccm: [
+                [1.56, -0.51, -0.05],
+                [-0.16, 1.33, -0.17],
+                [0.01, -0.55, 1.54],
+            ],
             lsc: LensShadingGrid::default(),
             lsc_attenuation: 1.0,
+            digital_gain: 1.0,
+            is_video_pipeline: false,
+            eis_offset: (0.0, 0.0),
+            sharpen_strength: 0.30,
             rotation_cw: 0,
             mirror_x: false,
             digital_zoom: 1.0,

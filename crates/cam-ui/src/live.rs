@@ -3,12 +3,14 @@
 
 use cam_backend::{CameraBackend, CaptureControls, V4l2McBackend};
 use cam_core::{
-    AeState, AwbGains, CameraMode, CameraRole, CdafController, ColorFilter, DeviceProfile,
-    FlashMode, RawFrame, StillFormat, VideoCodec, VideoProfile,
+    AeState, AspectRatio, AwbController, CameraMode, CameraRole, CdafController, ColorFilter,
+    DeviceProfile, FlashMode, RawFrame, SensorCalibration, StillFormat, VideoCodec, VideoProfile,
 };
-use cam_isp::{process_preview_cpu, process_preview_exact, IspConfig, IspError, IspOutput};
+use cam_isp::{
+    process_preview_cpu, process_preview_exact, IspConfig, IspError, IspOutput, LensShadingGrid,
+};
 use cam_photo::capture::encode_rgba8_to_jpeg;
-use cam_photo::{BurstMergeConfig, CaptureRequest, StillCapturePipeline};
+use cam_photo::{CaptureRequest, StillCapturePipeline};
 use cam_video::{probe_ffmpeg_encoders, LiveVideoOptions, LiveVideoRecorder};
 use std::fs;
 use std::path::Path;
@@ -92,6 +94,32 @@ impl PreviewIspEngine {
                 c.nv12_height_align = 2;
                 let out = process_preview_exact(raw, &c, dst_w, dst_h)?;
                 Ok(out.nv12.map(|n| n.data).unwrap_or_default())
+            }
+        }
+    }
+
+    /// Single-upload dual-dispatch GPU pass producing BOTH viewfinder RGBA8 + 3A stats
+    /// AND tight BT.709 NV12 video frame without re-uploading 16 MiB RAW10.
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_preview_and_nv12(
+        &mut self,
+        raw: &RawFrame,
+        preview_cfg: &IspConfig,
+        pw: u32,
+        ph: u32,
+        video_cfg: &IspConfig,
+        vw: u32,
+        vh: u32,
+    ) -> Result<(IspOutput, Vec<u8>), IspError> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(v) => {
+                v.process_preview_and_nv12(raw, preview_cfg, pw, ph, video_cfg, vw, vh)
+            }
+            Self::Cpu => {
+                let out = process_preview_exact(raw, preview_cfg, pw, ph)?;
+                let nv12 = self.process_nv12_exact(raw, video_cfg, vw, vh)?;
+                Ok((out, nv12))
             }
         }
     }
@@ -186,7 +214,8 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
         };
 
         let mut ae = AeState::new(cam.analogue_gain.max_gain);
-        let mut wb = AwbGains::default();
+        let cal = SensorCalibration::load_or_default(&cam.sensor_entity);
+        let mut awb = AwbController::new(cal);
         let mut cdaf = cam.focus.clone().map(CdafController::new);
         let mut focus_pos = cdaf.as_mut().map(|af| af.trigger());
 
@@ -204,7 +233,7 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
             .start_stream(cam.default_width, cam.default_height)
             .map_err(|e| format!("start_stream {:?}: {e}", role))?;
 
-        let warmup_frames = 10usize;
+        let warmup_frames = 14usize;
         let mut last_raw: Option<RawFrame> = None;
         let mut last_out = None;
         let t0 = Instant::now();
@@ -215,8 +244,12 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
                 .next_frame()
                 .map_err(|e| format!("next_frame {:?}: {e}", role))?;
             let t_isp = Instant::now();
+            let lsc_nodes = awb.calibration.shading_at(awb.shown_ct, ae.digital_gain);
             let cfg = IspConfig {
-                wb_gains: wb,
+                wb_gains: awb.gains,
+                ccm: awb.ccm,
+                lsc: LensShadingGrid::from_nodes(lsc_nodes),
+                digital_gain: ae.digital_gain,
                 rotation_cw: cam.upright_rotation_cw(),
                 mirror_x: cam.mirror_preview,
                 undistort: cam.distortion.clone(),
@@ -228,12 +261,7 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
             isp_total += t_isp.elapsed();
 
             let (next_exp, next_gain) = ae.update(&out.stats, 0.0);
-            let est = AwbGains::from_stats(&out.stats);
-            wb = AwbGains {
-                r: wb.r * 0.7 + est.r * 0.3,
-                g: 1.0,
-                b: wb.b * 0.7 + est.b * 0.3,
-            };
+            awb.update(&out.stats, false);
             if let Some(af) = cdaf.as_mut() {
                 if let Some(next_pos) = af.step_frame(out.stats.sharpness) {
                     focus_pos = Some(next_pos);
@@ -253,11 +281,12 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
         let elapsed = t0.elapsed().as_secs_f64();
         let fps = warmup_frames as f64 / elapsed.max(1e-6);
         let avg_isp_ms = isp_total.as_secs_f64() * 1000.0 / warmup_frames as f64;
+        let wb = awb.gains;
 
         if let (Some(raw), Some(out)) = (last_raw, last_out) {
             let af_state = cdaf.as_ref().map(|a| a.phase());
             println!(
-                "  OK: raw={}x{} stride={} preview={}x{} | {:.1} fps (avg_isp={:.2}ms) | luma={:.3} wb=({:.2},{:.2}) exp={}us gain={:.2}x focus={:?} af={:?}",
+                "  OK: raw={}x{} stride={} preview={}x{} | {:.1} fps (avg_isp={:.2}ms) | luma={:.3} dig={:.2}x ct={:.0}K wb=({:.2},{:.2}) exp={}us gain={:.2}x focus={:?} af={:?}",
                 raw.width,
                 raw.height,
                 raw.stride,
@@ -266,6 +295,8 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
                 fps,
                 avg_isp_ms,
                 out.stats.mean_luma,
+                ae.digital_gain,
+                awb.shown_ct,
                 wb.r,
                 wb.b,
                 raw.exposure_us,
@@ -274,21 +305,26 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
                 af_state
             );
 
-            // Export Adobe DNG 1.4+ RAW
-            let req = CaptureRequest {
-                device_name: profile.device.name.clone(),
-                mode: CameraMode::Pro,
-                format: StillFormat::DngRaw,
-                jpeg_quality: 92,
-                isp_config: IspConfig {
-                    wb_gains: wb,
-                    rotation_cw: cam.upright_rotation_cw(),
-                    mirror_x: cam.mirror_preview,
-                    undistort: cam.distortion.clone(),
-                    ..IspConfig::default()
-                },
-                burst_config: BurstMergeConfig::default(),
+            // Export computational-photography full-res JPEG + Adobe DNG 1.4+ RAW
+            let lsc_nodes = awb.calibration.shading_at(awb.shown_ct, ae.digital_gain);
+            let still_cfg = IspConfig {
+                wb_gains: wb,
+                ccm: awb.ccm,
+                lsc: LensShadingGrid::from_nodes(lsc_nodes),
+                digital_gain: ae.digital_gain,
+                rotation_cw: cam.upright_rotation_cw(),
+                mirror_x: cam.mirror_preview,
+                undistort: cam.distortion.clone(),
+                ..IspConfig::default()
             };
+            let req = CaptureRequest::standard(
+                profile.device.name.clone(),
+                CameraMode::Photo,
+                StillFormat::RawPlusJpeg,
+                AspectRatio::Ratio4x3,
+                still_cfg.clone(),
+            );
+            let t_cap = Instant::now();
             let artifact = StillCapturePipeline::execute(&cam, std::slice::from_ref(&raw), &req)
                 .map_err(|e| format!("capture pipeline {:?}: {e}", role))?;
             if let Some(dng_bytes) = artifact.dng_bytes {
@@ -301,30 +337,19 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
                     dng_bytes.len()
                 );
             }
-
-            // Export rectilinear high-res JPEG
-            let hi_cfg = IspConfig {
-                wb_gains: wb,
-                rotation_cw: cam.upright_rotation_cw(),
-                mirror_x: cam.mirror_preview,
-                undistort: cam.distortion.clone(),
-                ..IspConfig::default()
-            };
-            let hi_out = isp
-                .process_preview(&raw, &hi_cfg, 2048)
-                .map_err(|e| format!("hi-res preview {:?}: {e}", role))?;
-            let jpg_bytes = encode_rgba8_to_jpeg(&hi_out.rgba8, hi_out.width, hi_out.height, 92)
-                .map_err(|e| format!("encode jpeg {:?}: {e}", role))?;
-            let jpg_path = out_dir.join(format!("{}.jpg", cam.id));
-            fs::write(&jpg_path, &jpg_bytes)
-                .map_err(|e| format!("write {}: {e}", jpg_path.display()))?;
-            println!(
-                "  Saved JPEG: {} ({}x{}, {} B)",
-                jpg_path.display(),
-                hi_out.width,
-                hi_out.height,
-                jpg_bytes.len()
-            );
+            if let Some(jpg_bytes) = artifact.jpeg_bytes {
+                let jpg_path = out_dir.join(format!("{}.jpg", cam.id));
+                fs::write(&jpg_path, &jpg_bytes)
+                    .map_err(|e| format!("write {}: {e}", jpg_path.display()))?;
+                println!(
+                    "  Saved Computational JPEG: {} ({}x{}, {} B, {:.2}s)",
+                    jpg_path.display(),
+                    artifact.width,
+                    artifact.height,
+                    jpg_bytes.len(),
+                    t_cap.elapsed().as_secs_f32()
+                );
+            }
 
             // For RearUltrawide: also export unwarped 150-deg & circular Fisheye JPEGs for comparison.
             if role == CameraRole::RearUltrawide {
@@ -411,8 +436,13 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
                     };
                     let mut rec = LiveVideoRecorder::start_with_options(&mp4_path, &opts)
                         .map_err(|e| format!("start video {fname}: {e}"))?;
+                    let lsc_nodes = awb.calibration.shading_at(awb.shown_ct, ae.digital_gain);
                     let vcfg = IspConfig {
                         wb_gains: wb,
+                        ccm: awb.ccm,
+                        lsc: LensShadingGrid::from_nodes(lsc_nodes),
+                        digital_gain: ae.digital_gain,
+                        is_video_pipeline: true,
                         rotation_cw: 0,
                         color_filter: ColorFilter::Original,
                         ..IspConfig::default()

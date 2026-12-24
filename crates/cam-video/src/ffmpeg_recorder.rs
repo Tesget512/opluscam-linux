@@ -1,7 +1,7 @@
 //! Live video recording runner backed by `ffmpeg` V4L2 M2M hardware encoding
-//! (`hevc_v4l2m2m` / `h264_v4l2m2m` on Qualcomm Iris VPU20 `/dev/video4`), with
+//! (`hevc_v4l2m2m` / `h264_v4l2m2m` on Qualcomm Iris VPU20 `/dev/video1`), with
 //! automatic `libx264` fallback, MP4 display rotation metadata (portrait/landscape),
-//! PipeWire audio capture, and fast non-blocking background NV12 encoding.
+//! PipeWire/PulseAudio microphone discovery, and zero-copy-ownership background NV12 piping.
 
 use crate::VideoError;
 use cam_core::VideoCodec;
@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, SyncSender};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 /// Available `ffmpeg` encoder selection discovered on the host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,6 +85,7 @@ pub struct RecordingSummary {
     pub encoder: FfmpegEncoder,
     pub frames_written: u64,
     pub bytes_on_disk: u64,
+    pub audio_recorded: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -95,8 +97,6 @@ pub struct LiveVideoOptions {
     pub codec: VideoCodec,
     pub with_audio: bool,
     /// Display rotation metadata stamped in MP4 `tkhd` (`0`, `90`, `180`, or `270`).
-    /// Allows encoding standard 128-aligned 16:9 landscape frames (`1280x720`,
-    /// `1920x1080`, `3840x2160`) on Iris VPU20 while playing upright on phones.
     pub rotation_deg: u32,
 }
 
@@ -158,6 +158,29 @@ fn pulse_socket_available() -> bool {
     false
 }
 
+/// Discovers the real hardware microphone source in PipeWire/PulseAudio
+/// (preferring `alsa_input.*` over speaker `.monitor` loopbacks).
+fn detect_pulse_mic_source() -> String {
+    if let Ok(out) = Command::new("pactl")
+        .args(["list", "short", "sources"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            let mut cols = line.split_whitespace();
+            let _idx = cols.next();
+            if let Some(name) = cols.next() {
+                if name.starts_with("alsa_input.") && !name.ends_with(".monitor") {
+                    return name.to_string();
+                }
+            }
+        }
+    }
+    "default".to_string()
+}
+
 /// Active live video recording process ingesting NV12 or RGBA8 frames via a
 /// dedicated background worker thread so encoding never stalls camera capture.
 pub struct LiveVideoRecorder {
@@ -169,11 +192,11 @@ pub struct LiveVideoRecorder {
     width: u32,
     height: u32,
     fps: u32,
+    audio_recorded: bool,
     frames_submitted: u64,
 }
 
 impl LiveVideoRecorder {
-    /// Convenience constructor keeping full compatibility with earlier callers.
     pub fn start(
         output_path: impl AsRef<Path>,
         width: u32,
@@ -202,8 +225,6 @@ impl LiveVideoRecorder {
         opts: &LiveVideoOptions,
     ) -> Result<Self, VideoError> {
         let mut encoder = select_ffmpeg_encoder(opts.codec)?;
-        // Qualcomm Iris VPU20 V4L2 M2M requires 128-byte width alignment on tight NV12 pipe;
-        // standard 16:9 tiers (1280x720, 1920x1080, 2560x1088, 3840x2160) all satisfy this.
         if encoder.is_hardware()
             && !opts.width.is_multiple_of(128)
             && probe_ffmpeg_encoders().contains(&FfmpegEncoder::LibX264)
@@ -237,23 +258,19 @@ impl LiveVideoRecorder {
         )
     }
 
-    pub fn start_with_encoder_options(
-        output_path: impl AsRef<Path>,
+    fn spawn_ffmpeg(
+        path: &Path,
         opts: &LiveVideoOptions,
         encoder: FfmpegEncoder,
-    ) -> Result<Self, VideoError> {
+        use_audio: bool,
+    ) -> Result<Child, VideoError> {
         let width = opts.width;
         let height = opts.height;
-        if width < 96 || height < 96 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
-            return Err(VideoError::InvalidProfile(format!(
-                "invalid live recording geometry {width}x{height} (must be even and >=96)"
-            )));
-        }
-        let path = output_path.as_ref().to_path_buf();
         let size_arg = format!("{width}x{height}");
-        let fps_arg = opts.fps.clamp(10, 60).to_string();
+        let fps = opts.fps.clamp(10, 60);
+        let fps_arg = fps.to_string();
+        let gop_arg = fps.to_string();
         let bitrate_arg = format!("{}k", (opts.bitrate_bps / 1000).clamp(1000, 80_000));
-        let use_audio = opts.with_audio && pulse_socket_available();
 
         let mut cmd = Command::new("ffmpeg");
         cmd.args([
@@ -274,13 +291,18 @@ impl LiveVideoRecorder {
             "pipe:0",
         ]);
         if use_audio {
-            cmd.args(["-thread_queue_size", "512", "-f", "pulse", "-i", "default"]);
+            // NOTE: Do NOT pass `-thread_queue_size` before `-f pulse` on FFmpeg 9.x
+            // (FFmpeg 9.1 rejects it with exit 234 on PulseAudio input URLs).
+            let mic_src = detect_pulse_mic_source();
+            cmd.args(["-f", "pulse", "-ac", "2", "-ar", "48000", "-i", &mic_src]);
         }
         cmd.args([
             "-c:v",
             encoder.as_ffmpeg_name(),
             "-b:v",
             &bitrate_arg,
+            "-g",
+            &gop_arg,
             "-pix_fmt",
             "nv12",
         ]);
@@ -295,8 +317,6 @@ impl LiveVideoRecorder {
             let rot_arg = format!("rotate={rot}");
             cmd.args(["-metadata:s:v:0", &rot_arg]);
         }
-        // Avoid `+empty_moov` with V4L2 M2M encoders: their initial extradata packet
-        // breaks AVCC/HVCC sample conversion when the moov box is written empty.
         let movflags = if encoder.is_hardware() {
             "+faststart"
         } else {
@@ -307,15 +327,48 @@ impl LiveVideoRecorder {
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| VideoError::GStreamer(format!("failed to spawn ffmpeg: {e}")))?;
+        cmd.spawn()
+            .map_err(|e| VideoError::GStreamer(format!("failed to spawn ffmpeg: {e}")))
+    }
+
+    pub fn start_with_encoder_options(
+        output_path: impl AsRef<Path>,
+        opts: &LiveVideoOptions,
+        encoder: FfmpegEncoder,
+    ) -> Result<Self, VideoError> {
+        let width = opts.width;
+        let height = opts.height;
+        if width < 96 || height < 96 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+            return Err(VideoError::InvalidProfile(format!(
+                "invalid live recording geometry {width}x{height} (must be even and >=96)"
+            )));
+        }
+        let path = output_path.as_ref().to_path_buf();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+
+        let want_audio = opts.with_audio && pulse_socket_available();
+        let mut audio_recorded = want_audio;
+        let mut child = Self::spawn_ffmpeg(&path, opts, encoder, want_audio)?;
+
+        // Quick 80ms health check: if PulseAudio input fails immediately on a system
+        // without a working mic, cleanly fall back to video-only instead of silently failing.
+        if want_audio {
+            thread::sleep(Duration::from_millis(80));
+            if let Ok(Some(_early_exit)) = child.try_wait() {
+                let _ = child.wait_with_output();
+                audio_recorded = false;
+                child = Self::spawn_ffmpeg(&path, opts, encoder, false)?;
+            }
+        }
+
         let mut stdin: ChildStdin = child
             .stdin
             .take()
             .ok_or_else(|| VideoError::GStreamer("ffmpeg stdin unavailable".into()))?;
 
-        let (tx, rx) = mpsc::sync_channel::<PipeMsg>(3);
+        let (tx, rx) = mpsc::sync_channel::<PipeMsg>(4);
         let writer_handle = thread::spawn(move || -> Result<u64, String> {
             let mut written = 0u64;
             let mut scratch = Vec::new();
@@ -348,12 +401,17 @@ impl LiveVideoRecorder {
             width,
             height,
             fps: opts.fps.clamp(10, 60),
+            audio_recorded,
             frames_submitted: 0,
         })
     }
 
     pub fn encoder(&self) -> FfmpegEncoder {
         self.encoder
+    }
+
+    pub fn audio_recorded(&self) -> bool {
+        self.audio_recorded
     }
 
     pub fn frames_written(&self) -> u64 {
@@ -368,8 +426,9 @@ impl LiveVideoRecorder {
         self.fps
     }
 
-    /// Writes one tight NV12 frame (`width * height * 3 / 2` bytes).
-    pub fn push_nv12(&mut self, nv12_tight: &[u8]) -> Result<(), VideoError> {
+    /// Moves an already-owned tight NV12 buffer (`width * height * 3 / 2` bytes)
+    /// into the encoder worker with zero extra CPU copy.
+    pub fn push_nv12_owned(&mut self, nv12_tight: Vec<u8>) -> Result<(), VideoError> {
         let expected = (self.width as usize) * (self.height as usize) * 3 / 2;
         if nv12_tight.len() != expected {
             return Err(VideoError::Nv12Contract(format!(
@@ -384,10 +443,15 @@ impl LiveVideoRecorder {
                 "recorder stdin already closed".into(),
             ));
         };
-        tx.send(PipeMsg::Nv12(nv12_tight.to_vec()))
+        tx.send(PipeMsg::Nv12(nv12_tight))
             .map_err(|_| VideoError::GStreamer("encoder thread terminated".into()))?;
         self.frames_submitted += 1;
         Ok(())
+    }
+
+    /// Writes one tight NV12 frame slice (`width * height * 3 / 2` bytes).
+    pub fn push_nv12(&mut self, nv12_tight: &[u8]) -> Result<(), VideoError> {
+        self.push_nv12_owned(nv12_tight.to_vec())
     }
 
     /// Queues one RGBA8 frame (`width * height * 4` bytes) for off-thread fast
@@ -446,6 +510,7 @@ impl LiveVideoRecorder {
             encoder: self.encoder,
             frames_written: writer_res.unwrap_or(self.frames_submitted),
             bytes_on_disk,
+            audio_recorded: self.audio_recorded,
         })
     }
 }

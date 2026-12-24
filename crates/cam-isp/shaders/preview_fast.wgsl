@@ -1,9 +1,12 @@
-// Single-pass real-time viewfinder & video GPU-ISP compute shader.
-// Reads packed MIPI RAW10 directly at aspect-preserving upright coordinates
-// (rotation, mirror, digital zoom, factory-calibrated 150-deg Kannala-Brandt
-// equidistant -> rectilinear undistortion, circular fisheye mask), debayers
-// 2x2 quad, applies 17x13 LSC, AWB, 3x3 CCM, filmic tone + sRGB, Realme UI
-// color filters, focus peaking, zebra highlights, and accumulates AE/AWB/CDAF stats.
+// Real-time smartphone-grade GPU-ISP viewfinder compute shader.
+// Pipeline:
+//   Packed MIPI RAW10 -> 17x13 LSC -> AWB -> 3-stage nonlinear digital-gain
+//   shadow lift (up to +3 EV without blowing out highlights) -> clipped-light
+//   highlight rolloff -> CCT-interpolated 3x3 CCM*Look -> 14-point smartphone
+//   filmic Tone LUT (separate Photo Vivid vs. Video Rec.709 curves) ->
+//   edge-aware micro-sharpening -> Realme UI filters + Focus Peaking/Zebra.
+// Also gathers 256-bin raw highlight histogram, 16x12 Planckian AWB zone RGB,
+// post-lift mean luminance, and exposure-normalized CDAF ROI sharpness.
 
 struct PreviewUniforms {
     src_width: u32,
@@ -15,7 +18,7 @@ struct PreviewUniforms {
     rotation_cw: u32,
     mirror_x: u32,
     undistort_mode: u32, // 0=off, 1=Kannala-Brandt rectilinear, 2=circular fisheye mask
-    flags: u32,          // bit0=focus_peaking, bit1=zebra
+    flags: u32,          // bit0=focus_peaking, bit1=zebra, bit2=video_pipeline
     color_filter: u32,   // ColorFilter::shader_index()
     _pad0: u32,
     black_level: f32,
@@ -24,28 +27,40 @@ struct PreviewUniforms {
     lsc_attenuation: f32,
     dist_fx_fy_cx_cy: vec4<f32>,
     dist_cal_frect_k1: vec4<f32>,
-    dist_k2_af_roi: vec4<f32>,
-    wb_gains: vec4<f32>,
-    ccm_row0: vec4<f32>,
-    ccm_row1: vec4<f32>,
-    ccm_row2: vec4<f32>,
+    dist_k2_af_roi: vec4<f32>, // [k2, af_u, af_v, digital_gain]
+    wb_gains: vec4<f32>,       // [wb_r, wb_g, wb_b, sharpen_strength]
+    ccm_row0: vec4<f32>,       // [m00, m01, m02, eis_u]
+    ccm_row1: vec4<f32>,       // [m10, m11, m12, eis_v]
+    ccm_row2: vec4<f32>,       // [m20, m21, m22, white_level]
 }
 
 struct PreviewStats {
     histogram: array<atomic<u32>, 256>,
+    // 16x12 zones, 4 u32s per zone: [sum_r_q14, sum_g_q14, sum_b_q14, count]
+    zones: array<atomic<u32>, 768>,
     sum_r: atomic<u32>,
     sum_g: atomic<u32>,
     sum_b: atomic<u32>,
+    sum_luma_post: atomic<u32>,
     sample_count: atomic<u32>,
     clipped_count: atomic<u32>,
     sharpness_accum: atomic<u32>,
+    sharpness_luma: atomic<u32>,
 }
+
+const ZONES_X: u32 = 16u;
+const ZONES_Y: u32 = 12u;
+const TONE_RANGE: f32 = 4.0;
+const TONE_BIT_BASE: u32 = 0x39000000u;
+const TONE_BIT_SHIFT: u32 = 16u;
+const CLIP_RAMP: f32 = 120.0;
 
 @group(0) @binding(0) var<uniform> params: PreviewUniforms;
 @group(0) @binding(1) var<storage, read> raw_bytes: array<u32>;
 @group(0) @binding(2) var<storage, read> lsc_grid: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read_write> out_rgba8: array<u32>;
 @group(0) @binding(4) var<storage, read_write> stats: PreviewStats;
+@group(0) @binding(5) var<storage, read> tone_lut: array<u32>;
 
 fn read_u8(byte_offset: u32) -> u32 {
     let word = raw_bytes[byte_offset >> 2u];
@@ -53,7 +68,7 @@ fn read_u8(byte_offset: u32) -> u32 {
     return (word >> shift) & 0xffu;
 }
 
-fn read_raw10(x: u32, y: u32) -> f32 {
+fn read_raw10_dn(x: u32, y: u32) -> f32 {
     let cx = min(x, params.src_width - 1u);
     let cy = min(y, params.src_height - 1u);
     let group = cx >> 2u;
@@ -62,8 +77,7 @@ fn read_raw10(x: u32, y: u32) -> f32 {
     let msb = read_u8(base + lane);
     let lsb_byte = read_u8(base + 4u);
     let lsb = (lsb_byte >> (lane * 2u)) & 3u;
-    let dn = f32((msb << 2u) | lsb);
-    return max(0.0, (dn - params.black_level) * params.inv_white_span);
+    return f32((msb << 2u) | lsb);
 }
 
 fn sample_lsc(u: f32, v: f32) -> vec3<f32> {
@@ -84,29 +98,44 @@ fn sample_lsc(u: f32, v: f32) -> vec3<f32> {
     return mix(vec3<f32>(1.0), raw_gain, params.lsc_attenuation);
 }
 
-fn sample_bayer_quad(x: u32, y: u32) -> vec3<f32> {
+fn sample_bayer_quad_dn(x: u32, y: u32) -> vec4<f32> {
     let bx = min(x & 0xfffffffeu, max(params.src_width, 2u) - 2u);
     let by = min(y & 0xfffffffeu, max(params.src_height, 2u) - 2u);
-    let p00 = read_raw10(bx, by);
-    let p10 = read_raw10(bx + 1u, by);
-    let p01 = read_raw10(bx, by + 1u);
-    let p11 = read_raw10(bx + 1u, by + 1u);
+    let p00 = read_raw10_dn(bx, by);
+    let p10 = read_raw10_dn(bx + 1u, by);
+    let p01 = read_raw10_dn(bx, by + 1u);
+    let p11 = read_raw10_dn(bx + 1u, by + 1u);
 
     if (params.bayer_order == 0u) {
-        return vec3<f32>(p00, 0.5 * (p10 + p01), p11);
+        return vec4<f32>(p00, p10, p01, p11); // R, G1, G2, B
     } else if (params.bayer_order == 1u) {
-        return vec3<f32>(p10, 0.5 * (p00 + p11), p01);
+        return vec4<f32>(p10, p00, p11, p01);
     } else if (params.bayer_order == 2u) {
-        return vec3<f32>(p01, 0.5 * (p00 + p11), p10);
+        return vec4<f32>(p01, p00, p11, p10);
     } else {
-        return vec3<f32>(p11, 0.5 * (p10 + p01), p00);
+        return vec4<f32>(p11, p10, p01, p00);
     }
 }
 
-fn filmic_srgb(x: vec3<f32>) -> vec3<f32> {
-    let v = max(x, vec3<f32>(0.0));
-    let mapped = (v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14);
-    return pow(clamp(mapped, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
+fn lift_rgb(v: vec3<f32>, digital: f32) -> vec3<f32> {
+    let p = max(v, vec3<f32>(0.0));
+    return (p * digital) / (vec3<f32>(1.0) + (digital - 1.0) * p);
+}
+
+fn tone_lookup_f(v: f32) -> f32 {
+    if !(v > 0.0) {
+        return f32(tone_lut[0u]) / 255.0;
+    }
+    let bits = bitcast<u32>(min(v, TONE_RANGE));
+    if (bits <= TONE_BIT_BASE) {
+        return f32(tone_lut[0u]) / 255.0;
+    }
+    let idx = min((bits - TONE_BIT_BASE) >> TONE_BIT_SHIFT, 1920u);
+    return f32(tone_lut[idx]) / 255.0;
+}
+
+fn apply_tone_lut(rgb: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(tone_lookup_f(rgb.r), tone_lookup_f(rgb.g), tone_lookup_f(rgb.b));
 }
 
 fn apply_color_filter(rgb_in: vec3<f32>, du_orig: f32, dv_orig: f32) -> vec3<f32> {
@@ -116,34 +145,27 @@ fn apply_color_filter(rgb_in: vec3<f32>, du_orig: f32, dv_orig: f32) -> vec3<f32
     }
     let luma = dot(rgb_in, vec3<f32>(0.2126, 0.7152, 0.0722));
     if (f == 1u) {
-        // AI Vivid: punchy saturation & subtle S-curve contrast
-        let sat = mix(vec3<f32>(luma), rgb_in, 1.22);
+        let sat = mix(vec3<f32>(luma), rgb_in, 1.24);
         return clamp((sat - 0.5) * 1.08 + 0.5, vec3<f32>(0.0), vec3<f32>(1.0));
     } else if (f == 2u) {
-        // Street Film: warm highlights, deep shadows, subtle lens vignette
         let c = clamp((rgb_in - 0.5) * 1.14 + 0.5, vec3<f32>(0.0), vec3<f32>(1.0));
         let warm = vec3<f32>(c.r * 1.05, c.g * 1.01, c.b * 0.92 + 0.02);
         let d2 = dot(vec2<f32>(du_orig - 0.5, dv_orig - 0.5), vec2<f32>(du_orig - 0.5, dv_orig - 0.5));
         let vig = clamp(1.0 - d2 * 0.65, 0.72, 1.0);
         return clamp(warm * vig, vec3<f32>(0.0), vec3<f32>(1.0));
     } else if (f == 3u) {
-        // High-Contrast Street B&W
         let bw = clamp((luma - 0.48) * 1.42 + 0.5, 0.0, 1.0);
         return vec3<f32>(bw, bw, bw);
     } else if (f == 4u) {
-        // Microscope Cool Blue
         let c = clamp((rgb_in - 0.5) * 1.18 + 0.5, vec3<f32>(0.0), vec3<f32>(1.0));
         return clamp(vec3<f32>(c.r * 0.85, c.g * 0.98, c.b * 1.20), vec3<f32>(0.0), vec3<f32>(1.0));
     } else if (f == 5u) {
-        // Microscope Warm Gold
         let c = clamp((rgb_in - 0.5) * 1.18 + 0.5, vec3<f32>(0.0), vec3<f32>(1.0));
         return clamp(vec3<f32>(c.r * 1.18, c.g * 1.04, c.b * 0.78), vec3<f32>(0.0), vec3<f32>(1.0));
     } else if (f == 6u) {
-        // Microscope High Contrast
         let c = clamp((rgb_in - 0.5) * 1.38 + 0.5, vec3<f32>(0.0), vec3<f32>(1.0));
         return mix(vec3<f32>(luma), c, 1.25);
     } else {
-        // Portrait Soft Vignette
         let warm = vec3<f32>(rgb_in.r * 1.03, rgb_in.g * 1.01, rgb_in.b * 0.97);
         let d2 = dot(vec2<f32>(du_orig - 0.5, dv_orig - 0.5), vec2<f32>(du_orig - 0.5, dv_orig - 0.5));
         let vig = clamp(1.0 - d2 * 0.45, 0.80, 1.0);
@@ -160,7 +182,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let du_orig = (f32(gid.x) + 0.5) / f32(params.dst_width);
     let dv_orig = (f32(gid.y) + 0.5) / f32(params.dst_height);
 
-    // Aspect-preserving center crop so 16:9 / 1:1 / 21:9 outputs never stretch a 4:3 sensor.
     var up_w = f32(params.src_width);
     var up_h = f32(params.src_height);
     if (params.rotation_cw == 90u || params.rotation_cw == 270u) {
@@ -168,12 +189,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         up_h = f32(params.src_width);
     }
     let src_aspect = up_w / max(up_h, 1.0);
-    let dst_aspect = f32(params.dst_width) / f32(max(params.dst_height, 1u));
+    let dst_aspect = f32(params.dst_width) / max(f32(params.dst_height), 1.0);
     var crop_x = 1.0;
     var crop_y = 1.0;
-    if (dst_aspect > src_aspect * 1.001) {
+    if (dst_aspect > src_aspect) {
         crop_y = src_aspect / dst_aspect;
-    } else if (dst_aspect < src_aspect * 0.999) {
+    } else {
         crop_x = dst_aspect / src_aspect;
     }
 
@@ -197,21 +218,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let zoom = max(params.digital_zoom, 1.0);
-    var uv = (vec2<f32>(su, sv) - vec2<f32>(0.5)) / zoom + vec2<f32>(0.5);
+    let eis_off = vec2<f32>(params.ccm_row0.w, params.ccm_row1.w);
+    var uv = vec2<f32>((su - 0.5) / zoom + 0.5, (sv - 0.5) / zoom + 0.5) + eis_off;
     var fisheye_mask = 1.0;
 
     if (params.undistort_mode == 1u) {
-        // True Kannala-Brandt equidistant fisheye -> rectilinear pinhole inverse projection.
         let cal_w = max(params.dist_cal_frect_k1.x, 1.0);
         let cal_h = max(params.dist_cal_frect_k1.y, 1.0);
         let f_rect = max(params.dist_cal_frect_k1.z, 100.0);
         let k1 = params.dist_cal_frect_k1.w;
         let k2 = params.dist_k2_af_roi.x;
-        let fx = params.dist_fx_fy_cx_cy.x;
-        let fy = params.dist_fx_fy_cx_cy.y;
-        let cx = params.dist_fx_fy_cx_cy.z;
-        let cy = params.dist_fx_fy_cx_cy.w;
-
         let x_rect = ((su - 0.5) / zoom) * cal_w;
         let y_rect = ((sv - 0.5) / zoom) * cal_h;
         let r_rect = length(vec2<f32>(x_rect, y_rect));
@@ -219,17 +235,19 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let t2 = theta * theta;
         let theta_d = theta * (1.0 + k1 * t2 + k2 * t2 * t2);
         var scale = 1.0 / f_rect;
-        if (r_rect > 0.0001) {
+        if (r_rect > 1e-4) {
             scale = theta_d / r_rect;
         }
-        let px = cx + x_rect * scale * fx;
-        let py = cy + y_rect * scale * fy;
-        uv = vec2<f32>(px / cal_w, py / cal_h);
+        uv = vec2<f32>(
+            (params.dist_fx_fy_cx_cy.z + x_rect * scale * params.dist_fx_fy_cx_cy.x) / cal_w,
+            (params.dist_fx_fy_cx_cy.w + y_rect * scale * params.dist_fx_fy_cx_cy.y) / cal_h
+        ) + eis_off;
     } else if (params.undistort_mode == 2u) {
-        let aspect_v = f32(params.dst_height) / f32(max(params.dst_width, 1u));
+        let aspect_v = f32(params.dst_height) / max(f32(params.dst_width), 1.0);
         let radial = length(vec2<f32>(du_orig - 0.5, (dv_orig - 0.5) * aspect_v));
         let limit = min(0.47, 0.47 * aspect_v);
-        fisheye_mask = 1.0 - smoothstep(limit - 0.012, limit + 0.006, radial);
+        let t = clamp((radial - (limit - 0.012)) / 0.018, 0.0, 1.0);
+        fisheye_mask = 1.0 - t * t * (3.0 - 2.0 * t);
     }
 
     let in_bounds = uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0;
@@ -238,49 +256,120 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let sx = u32(uvc.x * f32(max(params.src_width, 1u) - 1u));
     let sy = u32(uvc.y * f32(max(params.src_height, 1u) - 1u));
 
-    var linear_rgb = sample_bayer_quad(sx, sy) * sample_lsc(uvc.x, uvc.y);
+    // Read current Bayer quad + neighbor green luminance for crisp real-time micro-sharpening.
+    let q0 = sample_bayer_quad_dn(sx, sy);
+    let brightest = max(max(q0.x, q0.y), max(q0.z, q0.w));
+    let white_lvl = max(params.ccm_row2.w, 950.0);
+    let knee = white_lvl - CLIP_RAMP;
+
+    let raw_norm = max(vec3<f32>(q0.x, 0.5 * (q0.y + q0.z), q0.w) - vec3<f32>(params.black_level), vec3<f32>(0.0)) * params.inv_white_span;
+    let lsc = sample_lsc(uvc.x, uvc.y);
+    var linear_rgb = raw_norm * lsc;
     if (!in_bounds) {
         linear_rgb = vec3<f32>(0.0);
     }
 
-    // Subsampled AE/AWB/CDAF stats with tap-to-focus ROI tracking.
+    let digital = max(params.dist_k2_af_roi.w, 1.0);
+    let wb_rgb = linear_rgb * params.wb_gains.rgb;
+    var rgb = lift_rgb(wb_rgb, digital);
+
+    // Gather 16x12 Planckian AWB zones, 256-bin highlight histogram, and exposure-normalized CDAF sharpness.
     let af_u = params.dist_k2_af_roi.y;
     let af_v = params.dist_k2_af_roi.z;
-    if ((gid.x & 3u) == 0u && (gid.y & 3u) == 0u) {
-        let luma = clamp(dot(linear_rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
-        let bin = min(u32(luma * 255.0), 255u);
-        atomicAdd(&stats.histogram[bin], 1u);
+    if ((gid.x & 3u) == 0u && (gid.y & 3u) == 0u && in_bounds) {
+        let raw_bright_norm = clamp((brightest - params.black_level) * params.inv_white_span, 0.0, 1.0);
+        let hbin = min(u32(raw_bright_norm * 255.0), 255u);
+        atomicAdd(&stats.histogram[hbin], 1u);
+
+        let post_luma = clamp(dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, TONE_RANGE);
+        atomicAdd(&stats.sum_luma_post, u32(post_luma * 1024.0));
         atomicAdd(&stats.sum_r, u32(clamp(linear_rgb.r, 0.0, 1.0) * 1024.0));
         atomicAdd(&stats.sum_g, u32(clamp(linear_rgb.g, 0.0, 1.0) * 1024.0));
         atomicAdd(&stats.sum_b, u32(clamp(linear_rgb.b, 0.0, 1.0) * 1024.0));
         atomicAdd(&stats.sample_count, 1u);
-        if (max(linear_rgb.r, max(linear_rgb.g, linear_rgb.b)) > 0.98) {
+
+        if (brightest >= white_lvl - 20.0) {
             atomicAdd(&stats.clipped_count, 1u);
+        } else {
+            let zx = min(gid.x * ZONES_X / max(params.dst_width, 1u), ZONES_X - 1u);
+            let zy = min(gid.y * ZONES_Y / max(params.dst_height, 1u), ZONES_Y - 1u);
+            let zbase = (zy * ZONES_X + zx) * 4u;
+            atomicAdd(&stats.zones[zbase + 0u], u32(clamp(linear_rgb.r, 0.0, 1.0) * 16384.0));
+            atomicAdd(&stats.zones[zbase + 1u], u32(clamp(linear_rgb.g, 0.0, 1.0) * 16384.0));
+            atomicAdd(&stats.zones[zbase + 2u], u32(clamp(linear_rgb.b, 0.0, 1.0) * 16384.0));
+            atomicAdd(&stats.zones[zbase + 3u], 1u);
         }
-        if (abs(du_orig - af_u) < 0.18 && abs(dv_orig - af_v) < 0.18) {
+
+        if (abs(du_orig - af_u) < 0.16 && abs(dv_orig - af_v) < 0.16) {
             let sx_p = min(sx + 2u, params.src_width - 1u);
             let sy_p = min(sy + 2u, params.src_height - 1u);
-            let gx = abs(read_raw10(sx_p, sy) - read_raw10(sx, sy));
-            let gy = abs(read_raw10(sx, sy_p) - read_raw10(sx, sy));
-            atomicAdd(&stats.sharpness_accum, u32((gx + gy) * 1024.0));
+            let qx = sample_bayer_quad_dn(sx_p, sy);
+            let qy = sample_bayer_quad_dn(sx, sy_p);
+            let g0 = max(0.5 * (q0.y + q0.z) - params.black_level, 0.0) * params.inv_white_span;
+            let gx_v = max(0.5 * (qx.y + qx.z) - params.black_level, 0.0) * params.inv_white_span;
+            let gy_v = max(0.5 * (qy.y + qy.z) - params.black_level, 0.0) * params.inv_white_span;
+            let grad = abs(gx_v - g0) + abs(gy_v - g0);
+            atomicAdd(&stats.sharpness_accum, u32(grad * 4096.0));
+            atomicAdd(&stats.sharpness_luma, u32(g0 * 4096.0 + 1.0));
         }
     }
 
-    var rgb = linear_rgb * params.wb_gains.rgb;
+    // Highlight reconstruction (prevents magenta/pink tint on bright screens & lamps).
+    if (brightest > knee && in_bounds) {
+        let clipping = clamp((brightest - knee) / CLIP_RAMP, 0.0, 1.0);
+        let cr = q0.x >= knee;
+        let cg = q0.y >= knee || q0.z >= knee;
+        let cb = q0.w >= knee;
+        var held = 0.0;
+        if (!cr) { held = max(held, rgb.r); }
+        if (!cg) { held = max(held, rgb.g); }
+        if (!cb) { held = max(held, rgb.b); }
+        if (cr) { rgb.r = max(rgb.r, held); }
+        if (cg) { rgb.g = max(rgb.g, held); }
+        if (cb) { rgb.b = max(rgb.b, held); }
+        let strongest = max(max(rgb.r, rgb.g), rgb.b);
+        let weakest = min(min(rgb.r, rgb.g), rgb.b);
+        let grey = clamp((weakest / max(strongest, 1e-6) - 0.2) / 0.2, 0.0, 1.0);
+        let white = clipping * grey * grey * (3.0 - 2.0 * grey);
+        rgb = rgb + (vec3<f32>(TONE_RANGE) - rgb) * white;
+    }
+
+    // Real-time edge-aware micro-sharpening in linear green domain (crisp viewfinder text & edges).
+    let sharp_k = params.wb_gains.w;
+    if (sharp_k > 0.01 && in_bounds) {
+        let sx_m = select(0u, sx - 2u, sx >= 2u);
+        let sx_p = min(sx + 2u, params.src_width - 1u);
+        let sy_m = select(0u, sy - 2u, sy >= 2u);
+        let sy_p = min(sy + 2u, params.src_height - 1u);
+        let gl = sample_bayer_quad_dn(sx_m, sy);
+        let gr = sample_bayer_quad_dn(sx_p, sy);
+        let gt = sample_bayer_quad_dn(sx, sy_m);
+        let gb = sample_bayer_quad_dn(sx, sy_p);
+        let g_cur = 0.5 * (q0.y + q0.z);
+        let g_avg = 0.125 * (gl.y + gl.z + gr.y + gr.z + gt.y + gt.z + gb.y + gb.z);
+        let detail = (g_cur - g_avg) / max(g_cur - params.black_level + 18.0, 18.0);
+        let boost = clamp(detail * sharp_k, -0.22, 0.28);
+        rgb = max(rgb * (1.0 + boost), vec3<f32>(0.0));
+    }
+
+    // Sensor CCT-interpolated 3x3 CCM * Color Look matrix -> 14-point Filmic Tone LUT.
     rgb = vec3<f32>(
         dot(rgb, params.ccm_row0.rgb),
         dot(rgb, params.ccm_row1.rgb),
         dot(rgb, params.ccm_row2.rgb)
     );
-    var out_rgb = apply_color_filter(filmic_srgb(rgb), du_orig, dv_orig) * fisheye_mask;
+    var out_rgb = apply_color_filter(apply_tone_lut(rgb), du_orig, dv_orig) * fisheye_mask;
 
     // Pro-mode Focus Peaking (Realme Yellow #FFC800 highlight on high local RAW gradient).
     if ((params.flags & 1u) != 0u && in_bounds) {
         let sx_p = min(sx + 2u, params.src_width - 1u);
         let sy_p = min(sy + 2u, params.src_height - 1u);
-        let c0 = read_raw10(sx, sy);
-        let edge = abs(read_raw10(sx_p, sy) - c0) + abs(read_raw10(sx, sy_p) - c0);
-        if (edge > 0.11) {
+        let qx = sample_bayer_quad_dn(sx_p, sy);
+        let qy = sample_bayer_quad_dn(sx, sy_p);
+        let c0 = 0.5 * (q0.y + q0.z) * params.inv_white_span;
+        let edge = abs(0.5 * (qx.y + qx.z) * params.inv_white_span - c0)
+            + abs(0.5 * (qy.y + qy.z) * params.inv_white_span - c0);
+        if (edge > 0.08) {
             out_rgb = mix(out_rgb, vec3<f32>(1.0, 0.78, 0.0), 0.78);
         }
     }
@@ -293,8 +382,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    let r8 = u32(clamp(out_rgb.r, 0.0, 1.0) * 255.0);
-    let g8 = u32(clamp(out_rgb.g, 0.0, 1.0) * 255.0);
-    let b8 = u32(clamp(out_rgb.b, 0.0, 1.0) * 255.0);
+    let r8 = u32(clamp(out_rgb.r, 0.0, 1.0) * 255.0 + 0.5);
+    let g8 = u32(clamp(out_rgb.g, 0.0, 1.0) * 255.0 + 0.5);
+    let b8 = u32(clamp(out_rgb.b, 0.0, 1.0) * 255.0 + 0.5);
     out_rgba8[gid.y * params.dst_width + gid.x] = r8 | (g8 << 8u) | (b8 << 16u) | (255u << 24u);
 }

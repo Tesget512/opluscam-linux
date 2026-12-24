@@ -1,4 +1,8 @@
-/* OplusCam Linux — 1:1 Realme UI 4.0 / ColorOS Camera Theme (OLED True Black) */
+/* OplusCam Linux — 1:1 Realme UI 4.0 / ColorOS Camera Theme (OLED True Black)
+ * Scaled ~1.4x specifically for Realme GT2 Pro 6.7" 2K panel (512x1105 logical px
+ * on Denial Mobile vs. 360dp stock Android) so every button, icon, and label has
+ * authentic physical millimeter ergonomics and effortless one-handed touch accuracy.
+ */
 
 window.camera-window,
 .camera-root {
@@ -25,15 +29,15 @@ button.cam-flat {
 /* ========================================================================= */
 .top-bar-solid {
     background-color: #000000;
-    min-height: 52px;
-    padding: 4px 12px;
+    min-height: 74px;
+    padding: 8px 16px;
 }
 
 .top-bar-translucent {
     background-color: transparent;
-    background-image: linear-gradient(to bottom, rgba(0, 0, 0, 0.68), rgba(0, 0, 0, 0.0));
-    min-height: 52px;
-    padding: 4px 12px;
+    background-image: linear-gradient(to bottom, rgba(0, 0, 0, 0.72), rgba(0, 0, 0, 0.0));
+    min-height: 74px;
+    padding: 8px 16px;
 }
 
 button.top-icon-btn {
@@ -41,28 +45,28 @@ button.top-icon-btn {
     background-image: none;
     border: none;
     box-shadow: none;
-    min-width: 40px;
-    min-height: 40px;
-    padding: 4px;
+    min-width: 56px;
+    min-height: 56px;
+    padding: 6px;
     border-radius: 999px;
 }
 
 button.top-icon-btn:active {
-    background-color: rgba(255, 255, 255, 0.12);
+    background-color: rgba(255, 255, 255, 0.16);
 }
 
 /* Compact Realme Video Spec Badge in Top Bar (e.g. `4K 60` / `1080P 30`) */
 button.video-spec-badge {
-    background-color: rgba(0, 0, 0, 0.25);
+    background-color: rgba(0, 0, 0, 0.34);
     background-image: none;
-    border: 1.3px solid rgba(255, 255, 255, 0.72);
-    border-radius: 6px;
+    border: 1.6px solid rgba(255, 255, 255, 0.80);
+    border-radius: 8px;
     color: #ffffff;
-    font-size: 11px;
+    font-size: 15px;
     font-weight: 700;
-    letter-spacing: 0.3px;
-    padding: 3px 9px;
-    min-height: 24px;
+    letter-spacing: 0.4px;
+    padding: 6px 14px;
+    min-height: 36px;
     min-width: 0px;
     box-shadow: none;
 }
@@ -70,28 +74,28 @@ button.video-spec-badge {
 button.video-spec-badge.active {
     border-color: #ffc800;
     color: #ffc800;
-    background-color: rgba(255, 200, 0, 0.14);
+    background-color: rgba(255, 200, 0, 0.18);
 }
 
 /* Recording Red Dot Timer Pill */
 .rec-timer-pill {
-    background-color: rgba(250, 42, 45, 0.90);
+    background-color: rgba(250, 42, 45, 0.92);
     color: #ffffff;
     border-radius: 999px;
-    padding: 3px 12px;
-    font-size: 12.5px;
+    padding: 6px 18px;
+    font-size: 17px;
     font-weight: 700;
     font-variant-numeric: tabular-nums;
 }
 
 /* Transient Toast Pill */
 .toast-pill {
-    background-color: rgba(20, 20, 22, 0.86);
+    background-color: rgba(20, 20, 22, 0.90);
     color: #ffffff;
-    border: 1px solid rgba(255, 255, 255, 0.12);
+    border: 1px solid rgba(255, 255, 255, 0.14);
     border-radius: 999px;
-    padding: 6px 16px;
-    font-size: 12.5px;
+    padding: 9px 22px;
+    font-size: 16.5px;
     font-weight: 600;
 }
 
@@ -99,35 +103,35 @@ button.video-spec-badge.active {
 /* 2. FLOATING TOP DROPDOWN SHEETS (Aspect/Timer, Video 2-Row Spec, Filters) */
 /* ========================================================================= */
 .top-sheet {
-    background-color: rgba(14, 14, 16, 0.94);
-    border-bottom: 1px solid rgba(255, 255, 255, 0.10);
-    border-radius: 0px 0px 18px 18px;
-    padding: 12px 16px 14px 16px;
+    background-color: rgba(14, 14, 16, 0.95);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 0px 0px 24px 24px;
+    padding: 16px 20px 20px 20px;
 }
 
 .sheet-section-lbl {
-    color: rgba(255, 255, 255, 0.50);
-    font-size: 11px;
+    color: rgba(255, 255, 255, 0.56);
+    font-size: 15px;
     font-weight: 600;
-    margin-bottom: 4px;
+    margin-bottom: 6px;
 }
 
 button.sheet-pill {
-    background-color: rgba(255, 255, 255, 0.08);
+    background-color: rgba(255, 255, 255, 0.10);
     background-image: none;
-    border: 1px solid transparent;
+    border: 1.4px solid transparent;
     border-radius: 999px;
-    color: rgba(255, 255, 255, 0.86);
-    font-size: 12px;
+    color: rgba(255, 255, 255, 0.90);
+    font-size: 16px;
     font-weight: 600;
-    padding: 5px 13px;
-    min-height: 28px;
+    padding: 8px 18px;
+    min-height: 42px;
     min-width: 0px;
     box-shadow: none;
 }
 
 button.sheet-pill.active {
-    background-color: rgba(255, 200, 0, 0.16);
+    background-color: rgba(255, 200, 0, 0.18);
     border-color: #ffc800;
     color: #ffc800;
 }
@@ -136,9 +140,9 @@ button.sheet-pill.active {
 /* 3. FLOATING ZOOM CAPSULE (Hovering cleanly inside bottom of Viewfinder)   */
 /* ========================================================================= */
 .zoom-capsule {
-    background-color: rgba(0, 0, 0, 0.36);
+    background-color: rgba(0, 0, 0, 0.44);
     border-radius: 999px;
-    padding: 3px 5px;
+    padding: 5px 8px;
 }
 
 button.zoom-dot {
@@ -146,30 +150,30 @@ button.zoom-dot {
     background-image: none;
     border: none;
     box-shadow: none;
-    color: rgba(255, 255, 255, 0.84);
-    font-size: 11px;
+    color: rgba(255, 255, 255, 0.88);
+    font-size: 15.5px;
     font-weight: 600;
-    min-width: 28px;
-    min-height: 28px;
-    padding: 0px 4px;
+    min-width: 42px;
+    min-height: 42px;
+    padding: 0px 6px;
     border-radius: 999px;
 }
 
 button.zoom-dot.active {
-    background-color: rgba(0, 0, 0, 0.65);
-    border: 1px solid rgba(255, 200, 0, 0.42);
+    background-color: rgba(0, 0, 0, 0.72);
+    border: 1.5px solid rgba(255, 200, 0, 0.55);
     color: #ffc800;
-    font-size: 11.5px;
+    font-size: 16px;
     font-weight: 700;
-    min-width: 34px;
-    padding: 0px 6px;
+    min-width: 50px;
+    padding: 0px 8px;
 }
 
 /* Microscope Photo / Video Sub-Mode Toggle Pill */
 .submode-capsule {
-    background-color: rgba(0, 0, 0, 0.45);
+    background-color: rgba(0, 0, 0, 0.52);
     border-radius: 999px;
-    padding: 2px 4px;
+    padding: 4px 6px;
 }
 
 button.submode-btn {
@@ -177,16 +181,16 @@ button.submode-btn {
     background-image: none;
     border: none;
     box-shadow: none;
-    color: rgba(255, 255, 255, 0.65);
-    font-size: 11.5px;
+    color: rgba(255, 255, 255, 0.72);
+    font-size: 16px;
     font-weight: 600;
-    padding: 3px 10px;
-    min-height: 24px;
+    padding: 6px 16px;
+    min-height: 36px;
     border-radius: 999px;
 }
 
 button.submode-btn.active {
-    background-color: rgba(255, 200, 0, 0.22);
+    background-color: rgba(255, 200, 0, 0.24);
     color: #ffc800;
 }
 
@@ -194,9 +198,9 @@ button.submode-btn.active {
 /* 4. PRO MODE MANUAL PARAMETER STRIP                                        */
 /* ========================================================================= */
 .pro-deck {
-    background-color: rgba(0, 0, 0, 0.72);
-    border-top: 1px solid rgba(255, 255, 255, 0.08);
-    padding: 6px 10px;
+    background-color: rgba(0, 0, 0, 0.78);
+    border-top: 1px solid rgba(255, 255, 255, 0.10);
+    padding: 10px 12px;
 }
 
 button.pro-param-btn {
@@ -204,23 +208,23 @@ button.pro-param-btn {
     background-image: none;
     border: none;
     box-shadow: none;
-    color: rgba(255, 255, 255, 0.78);
-    font-size: 11px;
+    color: rgba(255, 255, 255, 0.86);
+    font-size: 15px;
     font-weight: 600;
-    padding: 4px 6px;
-    min-height: 36px;
-    min-width: 52px;
-    border-radius: 8px;
+    padding: 6px 8px;
+    min-height: 54px;
+    min-width: 78px;
+    border-radius: 10px;
 }
 
 button.pro-param-btn.active {
-    background-color: rgba(255, 200, 0, 0.14);
+    background-color: rgba(255, 200, 0, 0.16);
     color: #ffc800;
 }
 
 scale.pro-slider trough {
-    background-color: rgba(255, 255, 255, 0.22);
-    min-height: 2.5px;
+    background-color: rgba(255, 255, 255, 0.26);
+    min-height: 4px;
     border-radius: 2px;
 }
 
@@ -231,9 +235,9 @@ scale.pro-slider highlight {
 
 scale.pro-slider slider {
     background-color: #ffc800;
-    border: 2px solid #000000;
-    min-width: 14px;
-    min-height: 14px;
+    border: 2.5px solid #000000;
+    min-width: 24px;
+    min-height: 24px;
     border-radius: 999px;
 }
 
@@ -242,13 +246,13 @@ scale.pro-slider slider {
 /* ========================================================================= */
 .bottom-deck-solid {
     background-color: #000000;
-    padding: 6px 0px 18px 0px;
+    padding: 10px 0px 24px 0px;
 }
 
 .bottom-deck-translucent {
     background-color: transparent;
-    background-image: linear-gradient(to top, rgba(0, 0, 0, 0.82) 45%, rgba(0, 0, 0, 0.0));
-    padding: 8px 0px 18px 0px;
+    background-image: linear-gradient(to top, rgba(0, 0, 0, 0.86) 50%, rgba(0, 0, 0, 0.0));
+    padding: 12px 0px 24px 0px;
 }
 
 button.mode-tab {
@@ -256,11 +260,11 @@ button.mode-tab {
     background-image: none;
     border: none;
     box-shadow: none;
-    color: rgba(255, 255, 255, 0.56);
-    font-size: 13.5px;
+    color: rgba(255, 255, 255, 0.60);
+    font-size: 18.5px;
     font-weight: 500;
-    padding: 4px 10px 2px 10px;
-    min-height: 26px;
+    padding: 6px 12px 4px 12px;
+    min-height: 38px;
     min-width: 0px;
 }
 
@@ -272,43 +276,43 @@ button.mode-tab.active {
 .mode-dot-active {
     background-color: #ffc800;
     border-radius: 999px;
-    min-width: 4px;
-    min-height: 4px;
+    min-width: 6px;
+    min-height: 6px;
 }
 
 .mode-dot-idle {
     background-color: transparent;
-    min-width: 4px;
-    min-height: 4px;
+    min-width: 6px;
+    min-height: 6px;
 }
 
 /* Circular Side Action Button (Flip Camera / Video Snapshot) */
 button.side-circle-btn {
-    background-color: rgba(255, 255, 255, 0.13);
+    background-color: rgba(255, 255, 255, 0.15);
     background-image: none;
-    border: 1px solid rgba(255, 255, 255, 0.14);
+    border: 1.5px solid rgba(255, 255, 255, 0.18);
     border-radius: 999px;
-    min-width: 46px;
-    min-height: 46px;
+    min-width: 66px;
+    min-height: 66px;
     padding: 0px;
     box-shadow: none;
 }
 
 button.side-circle-btn:active {
-    background-color: rgba(255, 255, 255, 0.26);
+    background-color: rgba(255, 255, 255, 0.30);
 }
 
 /* ========================================================================= */
 /* 6. REALME UI 3-COLUMN "MORE" MODE DRAWER                                  */
 /* ========================================================================= */
 .more-drawer-overlay {
-    background-color: rgba(8, 8, 10, 0.94);
-    padding: 20px 20px 24px 20px;
+    background-color: rgba(8, 8, 10, 0.95);
+    padding: 26px 24px 32px 24px;
 }
 
 .more-drawer-title {
     color: #ffffff;
-    font-size: 17px;
+    font-size: 24px;
     font-weight: 700;
 }
 
@@ -317,48 +321,111 @@ button.more-tile {
     background-image: none;
     border: none;
     box-shadow: none;
-    padding: 6px;
+    padding: 8px;
 }
 
 .more-tile-icon-box {
-    background-color: rgba(255, 255, 255, 0.08);
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    border-radius: 16px;
-    min-width: 62px;
-    min-height: 62px;
+    background-color: rgba(255, 255, 255, 0.09);
+    border: 1.4px solid rgba(255, 255, 255, 0.10);
+    border-radius: 22px;
+    min-width: 88px;
+    min-height: 88px;
 }
 
 .more-tile-icon-box.active {
-    background-color: rgba(255, 200, 0, 0.16);
+    background-color: rgba(255, 200, 0, 0.18);
     border-color: #ffc800;
 }
 
 .more-tile-label {
-    color: rgba(255, 255, 255, 0.88);
-    font-size: 12px;
+    color: rgba(255, 255, 255, 0.92);
+    font-size: 16.5px;
     font-weight: 500;
-    margin-top: 6px;
+    margin-top: 8px;
 }
 
 /* ========================================================================= */
-/* 7. BUILT-IN QUICK GALLERY LIGHTBOX & DEBUG HUD                            */
+/* 7. MOBILE MEDIA VIEWER (Photo Pinch-Zoom/Pan/Swipe + Video Playback)      */
 /* ========================================================================= */
 .gallery-overlay {
     background-color: #000000;
-    padding: 12px;
 }
 
-.gallery-meta {
-    color: rgba(255, 255, 255, 0.76);
-    font-size: 12px;
+.gallery-top-bar {
+    background-image: linear-gradient(to bottom, rgba(0, 0, 0, 0.85), rgba(0, 0, 0, 0.0));
+    padding: 14px 16px 20px 16px;
+    min-height: 76px;
+}
+
+.gallery-bottom-bar {
+    background-image: linear-gradient(to top, rgba(0, 0, 0, 0.90), rgba(0, 0, 0, 0.0));
+    padding: 20px 18px 26px 18px;
+    min-height: 88px;
+}
+
+.gallery-title {
+    color: #ffffff;
+    font-size: 18px;
+    font-weight: 700;
+}
+
+.gallery-sub {
+    color: rgba(255, 255, 255, 0.65);
+    font-size: 14px;
+    font-weight: 500;
+}
+
+button.gallery-action-btn {
+    background-color: rgba(255, 255, 255, 0.14);
+    background-image: none;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 999px;
+    color: #ffffff;
+    font-size: 16px;
     font-weight: 600;
+    padding: 10px 18px;
+    min-height: 48px;
+    min-width: 56px;
+    box-shadow: none;
+}
+
+button.gallery-action-btn:active {
+    background-color: rgba(255, 255, 255, 0.28);
+}
+
+button.gallery-danger-btn {
+    background-color: rgba(250, 42, 45, 0.22);
+    background-image: none;
+    border: 1.4px solid rgba(250, 42, 45, 0.72);
+    border-radius: 999px;
+    color: #ff6b6d;
+    font-size: 16px;
+    font-weight: 700;
+    padding: 10px 18px;
+    min-height: 48px;
+    min-width: 56px;
+    box-shadow: none;
+}
+
+.gallery-info-card {
+    background-color: rgba(20, 20, 24, 0.94);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 20px;
+    padding: 18px 22px;
+    margin: 16px;
+}
+
+.gallery-info-text {
+    color: rgba(255, 255, 255, 0.90);
+    font-size: 15.5px;
+    line-height: 1.5;
 }
 
 .debug-hud {
-    background-color: rgba(0, 0, 0, 0.58);
+    background-color: rgba(0, 0, 0, 0.64);
     color: #b8f2ff;
     font-family: monospace;
-    font-size: 10px;
-    border-radius: 6px;
-    padding: 3px 7px;
+    font-size: 13.5px;
+    border-radius: 8px;
+    padding: 5px 10px;
 }

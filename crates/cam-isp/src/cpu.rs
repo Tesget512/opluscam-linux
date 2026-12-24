@@ -1,5 +1,7 @@
 use crate::{align_up, IspConfig, IspError, IspOutput, Nv12Frame};
-use cam_core::{BayerOrder, FrameStats, RawFrame};
+use cam_core::{
+    lift_digital, reconstruct_clipped_rgb, BayerOrder, FrameStats, RawFrame, ToneCurveLut,
+};
 
 /// Computes upright preview dimensions scaled to fit within `max_edge`, aligned
 /// to `(width_align, height_align)` (e.g. `(128, 32)` for Qualcomm Iris VPU20).
@@ -110,6 +112,15 @@ pub fn process_preview_exact(
         (1.0_f32, 1.0_f32)
     };
 
+    let tone_lut = if cfg.is_video_pipeline {
+        ToneCurveLut::video()
+    } else {
+        ToneCurveLut::photo()
+    };
+    let digital = cfg.digital_gain.clamp(1.0, 8.0);
+    let white_lvl = raw.white_level as f32;
+    let knee_norm = ((white_lvl - 120.0 - black) * inv_span).max(0.5);
+
     for dy in 0..dst_h {
         let dv_orig = (dy as f32 + 0.5) / dst_h as f32;
         let dv = 0.5 + (dv_orig - 0.5) * crop_y;
@@ -209,20 +220,35 @@ pub fn process_preview_exact(
                 }
             }
 
-            let wb = [
+            let wb_pre = [
                 linear_rgb[0] * cfg.wb_gains.r,
                 linear_rgb[1] * cfg.wb_gains.g,
                 linear_rgb[2] * cfg.wb_gains.b,
             ];
+            let mut wb = [
+                lift_digital(wb_pre[0], digital),
+                lift_digital(wb_pre[1], digital),
+                lift_digital(wb_pre[2], digital),
+            ];
+            let brightest = p00.max(p10).max(p01).max(p11);
+            if brightest > knee_norm && in_bounds {
+                let clipping = ((brightest - knee_norm) / (1.0 - knee_norm).max(0.05)).clamp(0.0, 1.0);
+                wb = reconstruct_clipped_rgb(
+                    wb,
+                    [p00 >= knee_norm, p10 >= knee_norm || p01 >= knee_norm, p11 >= knee_norm],
+                    clipping,
+                );
+            }
             let mut ccm_rgb = [0.0_f32; 3];
             for row in 0..3 {
                 ccm_rgb[row] =
                     wb[0] * cfg.ccm[row][0] + wb[1] * cfg.ccm[row][1] + wb[2] * cfg.ccm[row][2];
             }
+            let mapped = tone_lut.map_rgb(ccm_rgb);
             let mut srgb = [
-                filmic_channel(ccm_rgb[0]) * fisheye_mask,
-                filmic_channel(ccm_rgb[1]) * fisheye_mask,
-                filmic_channel(ccm_rgb[2]) * fisheye_mask,
+                (mapped[0] as f32 / 255.0) * fisheye_mask,
+                (mapped[1] as f32 / 255.0) * fisheye_mask,
+                (mapped[2] as f32 / 255.0) * fisheye_mask,
             ];
             if let Some(lut) = &cfg.lut_3d {
                 srgb = lut.sample(srgb);
@@ -248,6 +274,7 @@ pub fn process_preview_exact(
         stats.mean_b = (sum_b * inv_n) as f32;
         stats.mean_luma = 0.2126 * stats.mean_r + 0.7152 * stats.mean_g + 0.0722 * stats.mean_b;
         stats.clipped_fraction = (clipped as f64 * inv_n) as f32;
+        stats.compute_p96_from_histogram();
     }
     if sharpness_count > 0 {
         stats.sharpness = (sharpness_sum / sharpness_count as f64) * 1000.0;
@@ -362,6 +389,7 @@ pub fn process_frame(raw: &RawFrame, cfg: &IspConfig) -> Result<IspOutput, IspEr
         stats.mean_b = (sum_b * inv_n) as f32;
         stats.mean_luma = 0.2126 * stats.mean_r + 0.7152 * stats.mean_g + 0.0722 * stats.mean_b;
         stats.clipped_fraction = (clipped as f64 * inv_n) as f32;
+        stats.compute_p96_from_histogram();
     }
     if sharpness_count > 0 {
         stats.sharpness = (sharpness_sum / sharpness_count as f64) * 1000.0;
@@ -399,6 +427,15 @@ pub fn process_frame(raw: &RawFrame, cfg: &IspConfig) -> Result<IspOutput, IspEr
         }
         out
     };
+
+    let tone_lut = if cfg.is_video_pipeline {
+        ToneCurveLut::video()
+    } else {
+        ToneCurveLut::photo()
+    };
+    let digital = cfg.digital_gain.clamp(1.0, 8.0);
+    let white_lvl = raw.white_level as f32;
+    let knee_norm = ((white_lvl - 120.0 - black) * inv_span).max(0.5);
 
     for dy in 0..dst_h {
         let dv_orig = (dy as f32 + 0.5) / dst_h as f32;

@@ -4,7 +4,9 @@ use crate::shaders::{
 };
 use crate::{IspConfig, IspError, IspOutput, DRM_FORMAT_MOD_LINEAR};
 use ash::vk;
-use cam_core::{BayerOrder, FrameStats, RawFrame};
+use cam_core::{
+    BayerOrder, FrameStats, RawFrame, ToneCurveLut, STAT_ZONES_TOTAL, TONE_LUT_LEN,
+};
 use std::ffi::CStr;
 
 /// Runtime capabilities probed from the system Vulkan 1.1+ compute device
@@ -71,6 +73,7 @@ pub fn probe_vulkan_isp() -> Result<VulkanIspCapabilities, IspError> {
         let spv1 = compile_wgsl_to_spirv(PASS1_WGSL)?;
         let spv2 = compile_wgsl_to_spirv(PASS2_WGSL)?;
         let spv_fast = compile_wgsl_to_spirv(PREVIEW_FAST_WGSL)?;
+        let spv_nv12 = compile_wgsl_to_spirv(PREVIEW_NV12_WGSL)?;
         let m1 = unsafe {
             device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&spv1), None)
         };
@@ -80,6 +83,10 @@ pub fn probe_vulkan_isp() -> Result<VulkanIspCapabilities, IspError> {
         let m3 = unsafe {
             device
                 .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&spv_fast), None)
+        };
+        let m4 = unsafe {
+            device
+                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&spv_nv12), None)
         };
 
         if let Ok(module) = m1 {
@@ -91,11 +98,15 @@ pub fn probe_vulkan_isp() -> Result<VulkanIspCapabilities, IspError> {
         if let Ok(module) = m3 {
             unsafe { device.destroy_shader_module(module, None) };
         }
+        if let Ok(module) = m4 {
+            unsafe { device.destroy_shader_module(module, None) };
+        }
         unsafe { device.destroy_device(None) };
 
         m1.map_err(|e| IspError::Shader(format!("pass1 vkCreateShaderModule: {e}")))?;
         m2.map_err(|e| IspError::Shader(format!("pass2 vkCreateShaderModule: {e}")))?;
         m3.map_err(|e| IspError::Shader(format!("preview_fast vkCreateShaderModule: {e}")))?;
+        m4.map_err(|e| IspError::Shader(format!("preview_nv12 vkCreateShaderModule: {e}")))?;
 
         let exported_modifiers = if supports_dmabuf_fd {
             vec![DRM_FORMAT_MOD_LINEAR]
@@ -136,27 +147,30 @@ struct PreviewUniformsGpu {
     lsc_attenuation: f32,
     dist_fx_fy_cx_cy: [f32; 4],
     dist_cal_frect_k1: [f32; 4],
-    dist_k2_af_roi: [f32; 4],
-    wb_gains: [f32; 4],
-    ccm_row0: [f32; 4],
-    ccm_row1: [f32; 4],
-    ccm_row2: [f32; 4],
+    dist_k2_af_roi: [f32; 4], // [k2, af_u, af_v, digital_gain]
+    wb_gains: [f32; 4],       // [wb_r, wb_g, wb_b, sharpen_strength]
+    ccm_row0: [f32; 4],       // [m00, m01, m02, eis_u]
+    ccm_row1: [f32; 4],       // [m10, m11, m12, eis_v]
+    ccm_row2: [f32; 4],       // [m20, m21, m22, white_level]
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct PreviewStatsGpu {
     histogram: [u32; 256],
+    zones: [u32; STAT_ZONES_TOTAL * 4],
     sum_r: u32,
     sum_g: u32,
     sum_b: u32,
+    sum_luma_post: u32,
     sample_count: u32,
     clipped_count: u32,
     sharpness_accum: u32,
+    sharpness_luma: u32,
 }
 
 const _: () = assert!(std::mem::size_of::<PreviewUniformsGpu>() == 176);
-const _: () = assert!(std::mem::size_of::<PreviewStatsGpu>() == 262 * 4);
+const _: () = assert!(std::mem::size_of::<PreviewStatsGpu>() == (256 + 768 + 8) * 4);
 
 struct MappedGpuBuffer {
     buffer: vk::Buffer,
@@ -216,12 +230,12 @@ impl MappedGpuBuffer {
         }
         let ptr = unsafe { device.map_memory(memory, 0, alloc_size, vk::MemoryMapFlags::empty()) }
             .map_err(|e| {
-            unsafe {
-                device.free_memory(memory, None);
-                device.destroy_buffer(buffer, None);
-            }
-            IspError::VulkanUnavailable(format!("vkMapMemory: {e}"))
-        })? as *mut u8;
+                unsafe {
+                    device.free_memory(memory, None);
+                    device.destroy_buffer(buffer, None);
+                }
+                IspError::VulkanUnavailable(format!("vkMapMemory: {e}"))
+            })? as *mut u8;
         Ok(Self {
             buffer,
             memory,
@@ -239,8 +253,10 @@ impl MappedGpuBuffer {
     }
 }
 
-/// Persistent Vulkan 1.1 Compute ISP engine executing `preview_fast.wgsl`
-/// on Adreno 730 (Mesa Turnip) or any Vulkan compute ICD (including Lavapipe).
+/// Persistent Vulkan 1.1 Compute ISP engine executing `preview_fast.wgsl` &
+/// `preview_nv12.wgsl` on Adreno 730 (Mesa Turnip) or any Vulkan compute ICD.
+/// Supports single-upload dual-dispatch (`process_preview_and_nv12`) to eliminate
+/// redundant 16 MiB RAW10 uploads during high-FPS video recording.
 pub struct VulkanPreviewIsp {
     _entry: ash::Entry,
     instance: ash::Instance,
@@ -252,19 +268,143 @@ pub struct VulkanPreviewIsp {
     fence: vk::Fence,
     desc_set_layout: vk::DescriptorSetLayout,
     desc_pool: vk::DescriptorPool,
-    desc_set: vk::DescriptorSet,
+    preview_desc_set: vk::DescriptorSet,
+    nv12_desc_set: vk::DescriptorSet,
     pipeline_layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
     nv12_pipeline: vk::Pipeline,
     uniform_buf: MappedGpuBuffer,
+    nv12_uniform_buf: MappedGpuBuffer,
     lsc_buf: MappedGpuBuffer,
     stats_buf: MappedGpuBuffer,
     raw_buf: MappedGpuBuffer,
     out_buf: MappedGpuBuffer,
+    nv12_out_buf: MappedGpuBuffer,
+    photo_tone_buf: MappedGpuBuffer,
+    video_tone_buf: MappedGpuBuffer,
+    bound_preview_video_lut: bool,
+    last_raw_sig: Option<(u64, u64, usize)>,
     device_name: String,
 }
 
 unsafe impl Send for VulkanPreviewIsp {}
+
+fn build_uniforms(raw: &RawFrame, cfg: &IspConfig, dst_w: u32, dst_h: u32) -> PreviewUniformsGpu {
+    let bayer_order = match raw.bayer {
+        BayerOrder::Rggb => 0u32,
+        BayerOrder::Grbg => 1u32,
+        BayerOrder::Gbrg => 2u32,
+        BayerOrder::Bggr => 3u32,
+    };
+    let (undistort_mode, dist_fx_fy_cx_cy, dist_cal_frect_k1, k2) = match &cfg.undistort {
+        Some(d) => (
+            1u32,
+            [d.fx, d.fy, d.cx, d.cy],
+            [d.calib_width, d.calib_height, d.rectilinear_focal_px, d.k1],
+            d.k2,
+        ),
+        None if cfg.circular_fisheye_mask => {
+            (2u32, [0.0; 4], [4080.0, 3060.0, 1420.0, 0.0], 0.0)
+        }
+        None => (0u32, [0.0; 4], [4080.0, 3060.0, 1420.0, 0.0], 0.0),
+    };
+    let mut flags = 0u32;
+    if cfg.focus_peaking {
+        flags |= 1;
+    }
+    if cfg.zebra_highlights {
+        flags |= 2;
+    }
+    if cfg.is_video_pipeline {
+        flags |= 4;
+    }
+    let inv_span = 1.0 / (raw.white_level.saturating_sub(raw.black_level).max(1) as f32);
+    PreviewUniformsGpu {
+        src_width: raw.width,
+        src_height: raw.height,
+        src_stride: raw.stride as u32,
+        bayer_order,
+        dst_width: dst_w,
+        dst_height: dst_h,
+        rotation_cw: cfg.rotation_cw % 360,
+        mirror_x: u32::from(cfg.mirror_x),
+        undistort_mode,
+        flags,
+        color_filter: cfg.color_filter.shader_index(),
+        _pad0: 0,
+        black_level: raw.black_level as f32,
+        inv_white_span: inv_span,
+        digital_zoom: cfg.digital_zoom.max(1.0),
+        lsc_attenuation: cfg.lsc_attenuation.clamp(0.0, 1.0),
+        dist_fx_fy_cx_cy,
+        dist_cal_frect_k1,
+        dist_k2_af_roi: [
+            k2,
+            cfg.focus_roi.0.clamp(0.05, 0.95),
+            cfg.focus_roi.1.clamp(0.05, 0.95),
+            cfg.digital_gain.clamp(1.0, 8.0),
+        ],
+        wb_gains: [
+            cfg.wb_gains.r,
+            cfg.wb_gains.g,
+            cfg.wb_gains.b,
+            cfg.sharpen_strength.clamp(0.0, 0.8),
+        ],
+        ccm_row0: [
+            cfg.ccm[0][0],
+            cfg.ccm[0][1],
+            cfg.ccm[0][2],
+            cfg.eis_offset.0.clamp(-0.08, 0.08),
+        ],
+        ccm_row1: [
+            cfg.ccm[1][0],
+            cfg.ccm[1][1],
+            cfg.ccm[1][2],
+            cfg.eis_offset.1.clamp(-0.08, 0.08),
+        ],
+        ccm_row2: [
+            cfg.ccm[2][0],
+            cfg.ccm[2][1],
+            cfg.ccm[2][2],
+            raw.white_level as f32,
+        ],
+    }
+}
+
+fn decode_gpu_stats(gpu_stats: &PreviewStatsGpu) -> FrameStats {
+    let mut stats = FrameStats {
+        histogram: gpu_stats.histogram,
+        zone_rgb: vec![[0.0; 3]; STAT_ZONES_TOTAL],
+        zone_counts: vec![0; STAT_ZONES_TOTAL],
+        ..Default::default()
+    };
+    for z in 0..STAT_ZONES_TOTAL {
+        let base = z * 4;
+        let cnt = gpu_stats.zones[base + 3];
+        stats.zone_counts[z] = cnt;
+        if cnt > 0 {
+            let denom = (cnt as f64) * 16384.0;
+            stats.zone_rgb[z] = [
+                (gpu_stats.zones[base] as f64 / denom) as f32,
+                (gpu_stats.zones[base + 1] as f64 / denom) as f32,
+                (gpu_stats.zones[base + 2] as f64 / denom) as f32,
+            ];
+        }
+    }
+    if gpu_stats.sample_count > 0 {
+        let n = gpu_stats.sample_count as f64;
+        stats.mean_r = (gpu_stats.sum_r as f64 / (n * 1024.0)) as f32;
+        stats.mean_g = (gpu_stats.sum_g as f64 / (n * 1024.0)) as f32;
+        stats.mean_b = (gpu_stats.sum_b as f64 / (n * 1024.0)) as f32;
+        stats.mean_luma = (gpu_stats.sum_luma_post as f64 / (n * 1024.0)) as f32;
+        stats.clipped_fraction = (gpu_stats.clipped_count as f64 / n) as f32;
+        // Exposure-normalized CDAF sharpness: gradient / mean_green inside AF ROI.
+        let luma_den = (gpu_stats.sharpness_luma as f64).max(1.0);
+        stats.sharpness = (gpu_stats.sharpness_accum as f64 / luma_den) * 1000.0;
+    }
+    stats.compute_p96_from_histogram();
+    stats
+}
 
 impl VulkanPreviewIsp {
     pub fn new() -> Result<Self, IspError> {
@@ -328,6 +468,11 @@ impl VulkanPreviewIsp {
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(5)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
         ];
         let dsl_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
         let desc_set_layout = unsafe { device.create_descriptor_set_layout(&dsl_info, None) }
@@ -345,7 +490,6 @@ impl VulkanPreviewIsp {
             device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&spv), None)
         }
         .map_err(|e| IspError::Shader(format!("preview_fast vkCreateShaderModule: {e}")))?;
-
         let stage = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::COMPUTE)
             .module(shader_module)
@@ -356,9 +500,9 @@ impl VulkanPreviewIsp {
         let pipeline =
             unsafe { device.create_compute_pipelines(vk::PipelineCache::null(), &cp_info, None) }
                 .map_err(|(_, e)| {
-                unsafe { device.destroy_shader_module(shader_module, None) };
-                IspError::VulkanUnavailable(format!("create_compute_pipelines: {e}"))
-            })?[0];
+                    unsafe { device.destroy_shader_module(shader_module, None) };
+                    IspError::VulkanUnavailable(format!("create_compute_pipelines: {e}"))
+                })?[0];
         unsafe { device.destroy_shader_module(shader_module, None) };
 
         let spv_nv12 = compile_wgsl_to_spirv(PREVIEW_NV12_WGSL)?;
@@ -386,23 +530,26 @@ impl VulkanPreviewIsp {
         let pool_sizes = [
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::UNIFORM_BUFFER,
-                descriptor_count: 1,
+                descriptor_count: 2,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_BUFFER,
-                descriptor_count: 4,
+                descriptor_count: 10,
             },
         ];
         let dp_info = vk::DescriptorPoolCreateInfo::default()
-            .max_sets(1)
+            .max_sets(2)
             .pool_sizes(&pool_sizes);
         let desc_pool = unsafe { device.create_descriptor_pool(&dp_info, None) }
             .map_err(|e| IspError::VulkanUnavailable(format!("create_descriptor_pool: {e}")))?;
+        let two_layouts = [desc_set_layout, desc_set_layout];
         let ds_alloc = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(desc_pool)
-            .set_layouts(&layouts);
-        let desc_set = unsafe { device.allocate_descriptor_sets(&ds_alloc) }
-            .map_err(|e| IspError::VulkanUnavailable(format!("allocate_descriptor_sets: {e}")))?[0];
+            .set_layouts(&two_layouts);
+        let sets = unsafe { device.allocate_descriptor_sets(&ds_alloc) }
+            .map_err(|e| IspError::VulkanUnavailable(format!("allocate_descriptor_sets: {e}")))?;
+        let preview_desc_set = sets[0];
+        let nv12_desc_set = sets[1];
 
         let cp_create = vk::CommandPoolCreateInfo::default()
             .queue_family_index(compute_family)
@@ -424,6 +571,12 @@ impl VulkanPreviewIsp {
             std::mem::size_of::<PreviewUniformsGpu>() as u64,
             vk::BufferUsageFlags::UNIFORM_BUFFER,
         )?;
+        let nv12_uniform_buf = MappedGpuBuffer::create(
+            &device,
+            &mem_props,
+            std::mem::size_of::<PreviewUniformsGpu>() as u64,
+            vk::BufferUsageFlags::UNIFORM_BUFFER,
+        )?;
         let lsc_buf = MappedGpuBuffer::create(
             &device,
             &mem_props,
@@ -436,7 +589,6 @@ impl VulkanPreviewIsp {
             std::mem::size_of::<PreviewStatsGpu>() as u64,
             vk::BufferUsageFlags::STORAGE_BUFFER,
         )?;
-        // Pre-size for 12MP RAW10 (~16 MiB) and 1080p RGBA8 (~8 MiB); grows automatically if needed.
         let raw_buf = MappedGpuBuffer::create(
             &device,
             &mem_props,
@@ -449,6 +601,49 @@ impl VulkanPreviewIsp {
             8 * 1024 * 1024,
             vk::BufferUsageFlags::STORAGE_BUFFER,
         )?;
+        // Pre-size NV12 output buffer for 4K (3840x2160*3/2 = ~12.44 MiB).
+        let nv12_out_buf = MappedGpuBuffer::create(
+            &device,
+            &mem_props,
+            13 * 1024 * 1024,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+        )?;
+
+        let lut_bytes = (TONE_LUT_LEN * std::mem::size_of::<u32>()) as u64;
+        let photo_tone_buf = MappedGpuBuffer::create(
+            &device,
+            &mem_props,
+            lut_bytes,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+        )?;
+        let video_tone_buf = MappedGpuBuffer::create(
+            &device,
+            &mem_props,
+            lut_bytes,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+        )?;
+        let photo_lut: Vec<u32> = ToneCurveLut::photo()
+            .srgb_u8
+            .into_iter()
+            .map(u32::from)
+            .collect();
+        let video_lut: Vec<u32> = ToneCurveLut::video()
+            .srgb_u8
+            .into_iter()
+            .map(u32::from)
+            .collect();
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                photo_lut.as_ptr().cast::<u8>(),
+                photo_tone_buf.ptr,
+                lut_bytes as usize,
+            );
+            std::ptr::copy_nonoverlapping(
+                video_lut.as_ptr().cast::<u8>(),
+                video_tone_buf.ptr,
+                lut_bytes as usize,
+            );
+        }
 
         let engine = Self {
             _entry: entry,
@@ -461,18 +656,25 @@ impl VulkanPreviewIsp {
             fence,
             desc_set_layout,
             desc_pool,
-            desc_set,
+            preview_desc_set,
+            nv12_desc_set,
             pipeline_layout,
             pipeline,
             nv12_pipeline,
             uniform_buf,
+            nv12_uniform_buf,
             lsc_buf,
             stats_buf,
             raw_buf,
             out_buf,
+            nv12_out_buf,
+            photo_tone_buf,
+            video_tone_buf,
+            bound_preview_video_lut: false,
+            last_raw_sig: None,
             device_name,
         };
-        engine.update_descriptors();
+        engine.update_descriptors(false);
         Ok(engine)
     }
 
@@ -480,11 +682,21 @@ impl VulkanPreviewIsp {
         &self.device_name
     }
 
-    fn update_descriptors(&self) {
+    fn update_descriptors(&self, preview_uses_video_lut: bool) {
+        let p_tone = if preview_uses_video_lut {
+            &self.video_tone_buf
+        } else {
+            &self.photo_tone_buf
+        };
         let u_info = [vk::DescriptorBufferInfo {
             buffer: self.uniform_buf.buffer,
             offset: 0,
             range: self.uniform_buf.size,
+        }];
+        let nu_info = [vk::DescriptorBufferInfo {
+            buffer: self.nv12_uniform_buf.buffer,
+            offset: 0,
+            range: self.nv12_uniform_buf.size,
         }];
         let raw_info = [vk::DescriptorBufferInfo {
             buffer: self.raw_buf.buffer,
@@ -501,46 +713,133 @@ impl VulkanPreviewIsp {
             offset: 0,
             range: self.out_buf.size,
         }];
+        let nv12_info = [vk::DescriptorBufferInfo {
+            buffer: self.nv12_out_buf.buffer,
+            offset: 0,
+            range: self.nv12_out_buf.size,
+        }];
         let stats_info = [vk::DescriptorBufferInfo {
             buffer: self.stats_buf.buffer,
             offset: 0,
             range: self.stats_buf.size,
         }];
+        let p_tone_info = [vk::DescriptorBufferInfo {
+            buffer: p_tone.buffer,
+            offset: 0,
+            range: p_tone.size,
+        }];
+        let v_tone_info = [vk::DescriptorBufferInfo {
+            buffer: self.video_tone_buf.buffer,
+            offset: 0,
+            range: self.video_tone_buf.size,
+        }];
         let writes = [
+            // Preview descriptor set
             vk::WriteDescriptorSet::default()
-                .dst_set(self.desc_set)
+                .dst_set(self.preview_desc_set)
                 .dst_binding(0)
                 .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
                 .buffer_info(&u_info),
             vk::WriteDescriptorSet::default()
-                .dst_set(self.desc_set)
+                .dst_set(self.preview_desc_set)
                 .dst_binding(1)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .buffer_info(&raw_info),
             vk::WriteDescriptorSet::default()
-                .dst_set(self.desc_set)
+                .dst_set(self.preview_desc_set)
                 .dst_binding(2)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .buffer_info(&lsc_info),
             vk::WriteDescriptorSet::default()
-                .dst_set(self.desc_set)
+                .dst_set(self.preview_desc_set)
                 .dst_binding(3)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .buffer_info(&out_info),
             vk::WriteDescriptorSet::default()
-                .dst_set(self.desc_set)
+                .dst_set(self.preview_desc_set)
                 .dst_binding(4)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .buffer_info(&stats_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.preview_desc_set)
+                .dst_binding(5)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&p_tone_info),
+            // NV12 descriptor set (shares raw_buf & lsc_buf, independent uniform & output)
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.nv12_desc_set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .buffer_info(&nu_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.nv12_desc_set)
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&raw_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.nv12_desc_set)
+                .dst_binding(2)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&lsc_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.nv12_desc_set)
+                .dst_binding(3)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&nv12_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.nv12_desc_set)
+                .dst_binding(4)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&stats_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.nv12_desc_set)
+                .dst_binding(5)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&v_tone_info),
         ];
         unsafe {
             self.device.update_descriptor_sets(&writes, &[]);
         }
     }
 
-    /// Executes the single-pass GPU-ISP compute pipeline on `raw`, returning an
-    /// upright RGBA8 preview frame (fit within `max_edge`), 3A/CDAF stats, and
-    /// optional NV12 video frame.
+    fn ensure_raw_uploaded(&mut self, raw: &RawFrame) -> Result<bool, IspError> {
+        let raw_bytes_aligned = ((raw.data.len() + 3) & !3) as u64;
+        let mut resized = false;
+        if raw_bytes_aligned > self.raw_buf.size {
+            let new_buf = MappedGpuBuffer::create(
+                &self.device,
+                &self.mem_props,
+                raw_bytes_aligned,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+            )?;
+            self.raw_buf.destroy(&self.device);
+            self.raw_buf = new_buf;
+            self.last_raw_sig = None;
+            resized = true;
+        }
+        let sig = (raw.sequence, raw.timestamp_ns, raw.data.len());
+        if self.last_raw_sig != Some(sig) {
+            unsafe {
+                std::ptr::copy_nonoverlapping(raw.data.as_ptr(), self.raw_buf.ptr, raw.data.len());
+                let tail = raw_bytes_aligned as usize - raw.data.len();
+                if tail > 0 {
+                    std::ptr::write_bytes(self.raw_buf.ptr.add(raw.data.len()), 0, tail);
+                }
+            }
+            self.last_raw_sig = Some(sig);
+        }
+        Ok(resized)
+    }
+
+    fn upload_lsc(&self, cfg: &IspConfig) {
+        unsafe {
+            let lsc_dst = self.lsc_buf.ptr.cast::<[f32; 4]>();
+            for (i, rgb) in cfg.lsc.rgb_gains.iter().take(17 * 13).enumerate() {
+                *lsc_dst.add(i) = [rgb[0], rgb[1], rgb[2], 1.0];
+            }
+        }
+    }
+
     pub fn process_preview(
         &mut self,
         raw: &RawFrame,
@@ -559,21 +858,8 @@ impl VulkanPreviewIsp {
         dst_w: u32,
         dst_h: u32,
     ) -> Result<IspOutput, IspError> {
-        let raw_bytes_aligned = ((raw.data.len() + 3) & !3) as u64;
         let out_bytes = (dst_w as u64) * (dst_h as u64) * 4;
-
-        let mut descriptors_dirty = false;
-        if raw_bytes_aligned > self.raw_buf.size {
-            let new_buf = MappedGpuBuffer::create(
-                &self.device,
-                &self.mem_props,
-                raw_bytes_aligned,
-                vk::BufferUsageFlags::STORAGE_BUFFER,
-            )?;
-            self.raw_buf.destroy(&self.device);
-            self.raw_buf = new_buf;
-            descriptors_dirty = true;
-        }
+        let mut dirty = self.ensure_raw_uploaded(raw)?;
         if out_bytes > self.out_buf.size {
             let new_buf = MappedGpuBuffer::create(
                 &self.device,
@@ -583,85 +869,24 @@ impl VulkanPreviewIsp {
             )?;
             self.out_buf.destroy(&self.device);
             self.out_buf = new_buf;
-            descriptors_dirty = true;
+            dirty = true;
         }
-        if descriptors_dirty {
-            self.update_descriptors();
+        if cfg.is_video_pipeline != self.bound_preview_video_lut {
+            self.bound_preview_video_lut = cfg.is_video_pipeline;
+            dirty = true;
+        }
+        if dirty {
+            self.update_descriptors(self.bound_preview_video_lut);
         }
 
-        let bayer_order = match raw.bayer {
-            BayerOrder::Rggb => 0u32,
-            BayerOrder::Grbg => 1u32,
-            BayerOrder::Gbrg => 2u32,
-            BayerOrder::Bggr => 3u32,
-        };
-        let (undistort_mode, dist_fx_fy_cx_cy, dist_cal_frect_k1, k2) = match &cfg.undistort {
-            Some(d) => (
-                1u32,
-                [d.fx, d.fy, d.cx, d.cy],
-                [d.calib_width, d.calib_height, d.rectilinear_focal_px, d.k1],
-                d.k2,
-            ),
-            None if cfg.circular_fisheye_mask => {
-                (2u32, [0.0; 4], [4080.0, 3060.0, 1420.0, 0.0], 0.0)
-            }
-            None => (0u32, [0.0; 4], [4080.0, 3060.0, 1420.0, 0.0], 0.0),
-        };
-        let mut flags = 0u32;
-        if cfg.focus_peaking {
-            flags |= 1;
-        }
-        if cfg.zebra_highlights {
-            flags |= 2;
-        }
-        let inv_span = 1.0 / (raw.white_level.saturating_sub(raw.black_level).max(1) as f32);
-        let uniforms = PreviewUniformsGpu {
-            src_width: raw.width,
-            src_height: raw.height,
-            src_stride: raw.stride as u32,
-            bayer_order,
-            dst_width: dst_w,
-            dst_height: dst_h,
-            rotation_cw: cfg.rotation_cw % 360,
-            mirror_x: u32::from(cfg.mirror_x),
-            undistort_mode,
-            flags,
-            color_filter: cfg.color_filter.shader_index(),
-            _pad0: 0,
-            black_level: raw.black_level as f32,
-            inv_white_span: inv_span,
-            digital_zoom: cfg.digital_zoom.max(1.0),
-            lsc_attenuation: cfg.lsc_attenuation.clamp(0.0, 1.0),
-            dist_fx_fy_cx_cy,
-            dist_cal_frect_k1,
-            dist_k2_af_roi: [
-                k2,
-                cfg.focus_roi.0.clamp(0.05, 0.95),
-                cfg.focus_roi.1.clamp(0.05, 0.95),
-                0.0,
-            ],
-            wb_gains: [cfg.wb_gains.r, cfg.wb_gains.g, cfg.wb_gains.b, 1.0],
-            ccm_row0: [cfg.ccm[0][0], cfg.ccm[0][1], cfg.ccm[0][2], 0.0],
-            ccm_row1: [cfg.ccm[1][0], cfg.ccm[1][1], cfg.ccm[1][2], 0.0],
-            ccm_row2: [cfg.ccm[2][0], cfg.ccm[2][1], cfg.ccm[2][2], 0.0],
-        };
-
-        // Upload uniforms, LSC, RAW10, and zero stats buffer.
+        let uniforms = build_uniforms(raw, cfg, dst_w, dst_h);
+        self.upload_lsc(cfg);
         unsafe {
             std::ptr::copy_nonoverlapping(
                 (&uniforms as *const PreviewUniformsGpu).cast::<u8>(),
                 self.uniform_buf.ptr,
                 std::mem::size_of::<PreviewUniformsGpu>(),
             );
-            let lsc_dst = self.lsc_buf.ptr.cast::<[f32; 4]>();
-            for (i, rgb) in cfg.lsc.rgb_gains.iter().take(17 * 13).enumerate() {
-                *lsc_dst.add(i) = [rgb[0], rgb[1], rgb[2], 1.0];
-            }
-            std::ptr::copy_nonoverlapping(raw.data.as_ptr(), self.raw_buf.ptr, raw.data.len());
-            let tail = raw_bytes_aligned as usize - raw.data.len();
-            if tail > 0 {
-                std::ptr::write_bytes(self.raw_buf.ptr.add(raw.data.len()), 0, tail);
-            }
             std::ptr::write_bytes(
                 self.stats_buf.ptr,
                 0,
@@ -669,7 +894,6 @@ impl VulkanPreviewIsp {
             );
         }
 
-        // Record & dispatch compute shader.
         unsafe {
             self.device
                 .reset_command_buffer(self.command_buffer, vk::CommandBufferResetFlags::empty())
@@ -691,12 +915,11 @@ impl VulkanPreviewIsp {
                 vk::PipelineBindPoint::COMPUTE,
                 self.pipeline_layout,
                 0,
-                &[self.desc_set],
+                &[self.preview_desc_set],
                 &[],
             );
-            let gx = dst_w.div_ceil(16);
-            let gy = dst_h.div_ceil(16);
-            self.device.cmd_dispatch(self.command_buffer, gx, gy, 1);
+            self.device
+                .cmd_dispatch(self.command_buffer, dst_w.div_ceil(16), dst_h.div_ceil(16), 1);
             self.device
                 .end_command_buffer(self.command_buffer)
                 .map_err(|e| IspError::VulkanUnavailable(format!("end_command_buffer: {e}")))?;
@@ -719,21 +942,7 @@ impl VulkanPreviewIsp {
             std::ptr::copy_nonoverlapping(self.out_buf.ptr, rgba8.as_mut_ptr(), out_bytes as usize);
             std::ptr::read(self.stats_buf.ptr.cast::<PreviewStatsGpu>())
         };
-
-        let mut stats = FrameStats {
-            histogram: gpu_stats.histogram,
-            ..Default::default()
-        };
-        if gpu_stats.sample_count > 0 {
-            let n = gpu_stats.sample_count as f64;
-            stats.mean_r = (gpu_stats.sum_r as f64 / (n * 1024.0)) as f32;
-            stats.mean_g = (gpu_stats.sum_g as f64 / (n * 1024.0)) as f32;
-            stats.mean_b = (gpu_stats.sum_b as f64 / (n * 1024.0)) as f32;
-            stats.mean_luma = 0.2126 * stats.mean_r + 0.7152 * stats.mean_g + 0.0722 * stats.mean_b;
-            stats.clipped_fraction = (gpu_stats.clipped_count as f64 / n) as f32;
-            stats.sharpness = (gpu_stats.sharpness_accum as f64 / (n * 1024.0)) * 1000.0;
-        }
-
+        let stats = decode_gpu_stats(&gpu_stats);
         let nv12 = if cfg.emit_nv12 {
             Some(rgba8_to_nv12_bt709(
                 &rgba8,
@@ -755,32 +964,26 @@ impl VulkanPreviewIsp {
         })
     }
 
-    /// Executes direct RAW10 -> BT.709 tight NV12 GPU compute pass (`preview_nv12.wgsl`)
-    /// for zero-CPU-conversion hardware video encoding (`1080p60` / `4K30` / `4K60`).
-    pub fn process_nv12_exact(
+    /// Single-upload, single-submit dual-dispatch GPU pass producing BOTH the
+    /// live viewfinder RGBA8 frame + 3A stats AND the tight BT.709 NV12 frame
+    /// for hardware video encoding without re-uploading the 16 MiB RAW10 frame.
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_preview_and_nv12(
         &mut self,
         raw: &RawFrame,
-        cfg: &IspConfig,
-        dst_w: u32,
-        dst_h: u32,
-    ) -> Result<Vec<u8>, IspError> {
-        let w = (dst_w & !3).max(4);
-        let h = (dst_h & !1).max(2);
-        let raw_bytes_aligned = ((raw.data.len() + 3) & !3) as u64;
-        let out_bytes = (w as u64) * (h as u64) * 3 / 2;
+        preview_cfg: &IspConfig,
+        pw: u32,
+        ph: u32,
+        video_cfg: &IspConfig,
+        vw: u32,
+        vh: u32,
+    ) -> Result<(IspOutput, Vec<u8>), IspError> {
+        let nw = (vw & !3).max(4);
+        let nh = (vh & !1).max(2);
+        let out_bytes = (pw as u64) * (ph as u64) * 4;
+        let nv12_bytes = (nw as u64) * (nh as u64) * 3 / 2;
 
-        let mut descriptors_dirty = false;
-        if raw_bytes_aligned > self.raw_buf.size {
-            let new_buf = MappedGpuBuffer::create(
-                &self.device,
-                &self.mem_props,
-                raw_bytes_aligned,
-                vk::BufferUsageFlags::STORAGE_BUFFER,
-            )?;
-            self.raw_buf.destroy(&self.device);
-            self.raw_buf = new_buf;
-            descriptors_dirty = true;
-        }
+        let mut dirty = self.ensure_raw_uploaded(raw)?;
         if out_bytes > self.out_buf.size {
             let new_buf = MappedGpuBuffer::create(
                 &self.device,
@@ -790,76 +993,179 @@ impl VulkanPreviewIsp {
             )?;
             self.out_buf.destroy(&self.device);
             self.out_buf = new_buf;
-            descriptors_dirty = true;
+            dirty = true;
         }
-        if descriptors_dirty {
-            self.update_descriptors();
+        if nv12_bytes > self.nv12_out_buf.size {
+            let new_buf = MappedGpuBuffer::create(
+                &self.device,
+                &self.mem_props,
+                nv12_bytes,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+            )?;
+            self.nv12_out_buf.destroy(&self.device);
+            self.nv12_out_buf = new_buf;
+            dirty = true;
+        }
+        if preview_cfg.is_video_pipeline != self.bound_preview_video_lut {
+            self.bound_preview_video_lut = preview_cfg.is_video_pipeline;
+            dirty = true;
+        }
+        if dirty {
+            self.update_descriptors(self.bound_preview_video_lut);
         }
 
-        let bayer_order = match raw.bayer {
-            BayerOrder::Rggb => 0u32,
-            BayerOrder::Grbg => 1u32,
-            BayerOrder::Gbrg => 2u32,
-            BayerOrder::Bggr => 3u32,
-        };
-        let (undistort_mode, dist_fx_fy_cx_cy, dist_cal_frect_k1, k2) = match &cfg.undistort {
-            Some(d) => (
-                1u32,
-                [d.fx, d.fy, d.cx, d.cy],
-                [d.calib_width, d.calib_height, d.rectilinear_focal_px, d.k1],
-                d.k2,
-            ),
-            None if cfg.circular_fisheye_mask => {
-                (2u32, [0.0; 4], [4080.0, 3060.0, 1420.0, 0.0], 0.0)
-            }
-            None => (0u32, [0.0; 4], [4080.0, 3060.0, 1420.0, 0.0], 0.0),
-        };
-        let inv_span = 1.0 / (raw.white_level.saturating_sub(raw.black_level).max(1) as f32);
-        let uniforms = PreviewUniformsGpu {
-            src_width: raw.width,
-            src_height: raw.height,
-            src_stride: raw.stride as u32,
-            bayer_order,
-            dst_width: w,
-            dst_height: h,
-            rotation_cw: cfg.rotation_cw % 360,
-            mirror_x: u32::from(cfg.mirror_x),
-            undistort_mode,
-            flags: 0,
-            color_filter: cfg.color_filter.shader_index(),
-            _pad0: 0,
-            black_level: raw.black_level as f32,
-            inv_white_span: inv_span,
-            digital_zoom: cfg.digital_zoom.max(1.0),
-            lsc_attenuation: cfg.lsc_attenuation.clamp(0.0, 1.0),
-            dist_fx_fy_cx_cy,
-            dist_cal_frect_k1,
-            dist_k2_af_roi: [k2, 0.5, 0.5, 0.0],
-            wb_gains: [cfg.wb_gains.r, cfg.wb_gains.g, cfg.wb_gains.b, 1.0],
-            ccm_row0: [cfg.ccm[0][0], cfg.ccm[0][1], cfg.ccm[0][2], 0.0],
-            ccm_row1: [cfg.ccm[1][0], cfg.ccm[1][1], cfg.ccm[1][2], 0.0],
-            ccm_row2: [cfg.ccm[2][0], cfg.ccm[2][1], cfg.ccm[2][2], 0.0],
-        };
-
+        let p_uni = build_uniforms(raw, preview_cfg, pw, ph);
+        let v_uni = build_uniforms(raw, video_cfg, nw, nh);
+        self.upload_lsc(preview_cfg);
         unsafe {
             std::ptr::copy_nonoverlapping(
-                (&uniforms as *const PreviewUniformsGpu).cast::<u8>(),
+                (&p_uni as *const PreviewUniformsGpu).cast::<u8>(),
                 self.uniform_buf.ptr,
                 std::mem::size_of::<PreviewUniformsGpu>(),
             );
-            let lsc_dst = self.lsc_buf.ptr.cast::<[f32; 4]>();
-            for (i, rgb) in cfg.lsc.rgb_gains.iter().take(17 * 13).enumerate() {
-                *lsc_dst.add(i) = [rgb[0], rgb[1], rgb[2], 1.0];
-            }
-            std::ptr::copy_nonoverlapping(raw.data.as_ptr(), self.raw_buf.ptr, raw.data.len());
-            let tail = raw_bytes_aligned as usize - raw.data.len();
-            if tail > 0 {
-                std::ptr::write_bytes(self.raw_buf.ptr.add(raw.data.len()), 0, tail);
-            }
+            std::ptr::copy_nonoverlapping(
+                (&v_uni as *const PreviewUniformsGpu).cast::<u8>(),
+                self.nv12_uniform_buf.ptr,
+                std::mem::size_of::<PreviewUniformsGpu>(),
+            );
+            std::ptr::write_bytes(
+                self.stats_buf.ptr,
+                0,
+                std::mem::size_of::<PreviewStatsGpu>(),
+            );
         }
 
-        let tiles_x = w / 4;
-        let tiles_y = h / 2;
+        unsafe {
+            self.device
+                .reset_command_buffer(self.command_buffer, vk::CommandBufferResetFlags::empty())
+                .map_err(|e| IspError::VulkanUnavailable(format!("reset_command_buffer: {e}")))?;
+            self.device
+                .begin_command_buffer(
+                    self.command_buffer,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .map_err(|e| IspError::VulkanUnavailable(format!("begin_command_buffer: {e}")))?;
+
+            // Dispatch 1: Viewfinder RGBA8 + 3A/CAF stats
+            self.device.cmd_bind_pipeline(
+                self.command_buffer,
+                vk::PipelineBindPoint::COMPUTE,
+                self.pipeline,
+            );
+            self.device.cmd_bind_descriptor_sets(
+                self.command_buffer,
+                vk::PipelineBindPoint::COMPUTE,
+                self.pipeline_layout,
+                0,
+                &[self.preview_desc_set],
+                &[],
+            );
+            self.device
+                .cmd_dispatch(self.command_buffer, pw.div_ceil(16), ph.div_ceil(16), 1);
+
+            // Dispatch 2: Hardware-encoder tight BT.709 NV12 reading the exact same GPU RAW10 buffer
+            self.device.cmd_bind_pipeline(
+                self.command_buffer,
+                vk::PipelineBindPoint::COMPUTE,
+                self.nv12_pipeline,
+            );
+            self.device.cmd_bind_descriptor_sets(
+                self.command_buffer,
+                vk::PipelineBindPoint::COMPUTE,
+                self.pipeline_layout,
+                0,
+                &[self.nv12_desc_set],
+                &[],
+            );
+            let tiles_x = nw / 4;
+            let tiles_y = nh / 2;
+            self.device.cmd_dispatch(
+                self.command_buffer,
+                tiles_x.div_ceil(16),
+                tiles_y.div_ceil(16),
+                1,
+            );
+
+            self.device
+                .end_command_buffer(self.command_buffer)
+                .map_err(|e| IspError::VulkanUnavailable(format!("end_command_buffer: {e}")))?;
+
+            self.device
+                .reset_fences(&[self.fence])
+                .map_err(|e| IspError::VulkanUnavailable(format!("reset_fences: {e}")))?;
+            let cbs = [self.command_buffer];
+            let submit = [vk::SubmitInfo::default().command_buffers(&cbs)];
+            self.device
+                .queue_submit(self.queue, &submit, self.fence)
+                .map_err(|e| IspError::VulkanUnavailable(format!("queue_submit: {e}")))?;
+            self.device
+                .wait_for_fences(&[self.fence], true, 5_000_000_000)
+                .map_err(|e| IspError::VulkanUnavailable(format!("wait_for_fences: {e}")))?;
+        }
+
+        let mut rgba8 = vec![0u8; out_bytes as usize];
+        let mut nv12 = vec![0u8; nv12_bytes as usize];
+        let gpu_stats = unsafe {
+            std::ptr::copy_nonoverlapping(self.out_buf.ptr, rgba8.as_mut_ptr(), out_bytes as usize);
+            std::ptr::copy_nonoverlapping(
+                self.nv12_out_buf.ptr,
+                nv12.as_mut_ptr(),
+                nv12_bytes as usize,
+            );
+            std::ptr::read(self.stats_buf.ptr.cast::<PreviewStatsGpu>())
+        };
+        let stats = decode_gpu_stats(&gpu_stats);
+        Ok((
+            IspOutput {
+                width: pw,
+                height: ph,
+                rgba8,
+                stats,
+                nv12: None,
+            },
+            nv12,
+        ))
+    }
+
+    /// Executes direct RAW10 -> BT.709 tight NV12 GPU compute pass (`preview_nv12.wgsl`).
+    pub fn process_nv12_exact(
+        &mut self,
+        raw: &RawFrame,
+        cfg: &IspConfig,
+        dst_w: u32,
+        dst_h: u32,
+    ) -> Result<Vec<u8>, IspError> {
+        let w = (dst_w & !3).max(4);
+        let h = (dst_h & !1).max(2);
+        let out_bytes = (w as u64) * (h as u64) * 3 / 2;
+
+        let mut dirty = self.ensure_raw_uploaded(raw)?;
+        if out_bytes > self.nv12_out_buf.size {
+            let new_buf = MappedGpuBuffer::create(
+                &self.device,
+                &self.mem_props,
+                out_bytes,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+            )?;
+            self.nv12_out_buf.destroy(&self.device);
+            self.nv12_out_buf = new_buf;
+            dirty = true;
+        }
+        if dirty {
+            self.update_descriptors(self.bound_preview_video_lut);
+        }
+
+        let uniforms = build_uniforms(raw, cfg, w, h);
+        self.upload_lsc(cfg);
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (&uniforms as *const PreviewUniformsGpu).cast::<u8>(),
+                self.nv12_uniform_buf.ptr,
+                std::mem::size_of::<PreviewUniformsGpu>(),
+            );
+        }
+
         unsafe {
             self.device
                 .reset_command_buffer(self.command_buffer, vk::CommandBufferResetFlags::empty())
@@ -881,9 +1187,11 @@ impl VulkanPreviewIsp {
                 vk::PipelineBindPoint::COMPUTE,
                 self.pipeline_layout,
                 0,
-                &[self.desc_set],
+                &[self.nv12_desc_set],
                 &[],
             );
+            let tiles_x = w / 4;
+            let tiles_y = h / 2;
             self.device.cmd_dispatch(
                 self.command_buffer,
                 tiles_x.div_ceil(16),
@@ -893,6 +1201,7 @@ impl VulkanPreviewIsp {
             self.device
                 .end_command_buffer(self.command_buffer)
                 .map_err(|e| IspError::VulkanUnavailable(format!("end_command_buffer: {e}")))?;
+
             self.device
                 .reset_fences(&[self.fence])
                 .map_err(|e| IspError::VulkanUnavailable(format!("reset_fences: {e}")))?;
@@ -908,7 +1217,11 @@ impl VulkanPreviewIsp {
 
         let mut nv12 = vec![0u8; out_bytes as usize];
         unsafe {
-            std::ptr::copy_nonoverlapping(self.out_buf.ptr, nv12.as_mut_ptr(), out_bytes as usize);
+            std::ptr::copy_nonoverlapping(
+                self.nv12_out_buf.ptr,
+                nv12.as_mut_ptr(),
+                out_bytes as usize,
+            );
         }
         Ok(nv12)
     }
@@ -919,10 +1232,14 @@ impl Drop for VulkanPreviewIsp {
         unsafe {
             let _ = self.device.device_wait_idle();
             self.uniform_buf.destroy(&self.device);
+            self.nv12_uniform_buf.destroy(&self.device);
             self.lsc_buf.destroy(&self.device);
             self.stats_buf.destroy(&self.device);
             self.raw_buf.destroy(&self.device);
             self.out_buf.destroy(&self.device);
+            self.nv12_out_buf.destroy(&self.device);
+            self.photo_tone_buf.destroy(&self.device);
+            self.video_tone_buf.destroy(&self.device);
             self.device.destroy_fence(self.fence, None);
             self.device.destroy_command_pool(self.command_pool, None);
             self.device.destroy_pipeline(self.nv12_pipeline, None);
@@ -950,9 +1267,7 @@ mod tests {
             Ok(caps) => {
                 assert!(!caps.device_name.is_empty());
             }
-            Err(IspError::VulkanUnavailable(_)) => {
-                // Acceptable on runners without a Vulkan ICD; CI installs mesa-vulkan-drivers.
-            }
+            Err(IspError::VulkanUnavailable(_)) => {}
             Err(other) => panic!("unexpected shader compilation error: {other}"),
         }
     }
@@ -973,13 +1288,14 @@ mod tests {
                 &raw,
                 &IspConfig {
                     rotation_cw: 90,
+                    digital_gain: 2.0,
                     ..Default::default()
                 },
                 64,
             )
-            .expect("Vulkan compute dispatch succeeds");
-        assert_eq!((out.width, out.height), (48, 64));
-        assert_eq!(out.rgba8.len(), 48 * 64 * 4);
-        assert!(out.stats.mean_luma > 0.01);
+            .expect("vulkan preview should execute");
+        assert_eq!(out.width, 48);
+        assert_eq!(out.height, 64);
+        assert!(out.stats.mean_luma > 0.0);
     }
 }

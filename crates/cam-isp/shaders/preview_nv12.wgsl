@@ -1,7 +1,8 @@
 // Direct single-pass RAW10 -> BT.709 NV12 GPU-ISP compute shader for high-FPS
 // Iris VPU20 hardware video recording (720p60 / 1080p60 / 4K30 / 4K60 / 21:9).
-// Each invocation processes a 4x2 pixel tile and performs 32-bit aligned writes to
-// the tight Y plane and interleaved UV plane with zero CPU conversion overhead.
+// Uses the fast IEEE-754 Tone LUT (zero per-pixel pow()), 3-stage digital shadow
+// lift, highlight rolloff, real-time EIS UV stabilization offset, and 32-bit
+// coalesced writes to tight Y and UV planes.
 
 struct PreviewUniforms {
     src_width: u32,
@@ -22,17 +23,23 @@ struct PreviewUniforms {
     lsc_attenuation: f32,
     dist_fx_fy_cx_cy: vec4<f32>,
     dist_cal_frect_k1: vec4<f32>,
-    dist_k2_af_roi: vec4<f32>,
-    wb_gains: vec4<f32>,
-    ccm_row0: vec4<f32>,
-    ccm_row1: vec4<f32>,
-    ccm_row2: vec4<f32>,
+    dist_k2_af_roi: vec4<f32>, // [k2, af_u, af_v, digital_gain]
+    wb_gains: vec4<f32>,       // [wb_r, wb_g, wb_b, sharpen_strength]
+    ccm_row0: vec4<f32>,       // [m00, m01, m02, eis_u]
+    ccm_row1: vec4<f32>,       // [m10, m11, m12, eis_v]
+    ccm_row2: vec4<f32>,       // [m20, m21, m22, white_level]
 }
+
+const TONE_RANGE: f32 = 4.0;
+const TONE_BIT_BASE: u32 = 0x39000000u;
+const TONE_BIT_SHIFT: u32 = 16u;
+const CLIP_RAMP: f32 = 120.0;
 
 @group(0) @binding(0) var<uniform> params: PreviewUniforms;
 @group(0) @binding(1) var<storage, read> raw_bytes: array<u32>;
 @group(0) @binding(2) var<storage, read> lsc_grid: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read_write> out_nv12: array<u32>;
+@group(0) @binding(5) var<storage, read> tone_lut: array<u32>;
 
 fn read_u8(byte_offset: u32) -> u32 {
     let word = raw_bytes[byte_offset >> 2u];
@@ -40,7 +47,7 @@ fn read_u8(byte_offset: u32) -> u32 {
     return (word >> shift) & 0xffu;
 }
 
-fn read_raw10(x: u32, y: u32) -> f32 {
+fn read_raw10_dn(x: u32, y: u32) -> f32 {
     let cx = min(x, params.src_width - 1u);
     let cy = min(y, params.src_height - 1u);
     let group = cx >> 2u;
@@ -49,8 +56,7 @@ fn read_raw10(x: u32, y: u32) -> f32 {
     let msb = read_u8(base + lane);
     let lsb_byte = read_u8(base + 4u);
     let lsb = (lsb_byte >> (lane * 2u)) & 3u;
-    let dn = f32((msb << 2u) | lsb);
-    return max(0.0, (dn - params.black_level) * params.inv_white_span);
+    return f32((msb << 2u) | lsb);
 }
 
 fn sample_lsc(u: f32, v: f32) -> vec3<f32> {
@@ -71,29 +77,40 @@ fn sample_lsc(u: f32, v: f32) -> vec3<f32> {
     return mix(vec3<f32>(1.0), raw_gain, params.lsc_attenuation);
 }
 
-fn sample_bayer_quad(x: u32, y: u32) -> vec3<f32> {
+fn sample_bayer_quad_dn(x: u32, y: u32) -> vec4<f32> {
     let bx = min(x & 0xfffffffeu, max(params.src_width, 2u) - 2u);
     let by = min(y & 0xfffffffeu, max(params.src_height, 2u) - 2u);
-    let p00 = read_raw10(bx, by);
-    let p10 = read_raw10(bx + 1u, by);
-    let p01 = read_raw10(bx, by + 1u);
-    let p11 = read_raw10(bx + 1u, by + 1u);
+    let p00 = read_raw10_dn(bx, by);
+    let p10 = read_raw10_dn(bx + 1u, by);
+    let p01 = read_raw10_dn(bx, by + 1u);
+    let p11 = read_raw10_dn(bx + 1u, by + 1u);
 
     if (params.bayer_order == 0u) {
-        return vec3<f32>(p00, 0.5 * (p10 + p01), p11);
+        return vec4<f32>(p00, p10, p01, p11);
     } else if (params.bayer_order == 1u) {
-        return vec3<f32>(p10, 0.5 * (p00 + p11), p01);
+        return vec4<f32>(p10, p00, p11, p01);
     } else if (params.bayer_order == 2u) {
-        return vec3<f32>(p01, 0.5 * (p00 + p11), p10);
+        return vec4<f32>(p01, p00, p11, p10);
     } else {
-        return vec3<f32>(p11, 0.5 * (p10 + p01), p00);
+        return vec4<f32>(p11, p10, p01, p00);
     }
 }
 
-fn filmic_srgb(x: vec3<f32>) -> vec3<f32> {
-    let v = max(x, vec3<f32>(0.0));
-    let mapped = (v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14);
-    return pow(clamp(mapped, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
+fn lift_rgb(v: vec3<f32>, digital: f32) -> vec3<f32> {
+    let p = max(v, vec3<f32>(0.0));
+    return (p * digital) / (vec3<f32>(1.0) + (digital - 1.0) * p);
+}
+
+fn tone_lookup_f(v: f32) -> f32 {
+    if !(v > 0.0) {
+        return f32(tone_lut[0u]) / 255.0;
+    }
+    let bits = bitcast<u32>(min(v, TONE_RANGE));
+    if (bits <= TONE_BIT_BASE) {
+        return f32(tone_lut[0u]) / 255.0;
+    }
+    let idx = min((bits - TONE_BIT_BASE) >> TONE_BIT_SHIFT, 1920u);
+    return f32(tone_lut[idx]) / 255.0;
 }
 
 fn apply_color_filter(rgb_in: vec3<f32>, du_orig: f32, dv_orig: f32) -> vec3<f32> {
@@ -103,7 +120,7 @@ fn apply_color_filter(rgb_in: vec3<f32>, du_orig: f32, dv_orig: f32) -> vec3<f32
     }
     let luma = dot(rgb_in, vec3<f32>(0.2126, 0.7152, 0.0722));
     if (f == 1u) {
-        let sat = mix(vec3<f32>(luma), rgb_in, 1.22);
+        let sat = mix(vec3<f32>(luma), rgb_in, 1.24);
         return clamp((sat - 0.5) * 1.08 + 0.5, vec3<f32>(0.0), vec3<f32>(1.0));
     } else if (f == 2u) {
         let c = clamp((rgb_in - 0.5) * 1.14 + 0.5, vec3<f32>(0.0), vec3<f32>(1.0));
@@ -131,25 +148,9 @@ fn apply_color_filter(rgb_in: vec3<f32>, du_orig: f32, dv_orig: f32) -> vec3<f32
     }
 }
 
-fn eval_srgb(px: u32, py: u32) -> vec3<f32> {
+fn eval_srgb(px: u32, py: u32, crop_x: f32, crop_y: f32) -> vec3<f32> {
     let du_orig = (f32(px) + 0.5) / f32(params.dst_width);
     let dv_orig = (f32(py) + 0.5) / f32(params.dst_height);
-
-    var up_w = f32(params.src_width);
-    var up_h = f32(params.src_height);
-    if (params.rotation_cw == 90u || params.rotation_cw == 270u) {
-        up_w = f32(params.src_height);
-        up_h = f32(params.src_width);
-    }
-    let src_aspect = up_w / max(up_h, 1.0);
-    let dst_aspect = f32(params.dst_width) / max(f32(params.dst_height), 1.0);
-    var crop_x = 1.0;
-    var crop_y = 1.0;
-    if (dst_aspect > src_aspect) {
-        crop_y = src_aspect / dst_aspect;
-    } else {
-        crop_x = dst_aspect / src_aspect;
-    }
 
     var du = 0.5 + (du_orig - 0.5) * crop_x;
     let dv = 0.5 + (dv_orig - 0.5) * crop_y;
@@ -171,7 +172,8 @@ fn eval_srgb(px: u32, py: u32) -> vec3<f32> {
     }
 
     let zoom = max(params.digital_zoom, 1.0);
-    var uv = vec2<f32>((su - 0.5) / zoom + 0.5, (sv - 0.5) / zoom + 0.5);
+    let eis_off = vec2<f32>(params.ccm_row0.w, params.ccm_row1.w);
+    var uv = vec2<f32>((su - 0.5) / zoom + 0.5, (sv - 0.5) / zoom + 0.5) + eis_off;
     var fisheye_mask = 1.0;
 
     if (params.undistort_mode == 1u) {
@@ -193,7 +195,7 @@ fn eval_srgb(px: u32, py: u32) -> vec3<f32> {
         uv = vec2<f32>(
             (params.dist_fx_fy_cx_cy.z + x_rect * scale * params.dist_fx_fy_cx_cy.x) / cal_w,
             (params.dist_fx_fy_cx_cy.w + y_rect * scale * params.dist_fx_fy_cx_cy.y) / cal_h
-        );
+        ) + eis_off;
     } else if (params.undistort_mode == 2u) {
         let aspect_v = f32(params.dst_height) / max(f32(params.dst_width), 1.0);
         let radial = length(vec2<f32>(du_orig - 0.5, (dv_orig - 0.5) * aspect_v));
@@ -207,18 +209,46 @@ fn eval_srgb(px: u32, py: u32) -> vec3<f32> {
     let sx = u32(uvc.x * f32(max(params.src_width, 1u) - 1u));
     let sy = u32(uvc.y * f32(max(params.src_height, 1u) - 1u));
 
-    var linear_rgb = sample_bayer_quad(sx, sy) * sample_lsc(uvc.x, uvc.y);
+    let q0 = sample_bayer_quad_dn(sx, sy);
+    let brightest = max(max(q0.x, q0.y), max(q0.z, q0.w));
+    let white_lvl = max(params.ccm_row2.w, 950.0);
+    let knee = white_lvl - CLIP_RAMP;
+
+    let lsc = sample_lsc(uvc.x, uvc.y);
+    var linear_rgb = max(vec3<f32>(q0.x, 0.5 * (q0.y + q0.z), q0.w) - vec3<f32>(params.black_level), vec3<f32>(0.0)) * params.inv_white_span * lsc;
     if (!in_bounds) {
         linear_rgb = vec3<f32>(0.0);
     }
 
-    var rgb = linear_rgb * params.wb_gains.rgb;
+    let digital = max(params.dist_k2_af_roi.w, 1.0);
+    var rgb = lift_rgb(linear_rgb * params.wb_gains.rgb, digital);
+
+    if (brightest > knee && in_bounds) {
+        let clipping = clamp((brightest - knee) / CLIP_RAMP, 0.0, 1.0);
+        let cr = q0.x >= knee;
+        let cg = q0.y >= knee || q0.z >= knee;
+        let cb = q0.w >= knee;
+        var held = 0.0;
+        if (!cr) { held = max(held, rgb.r); }
+        if (!cg) { held = max(held, rgb.g); }
+        if (!cb) { held = max(held, rgb.b); }
+        if (cr) { rgb.r = max(rgb.r, held); }
+        if (cg) { rgb.g = max(rgb.g, held); }
+        if (cb) { rgb.b = max(rgb.b, held); }
+        let strongest = max(max(rgb.r, rgb.g), rgb.b);
+        let weakest = min(min(rgb.r, rgb.g), rgb.b);
+        let grey = clamp((weakest / max(strongest, 1e-6) - 0.2) / 0.2, 0.0, 1.0);
+        let white = clipping * grey * grey * (3.0 - 2.0 * grey);
+        rgb = rgb + (vec3<f32>(TONE_RANGE) - rgb) * white;
+    }
+
     rgb = vec3<f32>(
         dot(rgb, params.ccm_row0.rgb),
         dot(rgb, params.ccm_row1.rgb),
         dot(rgb, params.ccm_row2.rgb)
     );
-    return apply_color_filter(filmic_srgb(rgb), du_orig, dv_orig) * fisheye_mask;
+    let mapped = vec3<f32>(tone_lookup_f(rgb.r), tone_lookup_f(rgb.g), tone_lookup_f(rgb.b));
+    return apply_color_filter(mapped, du_orig, dv_orig) * fisheye_mask;
 }
 
 fn rgb_to_y(rgb: vec3<f32>) -> u32 {
@@ -244,18 +274,34 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
+    var up_w = f32(params.src_width);
+    var up_h = f32(params.src_height);
+    if (params.rotation_cw == 90u || params.rotation_cw == 270u) {
+        up_w = f32(params.src_height);
+        up_h = f32(params.src_width);
+    }
+    let src_aspect = up_w / max(up_h, 1.0);
+    let dst_aspect = f32(params.dst_width) / max(f32(params.dst_height), 1.0);
+    var crop_x = 1.0;
+    var crop_y = 1.0;
+    if (dst_aspect > src_aspect) {
+        crop_y = src_aspect / dst_aspect;
+    } else {
+        crop_x = dst_aspect / src_aspect;
+    }
+
     let x0 = gid.x << 2u;
     let y0 = gid.y << 1u;
 
-    let c00 = eval_srgb(x0, y0);
-    let c10 = eval_srgb(x0 + 1u, y0);
-    let c20 = eval_srgb(x0 + 2u, y0);
-    let c30 = eval_srgb(x0 + 3u, y0);
+    let c00 = eval_srgb(x0, y0, crop_x, crop_y);
+    let c10 = eval_srgb(x0 + 1u, y0, crop_x, crop_y);
+    let c20 = eval_srgb(x0 + 2u, y0, crop_x, crop_y);
+    let c30 = eval_srgb(x0 + 3u, y0, crop_x, crop_y);
 
-    let c01 = eval_srgb(x0, y0 + 1u);
-    let c11 = eval_srgb(x0 + 1u, y0 + 1u);
-    let c21 = eval_srgb(x0 + 2u, y0 + 1u);
-    let c31 = eval_srgb(x0 + 3u, y0 + 1u);
+    let c01 = eval_srgb(x0, y0 + 1u, crop_x, crop_y);
+    let c11 = eval_srgb(x0 + 1u, y0 + 1u, crop_x, crop_y);
+    let c21 = eval_srgb(x0 + 2u, y0 + 1u, crop_x, crop_y);
+    let c31 = eval_srgb(x0 + 3u, y0 + 1u, crop_x, crop_y);
 
     let row0_word = rgb_to_y(c00)
         | (rgb_to_y(c10) << 8u)

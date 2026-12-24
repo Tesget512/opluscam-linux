@@ -2,9 +2,7 @@ use crate::state::CameraUiState;
 use cam_backend::{BackendError, CameraBackend, CaptureControls};
 use cam_core::{AeState, AwbGains, CameraMode, DeviceProfile, FocalPreset, VideoProfile};
 use cam_isp::{process_frame_cpu, IspConfig, IspError, IspOutput};
-use cam_photo::{
-    BurstMergeConfig, CaptureArtifacts, CaptureRequest, PhotoError, StillCapturePipeline,
-};
+use cam_photo::{CaptureArtifacts, CaptureRequest, PhotoError, StillCapturePipeline};
 use cam_video::{
     filter_supported_profiles, plan_recording_session, EncoderCapabilities, VideoError,
     VideoRecordingPlan,
@@ -186,14 +184,14 @@ impl<B: CameraBackend> CameraSessionController<B> {
             .active_camera()
             .cloned()
             .ok_or(BackendError::NotStreaming)?;
-        let req = CaptureRequest {
-            device_name: self.profile.device.name.clone(),
-            mode: self.ui.mode,
-            format: self.ui.pro.still_format,
-            jpeg_quality: 92,
-            isp_config: self.build_isp_config(),
-            burst_config: BurstMergeConfig::default(),
-        };
+        let mut req = CaptureRequest::standard(
+            self.profile.device.name.clone(),
+            self.ui.mode,
+            self.ui.pro.still_format,
+            self.ui.effective_aspect(),
+            self.build_isp_config(),
+        );
+        req.jpeg_quality = 92;
         StillCapturePipeline::execute(&cam, &frames, &req).map_err(Into::into)
     }
 

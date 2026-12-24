@@ -5,6 +5,8 @@
 
 pub mod controller;
 #[cfg(feature = "gtk-ui")]
+pub mod gallery;
+#[cfg(feature = "gtk-ui")]
 pub mod gtk_app;
 #[cfg(feature = "gtk-ui")]
 pub mod icons;

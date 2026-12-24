@@ -11,6 +11,7 @@
 //! - Direct Vulkan GPU NV12 video path (`process_nv12_exact`) for 1080p60 / 4K30 / 4K60.
 //! - Built-in `--ui-snapshot <dir>` self-audit rendering all key views to PNG.
 
+use crate::gallery::GalleryOverlay;
 use crate::icons::{
     draw_circular_thumb, draw_realme_shutter, make_svg_image, set_svg_image, svg_ai,
     svg_chevron_more, svg_eis_steady, svg_filter_rings, svg_flash_auto, svg_flash_off,
@@ -26,12 +27,13 @@ use cam_backend::{
     CameraBackend, CaptureControls, MockReplayBackend, MockSceneConfig, V4l2McBackend,
 };
 use cam_core::{
-    AeState, AspectRatio, AwbGains, CameraMode, CameraRole, CdafController, ColorFilter,
-    DeviceProfile, FlashMode, FocalPreset, GridStyle, StillFormat, VideoCodec, VideoProfile,
+    AeState, AspectRatio, AwbController, AwbGains, CameraMode, CameraRole, CdafController,
+    ColorFilter, DeviceProfile, FlashMode, FocalPreset, GridStyle, SensorCalibration, StillFormat,
+    VideoCodec, VideoProfile,
 };
-use cam_isp::IspConfig;
+use cam_isp::{IspConfig, LensShadingGrid};
 use cam_photo::capture::encode_rgba8_to_jpeg;
-use cam_photo::{write_dng, BurstMergeConfig, CaptureRequest, DngMetadata, StillCapturePipeline};
+use cam_photo::{CaptureRequest, StillCapturePipeline};
 use cam_video::{LiveVideoOptions, LiveVideoRecorder};
 use gtk4::gdk;
 use gtk4::glib;
@@ -226,26 +228,8 @@ fn preview_dims_for_aspect(aspect: AspectRatio) -> (u32, u32) {
     }
 }
 
-/// Computes still JPEG output dimensions matching the active aspect ratio.
-fn still_dims_for_aspect(aspect: AspectRatio, raw_w: u32, raw_h: u32, rot: u32) -> (u32, u32) {
-    let (up_w, up_h) = if rot % 180 == 90 {
-        (raw_h, raw_w)
-    } else {
-        (raw_w, raw_h)
-    };
-    let max_h = up_h.min(2048);
-    let w = match aspect {
-        AspectRatio::Ratio4x3 => (max_h * 3 / 4) & !1,
-        AspectRatio::Ratio1x1 => up_w.min(max_h) & !1,
-        AspectRatio::Ratio16x9 => (max_h * 9 / 16) & !1,
-        AspectRatio::Ratio21x9 => (max_h * 9 / 21) & !1,
-        AspectRatio::Full => (max_h * 9 / 20) & !1,
-    };
-    (w.max(64), (max_h & !1).max(64))
-}
-
 // ============================================================================
-// Camera Worker Thread
+// Camera Worker Thread (Dual Photo / Video Pipelines + Async Computational HDR)
 // ============================================================================
 
 struct CameraRuntime {
@@ -255,13 +239,16 @@ struct CameraRuntime {
     active_role: CameraRole,
     active_hires: bool,
     ae: AeState,
-    wb: AwbGains,
+    awb: AwbController,
     cdaf: Option<CdafController>,
     focus_pos: Option<u32>,
     recorder: Option<LiveVideoRecorder>,
+    rec_output_path: Option<PathBuf>,
+    rec_first_thumb: Option<SquareThumb>,
     rec_started_at: Option<Instant>,
     last_timelapse_push: Option<Instant>,
     pending_video_snap: bool,
+    eis_offset: (f32, f32),
     fps_counter: u32,
     fps_tick: Instant,
     measured_fps: f32,
@@ -300,7 +287,10 @@ impl CameraRuntime {
         self.active_role = role;
         self.active_hires = hires;
         self.ae = AeState::new(cam.analogue_gain.max_gain);
-        self.wb = AwbGains::default();
+        self.ae
+            .configure_pipeline(self.state.is_video_shutter(), self.state.video_profile.fps);
+        let cal = SensorCalibration::load_or_default(&cam.sensor_entity);
+        self.awb = AwbController::new(cal);
         self.cdaf = cam.focus.clone().map(CdafController::new);
         self.focus_pos = cam.focus.as_ref().map(|f| f.default_position);
         if self.state.mode == CameraMode::Macro {
@@ -349,10 +339,11 @@ impl CameraRuntime {
         });
     }
 
-    fn build_isp_config(&self, rotation_cw: u32, for_video: bool) -> IspConfig {
+    fn build_isp_config(&self, rotation_cw: u32, for_video_encode: bool) -> IspConfig {
         let cam = self.backend.active_camera();
         let is_front = self.active_role == CameraRole::Front;
         let is_uw = self.active_role == CameraRole::RearUltrawide;
+        let is_video_pipe = for_video_encode || self.state.is_video_shutter();
         let undistort = if is_uw
             && !matches!(
                 self.state.mode,
@@ -362,24 +353,52 @@ impl CameraRuntime {
         } else {
             None
         };
-        let wb = if let Some(k) = self.state.pro.wb_kelvin {
-            AwbGains::from_kelvin(k)
+        let (wb, ccm) = if let Some(k) = self.state.pro.wb_kelvin {
+            (
+                AwbGains::from_kelvin(k),
+                self.awb.ccm_for_kelvin(k, is_video_pipe),
+            )
         } else {
-            self.wb
+            (self.awb.gains, self.awb.ccm)
+        };
+        let digital_gain = if self.state.pro.iso.is_some() || self.state.pro.exposure_us.is_some() {
+            1.0
+        } else {
+            self.ae.digital_gain
+        };
+        let lsc_nodes = self
+            .awb
+            .calibration
+            .shading_at(self.awb.shown_ct, digital_gain);
+
+        // Video EIS applies an authentic 1.12x stabilization crop margin + live offset,
+        // visually and optically distinguishing Video pipeline framing from Photo pipeline.
+        let eis_active = is_video_pipe && self.state.eis_enabled && !is_front;
+        let eis_zoom = if eis_active { 1.12 } else { 1.0 };
+        let eis_offset = if eis_active {
+            self.eis_offset
+        } else {
+            (0.0, 0.0)
         };
         let fp = self.state.focus_point.map_or((0.5, 0.5), |p| (p.x, p.y));
         IspConfig {
             wb_gains: wb,
+            ccm,
+            lsc: LensShadingGrid::from_nodes(lsc_nodes),
+            digital_gain,
+            is_video_pipeline: is_video_pipe,
+            eis_offset,
+            sharpen_strength: if is_video_pipe { 0.22 } else { 0.36 },
             rotation_cw,
             mirror_x: is_front && self.state.mirror_front,
-            digital_zoom: self.state.effective_digital_zoom(),
+            digital_zoom: self.state.effective_digital_zoom() * eis_zoom,
             undistort,
             circular_fisheye_mask: is_uw && self.state.mode == CameraMode::FisheyeCircle,
             color_filter: self.state.effective_color_filter(),
-            focus_peaking: !for_video
+            focus_peaking: !for_video_encode
                 && self.state.mode == CameraMode::Pro
                 && self.state.pro.focus_peaking,
-            zebra_highlights: !for_video
+            zebra_highlights: !for_video_encode
                 && self.state.mode == CameraMode::Pro
                 && self.state.pro.zebra_highlights,
             focus_roi: fp,
@@ -387,7 +406,11 @@ impl CameraRuntime {
         }
     }
 
-    fn capture_still(&mut self, isp: &mut PreviewIspEngine, event_tx: &mpsc::Sender<WorkerEvent>) {
+    /// Captures a true bracketed / multi-frame RAW burst and dispatches full-resolution
+    /// computational photography development (5-level pyramid NCC alignment, 32-bit HDR
+    /// fusion, 5x5 Malvar-He-Cutler demosaic, Local Tone Mapping, chroma denoising, CAS
+    /// sharpening, EXIF injection) onto a background worker thread so preview never stalls.
+    fn capture_still(&mut self, event_tx: &mpsc::Sender<WorkerEvent>) {
         let Some(cam) = self.backend.active_camera().cloned() else {
             return;
         };
@@ -396,116 +419,164 @@ impl CameraRuntime {
         let out_dir = media_dir();
         let stem = timestamp_stem("IMG");
         let aspect = self.state.effective_aspect();
-
-        let burst_n = match self.state.mode {
-            CameraMode::Night => 6,
-            CameraMode::Photo if self.state.hdr_enabled => 3,
-            _ => 1,
-        };
-        let mut frames = Vec::with_capacity(burst_n);
-        for _ in 0..burst_n {
-            if let Ok(f) = self.backend.next_frame() {
-                frames.push(f);
-            }
-        }
-        let Some(first) = frames.first() else {
-            let _ = event_tx.send(WorkerEvent::Toast("拍照失败：无传感器帧".into()));
-            return;
-        };
+        let mode = self.state.mode;
+        let device_name = self.profile.device.name.clone();
+        let base_exp_prod = self.ae.on_sensor_exposure();
+        let is_manual = self.state.pro.iso.is_some() || self.state.pro.exposure_us.is_some();
 
         let want_dng = matches!(
             self.state.pro.still_format,
             StillFormat::DngRaw | StillFormat::RawPlusJpeg
         );
-
-        let mut saved_jpg: Option<PathBuf> = None;
-        let mut saved_thumb: Option<SquareThumb> = None;
-
-        if self.state.mode == CameraMode::Night && frames.len() >= 2 {
-            let req = CaptureRequest {
-                device_name: self.profile.device.name.clone(),
-                mode: self.state.mode,
-                format: if want_dng {
-                    StillFormat::RawPlusJpeg
-                } else {
-                    StillFormat::Jpeg
-                },
-                jpeg_quality: 93,
-                isp_config: cfg.clone(),
-                burst_config: BurstMergeConfig::default(),
-            };
-            if let Ok(art) = StillCapturePipeline::execute(&cam, &frames, &req) {
-                if let Some(dng) = &art.dng_bytes {
-                    let _ = fs::write(out_dir.join(format!("{stem}.dng")), dng);
-                }
-                if let Some(jpg) = &art.jpeg_bytes {
-                    let p = out_dir.join(format!("{stem}.jpg"));
-                    if fs::write(&p, jpg).is_ok() {
-                        saved_jpg = Some(p);
-                    }
-                }
-                if let Ok(preview) = isp.process_preview_exact(first, &cfg, 160, 120) {
-                    saved_thumb =
-                        SquareThumb::from_rgba(&preview.rgba8, preview.width, preview.height, 96);
-                }
-            }
-        } else {
-            if want_dng {
-                let meta = DngMetadata::from_profile(&self.profile.device.name, &cam, cfg.wb_gains);
-                if let Ok(dng_bytes) = write_dng(first, &meta) {
-                    let _ = fs::write(out_dir.join(format!("{stem}.dng")), dng_bytes);
-                }
-            }
-            let (sw, sh) = if self.state.mode == CameraMode::HiRes {
-                let (uw, uh) = if rot % 180 == 90 {
-                    (first.height, first.width)
-                } else {
-                    (first.width, first.height)
-                };
-                (uw.min(4096) & !1, uh.min(4096) & !1)
+        let format = if want_dng {
+            if self.state.pro.still_format == StillFormat::DngRaw {
+                StillFormat::DngRaw
             } else {
-                still_dims_for_aspect(aspect, first.width, first.height, rot)
+                StillFormat::RawPlusJpeg
+            }
+        } else {
+            StillFormat::Jpeg
+        };
+
+        let mut frames = Vec::new();
+        let mut ref_index = 0usize;
+
+        if mode == CameraMode::Night && !is_manual {
+            // Night Mode: 4x base/long shadow frames + 2x short highlight-rescue frames.
+            let _ = event_tx.send(WorkerEvent::Toast("夜景多帧融合中，请拿稳手机…".into()));
+            for _ in 0..4 {
+                if let Ok(f) = self.backend.next_frame() {
+                    frames.push(f);
+                }
+            }
+            let (sh_exp, sh_gain, _) = self.ae.split_total(base_exp_prod * 0.25);
+            let _ = self.backend.apply_controls(&CaptureControls {
+                exposure_us: Some(sh_exp),
+                analogue_gain: Some(sh_gain),
+                focus_position: self.state.pro.manual_focus_pos.or(self.focus_pos),
+                ..Default::default()
+            });
+            let _ = self.backend.next_frame();
+            let _ = self.backend.next_frame();
+            for _ in 0..2 {
+                if let Ok(f) = self.backend.next_frame() {
+                    frames.push(f);
+                }
+            }
+            self.apply_controls();
+            ref_index = 0;
+        } else if matches!(
+            mode,
+            CameraMode::Photo | CameraMode::Street | CameraMode::Portrait
+        ) && self.state.hdr_enabled
+            && !is_manual
+        {
+            // HDR+ Photo: 2x base frames (noise reduction) + 1x -2EV highlight-rescue bracket
+            // so bright screens/windows and shadowed rooms are both resolved simultaneously!
+            for _ in 0..2 {
+                if let Ok(f) = self.backend.next_frame() {
+                    frames.push(f);
+                }
+            }
+            let (sh_exp, sh_gain, _) = self.ae.split_total(base_exp_prod * 0.25);
+            let _ = self.backend.apply_controls(&CaptureControls {
+                exposure_us: Some(sh_exp),
+                analogue_gain: Some(sh_gain),
+                focus_position: self.state.pro.manual_focus_pos.or(self.focus_pos),
+                ..Default::default()
+            });
+            let _ = self.backend.next_frame();
+            let _ = self.backend.next_frame();
+            if let Ok(f) = self.backend.next_frame() {
+                frames.push(f);
+            }
+            self.apply_controls();
+            ref_index = 0;
+        } else {
+            // Single-frame or 2-frame denoised capture (Pro / 50MP / Microscope / Macro / HDR off).
+            let count = if matches!(mode, CameraMode::HiRes | CameraMode::Pro) {
+                1
+            } else {
+                2
             };
-            if let Ok(out) = isp.process_preview_exact(first, &cfg, sw, sh) {
-                saved_thumb = SquareThumb::from_rgba(&out.rgba8, out.width, out.height, 96);
-                if let Ok(jpg) = encode_rgba8_to_jpeg(&out.rgba8, out.width, out.height, 93) {
-                    let p = out_dir.join(format!("{stem}.jpg"));
-                    if fs::write(&p, jpg).is_ok() {
-                        saved_jpg = Some(p);
-                    }
+            for _ in 0..count {
+                if let Ok(f) = self.backend.next_frame() {
+                    frames.push(f);
                 }
             }
         }
 
-        if let Some(p) = saved_jpg {
-            let name = p
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let _ = event_tx.send(WorkerEvent::MediaSaved(p, saved_thumb));
-            let tag = match self.state.mode {
-                CameraMode::Night => "夜景多帧已保存",
-                CameraMode::HiRes => "50MP 已保存",
-                _ if want_dng => "RAW+JPG 已保存",
-                _ => "已保存",
-            };
-            let _ = event_tx.send(WorkerEvent::Toast(format!("{tag} {name}")));
-        } else {
-            let _ = event_tx.send(WorkerEvent::Toast("保存照片失败".into()));
+        if frames.is_empty() {
+            let _ = event_tx.send(WorkerEvent::Toast("拍照失败：无传感器帧".into()));
+            return;
         }
+
+        let tx_bg = event_tx.clone();
+        let hdr_on = self.state.hdr_enabled;
+        let mut req = CaptureRequest::standard(device_name, mode, format, aspect, cfg);
+        req.reference_index = ref_index;
+        req.enable_local_tone_map = hdr_on && !matches!(mode, CameraMode::Pro);
+
+        // Run full-resolution computational pipeline asynchronously so live preview stays silky.
+        thread::spawn(move || {
+            match StillCapturePipeline::execute(&cam, &frames, &req) {
+                Ok(art) => {
+                    let mut saved_jpg: Option<PathBuf> = None;
+                    if let Some(dng) = &art.dng_bytes {
+                        let _ = fs::write(out_dir.join(format!("{stem}.dng")), dng);
+                    }
+                    if let Some(jpg) = &art.jpeg_bytes {
+                        let p = out_dir.join(format!("{stem}.jpg"));
+                        if fs::write(&p, jpg).is_ok() {
+                            saved_jpg = Some(p);
+                        }
+                    }
+                    let thumb = art
+                        .thumb_rgba8
+                        .as_ref()
+                        .and_then(|(w, h, rgba)| SquareThumb::from_rgba(rgba, *w, *h, 128));
+                    if let Some(p) = saved_jpg {
+                        let tag = match mode {
+                            CameraMode::Night => format!("夜景 {}帧HDR 已保存", art.frames_merged),
+                            CameraMode::HiRes => "50MP 超清已保存".into(),
+                            _ if want_dng => "RAW+JPG 已保存".into(),
+                            _ if art.frames_merged > 1 => {
+                                format!("HDR {}帧融合已保存", art.frames_merged)
+                            }
+                            _ => "已保存".into(),
+                        };
+                        let _ = tx_bg.send(WorkerEvent::MediaSaved(p, thumb));
+                        let _ = tx_bg.send(WorkerEvent::Toast(tag));
+                    } else if want_dng {
+                        let _ = tx_bg.send(WorkerEvent::Toast(format!("RAW 已保存 {stem}.dng")));
+                    } else {
+                        let _ = tx_bg.send(WorkerEvent::Toast("保存照片失败".into()));
+                    }
+                }
+                Err(e) => {
+                    let _ = tx_bg.send(WorkerEvent::Toast(format!("成片失败: {e}")));
+                }
+            }
+        });
     }
 
     fn toggle_recording(&mut self, rotation_deg: u32, event_tx: &mpsc::Sender<WorkerEvent>) {
         if let Some(rec) = self.recorder.take() {
+            let saved_path = self.rec_output_path.take();
+            let first_thumb = self.rec_first_thumb.take();
             self.rec_started_at = None;
             self.last_timelapse_push = None;
             let _ = event_tx.send(WorkerEvent::RecordingState(false));
             match rec.finish() {
                 Ok(sum) => {
                     let mb = sum.bytes_on_disk as f64 / (1024.0 * 1024.0);
+                    let aud_tag = if sum.audio_recorded { "有声" } else { "静音" };
+                    if let Some(p) = saved_path {
+                        let _ = event_tx.send(WorkerEvent::MediaSaved(p, first_thumb));
+                    }
                     let _ = event_tx.send(WorkerEvent::Toast(format!(
-                        "录像已保存 ({:.1} MB · {}帧)",
-                        mb, sum.frames_written
+                        "录像已保存 ({:.1} MB · {}帧 · {})",
+                        mb, sum.frames_written, aud_tag
                     )));
                 }
                 Err(e) => {
@@ -541,11 +612,18 @@ impl CameraRuntime {
         };
         match LiveVideoRecorder::start_with_options(&path, &opts) {
             Ok(rec) => {
+                let aud = if rec.audio_recorded() { "" } else { " (静音)" };
                 self.recorder = Some(rec);
+                self.rec_output_path = Some(path);
+                self.rec_first_thumb = None;
                 self.rec_started_at = Some(Instant::now());
                 self.last_timelapse_push = None;
                 let _ = event_tx.send(WorkerEvent::RecordingState(true));
-                let _ = event_tx.send(WorkerEvent::Toast(format!("开始录制 {}", vp.short_label())));
+                let _ = event_tx.send(WorkerEvent::Toast(format!(
+                    "开始录制 {}{}",
+                    vp.short_label(),
+                    aud
+                )));
             }
             Err(e) => {
                 let _ = event_tx.send(WorkerEvent::Toast(format!("录像启动失败: {e}")));
@@ -584,13 +662,16 @@ fn spawn_camera_worker(
             active_role: initial_role,
             active_hires: false,
             ae: AeState::new(16.0),
-            wb: AwbGains::default(),
+            awb: AwbController::new(SensorCalibration::default_for_sensor("imx766")),
             cdaf: None,
             focus_pos: None,
             recorder: None,
+            rec_output_path: None,
+            rec_first_thumb: None,
             rec_started_at: None,
             last_timelapse_push: None,
             pending_video_snap: false,
+            eis_offset: (0.0, 0.0),
             fps_counter: 0,
             fps_tick: Instant::now(),
             measured_fps: 0.0,
@@ -605,10 +686,18 @@ fn spawn_camera_worker(
                             || (new_st.mode == CameraMode::HiRes) != rt.active_hires;
                         let entered_macro =
                             new_st.mode == CameraMode::Macro && rt.state.mode != CameraMode::Macro;
+                        let mode_changed = new_st.is_video_shutter() != rt.state.is_video_shutter()
+                            || new_st.video_profile.fps != rt.state.video_profile.fps;
                         rt.state = *new_st;
                         if need_reopen {
                             rt.open_active_camera(&event_tx);
                         } else {
+                            if mode_changed {
+                                rt.ae.configure_pipeline(
+                                    rt.state.is_video_shutter(),
+                                    rt.state.video_profile.fps,
+                                );
+                            }
                             if entered_macro {
                                 if let Some(cdaf) = &mut rt.cdaf {
                                     rt.focus_pos = Some(cdaf.trigger_macro());
@@ -629,7 +718,7 @@ fn spawn_camera_worker(
                         }
                     }
                     WorkerCommand::CaptureStill => {
-                        rt.capture_still(&mut isp, &event_tx);
+                        rt.capture_still(&event_tx);
                     }
                     WorkerCommand::ToggleRecording { rotation_deg } => {
                         rt.toggle_recording(rotation_deg, &event_tx);
@@ -666,33 +755,11 @@ fn spawn_camera_worker(
                 .map_or(90, |c| c.upright_rotation_cw());
             let aspect = rt.state.effective_aspect();
             let (pw, ph) = preview_dims_for_aspect(aspect);
+            let is_video_pipe = rt.state.is_video_shutter();
             let cfg = rt.build_isp_config(cam_rot, false);
 
-            let t0 = Instant::now();
-            let out = match isp.process_preview_exact(&raw, &cfg, pw, ph) {
-                Ok(o) => o,
-                Err(_) => continue,
-            };
-            let isp_ms = t0.elapsed().as_secs_f32() * 1000.0;
-
-            if !rt.state.ae_af_locked {
-                rt.ae.update(&out.stats, rt.state.pro.ev_bias);
-                let est_wb = AwbGains::from_stats(&out.stats);
-                rt.wb.r += (est_wb.r - rt.wb.r) * 0.18;
-                rt.wb.b += (est_wb.b - rt.wb.b) * 0.18;
-                if rt.state.pro.manual_focus_pos.is_none() {
-                    if let Some(cdaf) = &mut rt.cdaf {
-                        if let Some(next_pos) = cdaf.step_frame(out.stats.sharpness) {
-                            rt.focus_pos = Some(next_pos);
-                        }
-                    }
-                }
-                rt.apply_controls();
-            }
-
-            // Direct GPU NV12 video recording (zero CPU RGBA->NV12 conversion!)
-            if rt.recorder.is_some() {
-                let should_push = if rt.state.mode == CameraMode::Timelapse {
+            let should_push_video = if rt.recorder.is_some() {
+                if rt.state.mode == CameraMode::Timelapse {
                     let iv = Duration::from_millis(rt.state.timelapse_interval_ms.max(250));
                     match rt.last_timelapse_push {
                         None => true,
@@ -700,32 +767,81 @@ fn spawn_camera_worker(
                     }
                 } else {
                     true
-                };
-                if should_push {
-                    let (vw, vh) = rt
-                        .recorder
-                        .as_ref()
-                        .map_or((1920, 1080), LiveVideoRecorder::dimensions);
-                    let vcfg = rt.build_isp_config(0, true);
-                    if let Ok(nv12) = isp.process_nv12_exact(&raw, &vcfg, vw, vh) {
-                        if let Some(rec) = &mut rt.recorder {
-                            let _ = rec.push_nv12(&nv12);
-                        }
-                        if rt.state.mode == CameraMode::Timelapse {
-                            rt.last_timelapse_push = Some(Instant::now());
+                }
+            } else {
+                false
+            };
+
+            let t0 = Instant::now();
+            // Single-upload dual-dispatch when recording: eliminates redundant 16 MiB RAW upload!
+            let (out, rec_nv12) = if should_push_video {
+                let (vw, vh) = rt
+                    .recorder
+                    .as_ref()
+                    .map_or((1920, 1080), LiveVideoRecorder::dimensions);
+                let vcfg = rt.build_isp_config(0, true);
+                match isp.process_preview_and_nv12(&raw, &cfg, pw, ph, &vcfg, vw, vh) {
+                    Ok((o, nv12)) => (o, Some(nv12)),
+                    Err(_) => continue,
+                }
+            } else {
+                match isp.process_preview_exact(&raw, &cfg, pw, ph) {
+                    Ok(o) => (o, None),
+                    Err(_) => continue,
+                }
+            };
+            let isp_ms = t0.elapsed().as_secs_f32() * 1000.0;
+
+            if !rt.state.ae_af_locked {
+                rt.ae.update(&out.stats, rt.state.pro.ev_bias);
+                rt.awb.update(&out.stats, is_video_pipe);
+                if rt.state.pro.manual_focus_pos.is_none() {
+                    if let Some(cdaf) = &mut rt.cdaf {
+                        if let Some(next_pos) = cdaf.step_frame(out.stats.sharpness) {
+                            rt.focus_pos = Some(next_pos);
+                        } else if let Some(caf_pos) = cdaf.observe_caf(
+                            out.stats.mean_luma,
+                            out.stats.sharpness,
+                            rt.state.mode == CameraMode::Macro,
+                        ) {
+                            rt.focus_pos = Some(caf_pos);
                         }
                     }
                 }
-                if rt.pending_video_snap {
-                    rt.pending_video_snap = false;
-                    let thumb = SquareThumb::from_rgba(&out.rgba8, out.width, out.height, 96);
-                    if let Ok(jpg) = encode_rgba8_to_jpeg(&out.rgba8, out.width, out.height, 92) {
-                        let stem = timestamp_stem("VSNAP");
-                        let p = media_dir().join(format!("{stem}.jpg"));
-                        if fs::write(&p, jpg).is_ok() {
-                            let _ = event_tx.send(WorkerEvent::MediaSaved(p, thumb));
-                            let _ = event_tx.send(WorkerEvent::Toast(format!("已抓拍 {stem}.jpg")));
-                        }
+                rt.apply_controls();
+            }
+
+            if let Some(nv12) = rec_nv12 {
+                if rt.rec_first_thumb.is_none() {
+                    rt.rec_first_thumb =
+                        SquareThumb::from_rgba(&out.rgba8, out.width, out.height, 128);
+                }
+                let push_err = if let Some(rec) = &mut rt.recorder {
+                    rec.push_nv12_owned(nv12).err()
+                } else {
+                    None
+                };
+                if let Some(e) = push_err {
+                    let _ = event_tx.send(WorkerEvent::Toast(format!("录像中断: {e}")));
+                    if let Some(rec) = rt.recorder.take() {
+                        let _ = rec.finish();
+                    }
+                    rt.rec_started_at = None;
+                    let _ = event_tx.send(WorkerEvent::RecordingState(false));
+                } else if rt.state.mode == CameraMode::Timelapse {
+                    rt.last_timelapse_push = Some(Instant::now());
+                }
+            }
+
+            if rt.recorder.is_some() && rt.pending_video_snap {
+                rt.pending_video_snap = false;
+                let thumb = SquareThumb::from_rgba(&out.rgba8, out.width, out.height, 128);
+                if let Ok(jpg) = encode_rgba8_to_jpeg(&out.rgba8, out.width, out.height, 94) {
+                    let stem = timestamp_stem("VSNAP");
+                    let p = media_dir().join(format!("{stem}.jpg"));
+                    if fs::write(&p, jpg).is_ok() {
+                        let _ = event_tx.send(WorkerEvent::MediaSaved(p, thumb));
+                        let _ = event_tx.send(WorkerEvent::Toast(format!("已抓拍 {stem}.jpg")));
                     }
                 }
             }
@@ -739,7 +855,7 @@ fn spawn_camera_worker(
 
             let iso = (rt.ae.analogue_gain * 100.0).round() as u32;
             let hud = format!(
-                "{} | {} | {}x{} {:.1}fps ({:.1}ms) | ISO {} {} | {:?}",
+                "{} | {} | {}x{} {:.1}fps ({:.1}ms) | ISO {} {} dig:{:.1}x {:.0}K | {:?}",
                 backend_label,
                 rt.state.mode.label(),
                 out.width,
@@ -748,6 +864,8 @@ fn spawn_camera_worker(
                 isp_ms,
                 iso,
                 format_shutter_speed(rt.ae.exposure_us),
+                rt.ae.digital_gain,
+                rt.awb.shown_ct,
                 aspect,
             );
             let frame = LiveFrame {
@@ -891,12 +1009,6 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
         let hud_state = Rc::new(RefCell::new(HudOverlayState::default()));
         let shutter_vis = Rc::new(RefCell::new(ShutterVisual::default()));
         let thumb_data: Rc<RefCell<Option<SquareThumb>>> = Rc::new(RefCell::new(None));
-        let gallery_files = Rc::new(RefCell::new(if is_audit {
-            Vec::new()
-        } else {
-            list_saved_photos()
-        }));
-        let gallery_idx = Rc::new(Cell::new(0usize));
         let toast_deadline: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
         let attitude = Rc::new(if is_audit {
             // Skip spawning busctl thread in offline snapshot mode
@@ -908,12 +1020,9 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
         // Pre-populate circular thumbnail from newest saved photo (never expands!)
         if is_audit {
             let sample = build_studio_sample_frame(240, 320);
-            *thumb_data.borrow_mut() = SquareThumb::from_rgba(&sample, 240, 320, 96);
-        } else {
-            let first_path = gallery_files.borrow().first().cloned();
-            if let Some(p) = first_path {
-                *thumb_data.borrow_mut() = SquareThumb::from_file(&p);
-            }
+            *thumb_data.borrow_mut() = SquareThumb::from_rgba(&sample, 240, 320, 128);
+        } else if let Some(p) = list_saved_photos().first().cloned() {
+            *thumb_data.borrow_mut() = SquareThumb::from_file(&p);
         }
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCommand>();
@@ -1056,21 +1165,21 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
             s
         };
 
-        let (btn_flash, img_flash) = mk_top_icon_btn(&svg_flash_off(), 22);
-        let (btn_hdr, img_hdr) = mk_top_icon_btn(&svg_hdr(true), 24);
-        let (btn_eis, img_eis) = mk_top_icon_btn(&svg_eis_steady(true), 22);
-        let (btn_pro_raw, img_pro_raw) = mk_top_icon_btn(&svg_raw_badge(false), 26);
+        let (btn_flash, img_flash) = mk_top_icon_btn(&svg_flash_off(), 32);
+        let (btn_hdr, img_hdr) = mk_top_icon_btn(&svg_hdr(true), 36);
+        let (btn_eis, img_eis) = mk_top_icon_btn(&svg_eis_steady(true), 32);
+        let (btn_pro_raw, img_pro_raw) = mk_top_icon_btn(&svg_raw_badge(false), 38);
 
-        let (btn_ai, img_ai) = mk_top_icon_btn(&svg_ai(false), 24);
+        let (btn_ai, img_ai) = mk_top_icon_btn(&svg_ai(false), 36);
         let btn_video_spec = gtk4::Button::with_label("1080P 30");
         btn_video_spec.add_css_class("video-spec-badge");
         btn_video_spec.set_valign(gtk4::Align::Center);
-        let (btn_pro_hist, img_pro_hist) = mk_top_icon_btn(&svg_histogram(false), 22);
+        let (btn_pro_hist, img_pro_hist) = mk_top_icon_btn(&svg_histogram(false), 32);
 
-        let (btn_filter, img_filter) = mk_top_icon_btn(&svg_filter_rings(false), 22);
-        let (btn_pro_peak, img_pro_peak) = mk_top_icon_btn(&svg_peaking(false), 22);
+        let (btn_filter, img_filter) = mk_top_icon_btn(&svg_filter_rings(false), 32);
+        let (btn_pro_peak, img_pro_peak) = mk_top_icon_btn(&svg_peaking(false), 32);
 
-        let (btn_top_more, img_top_more) = mk_top_icon_btn(&svg_chevron_more(false), 22);
+        let (btn_top_more, img_top_more) = mk_top_icon_btn(&svg_chevron_more(false), 32);
 
         // Slot 1: Flash / Microscope Ring Light
         top_bar.append(&btn_flash);
@@ -1254,7 +1363,7 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
         rec_timer_lbl.add_css_class("rec-timer-pill");
         rec_timer_lbl.set_halign(gtk4::Align::Center);
         rec_timer_lbl.set_valign(gtk4::Align::Start);
-        rec_timer_lbl.set_margin_top(60);
+        rec_timer_lbl.set_margin_top(84);
         rec_timer_lbl.set_visible(false);
         app_overlay.add_overlay(&rec_timer_lbl);
 
@@ -1262,7 +1371,7 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
         toast_lbl.add_css_class("toast-pill");
         toast_lbl.set_halign(gtk4::Align::Center);
         toast_lbl.set_valign(gtk4::Align::Start);
-        toast_lbl.set_margin_top(96);
+        toast_lbl.set_margin_top(134);
         toast_lbl.set_visible(false);
         toast_lbl.set_can_target(false);
         app_overlay.add_overlay(&toast_lbl);
@@ -1271,8 +1380,8 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
         debug_hud_lbl.add_css_class("debug-hud");
         debug_hud_lbl.set_halign(gtk4::Align::Start);
         debug_hud_lbl.set_valign(gtk4::Align::Start);
-        debug_hud_lbl.set_margin_top(58);
-        debug_hud_lbl.set_margin_start(10);
+        debug_hud_lbl.set_margin_top(80);
+        debug_hud_lbl.set_margin_start(14);
         debug_hud_lbl.set_visible(false);
         debug_hud_lbl.set_can_target(false);
         app_overlay.add_overlay(&debug_hud_lbl);
@@ -1359,18 +1468,18 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
         mode_scroll.set_child(Some(&mode_row));
         bottom_deck.append(&mode_scroll);
 
-        // --- 3-Slot Iconic Shutter Row (46x46 Circular Thumb | 76x76 Shutter | 46x46 Flip) ---
+        // --- 3-Slot Iconic Shutter Row (66x66 Circular Thumb | 108x108 Shutter | 66x66 Flip) ---
         let shutter_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         shutter_row.set_halign(gtk4::Align::Fill);
-        shutter_row.set_margin_top(10);
-        shutter_row.set_margin_bottom(4);
-        shutter_row.set_margin_start(36);
-        shutter_row.set_margin_end(36);
+        shutter_row.set_margin_top(14);
+        shutter_row.set_margin_bottom(6);
+        shutter_row.set_margin_start(44);
+        shutter_row.set_margin_end(44);
 
-        // Left: Custom 46x46 Cairo Circular Thumbnail (physically CANNOT expand!)
+        // Left: Custom 66x66 Cairo Circular Thumbnail (physically CANNOT expand!)
         let thumb_area = gtk4::DrawingArea::new();
-        thumb_area.set_content_width(46);
-        thumb_area.set_content_height(46);
+        thumb_area.set_content_width(66);
+        thumb_area.set_content_height(66);
         thumb_area.set_hexpand(false);
         thumb_area.set_vexpand(false);
         thumb_area.set_halign(gtk4::Align::Center);
@@ -1383,10 +1492,10 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
             });
         }
 
-        // Center: Custom 76x76 Cairo Iconic Realme Shutter
+        // Center: Custom 108x108 Cairo Iconic Realme Shutter
         let shutter_area = gtk4::DrawingArea::new();
-        shutter_area.set_content_width(76);
-        shutter_area.set_content_height(76);
+        shutter_area.set_content_width(108);
+        shutter_area.set_content_height(108);
         shutter_area.set_hexpand(false);
         shutter_area.set_vexpand(false);
         shutter_area.set_halign(gtk4::Align::Center);
@@ -1399,11 +1508,11 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
             });
         }
 
-        // Right: 46x46 Circular Flip Camera / Video Snapshot Button
-        let img_flip = make_svg_image(&svg_flip_camera(), 22);
+        // Right: 66x66 Circular Flip Camera / Video Snapshot Button
+        let img_flip = make_svg_image(&svg_flip_camera(), 32);
         let btn_flip = gtk4::Button::new();
         btn_flip.add_css_class("side-circle-btn");
-        btn_flip.set_size_request(46, 46);
+        btn_flip.set_size_request(66, 66);
         btn_flip.set_hexpand(false);
         btn_flip.set_vexpand(false);
         btn_flip.set_valign(gtk4::Align::Center);
@@ -1466,12 +1575,12 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
             tile_box.set_vexpand(false);
             let icon_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
             icon_box.add_css_class("more-tile-icon-box");
-            icon_box.set_size_request(64, 64);
+            icon_box.set_size_request(88, 88);
             icon_box.set_hexpand(false);
             icon_box.set_vexpand(false);
             icon_box.set_halign(gtk4::Align::Center);
             icon_box.set_valign(gtk4::Align::Center);
-            let ic = make_svg_image(&svg_more_mode(icon_key), 30);
+            let ic = make_svg_image(&svg_more_mode(icon_key), 42);
             ic.set_halign(gtk4::Align::Center);
             ic.set_valign(gtk4::Align::Center);
             ic.set_hexpand(true);
@@ -1496,45 +1605,21 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
         app_overlay.add_overlay(&more_drawer_overlay);
 
         // =====================================================================
-        // LAYER 4: FULL-SCREEN QUICK GALLERY LIGHTBOX
+        // LAYER 4: FULL-SCREEN INTERACTIVE PHOTO & VIDEO GALLERY VIEWER
         // =====================================================================
-        let gallery_overlay = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
-        gallery_overlay.add_css_class("gallery-overlay");
-        gallery_overlay.set_hexpand(true);
-        gallery_overlay.set_vexpand(true);
-        gallery_overlay.set_visible(false);
-
-        let gal_top = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        let btn_gal_back = gtk4::Button::with_label("返回");
-        btn_gal_back.add_css_class("sheet-pill");
-        let gal_meta = gtk4::Label::new(Some("相册"));
-        gal_meta.add_css_class("gallery-meta");
-        gal_meta.set_hexpand(true);
-        let btn_gal_del = gtk4::Button::with_label("删除");
-        btn_gal_del.add_css_class("sheet-pill");
-        gal_top.append(&btn_gal_back);
-        gal_top.append(&gal_meta);
-        gal_top.append(&btn_gal_del);
-
-        let gal_pic = gtk4::Picture::new();
-        gal_pic.set_content_fit(gtk4::ContentFit::Contain);
-        gal_pic.set_can_shrink(true);
-        gal_pic.set_hexpand(true);
-        gal_pic.set_vexpand(true);
-
-        let gal_nav = gtk4::Box::new(gtk4::Orientation::Horizontal, 14);
-        gal_nav.set_halign(gtk4::Align::Center);
-        let btn_gal_prev = gtk4::Button::with_label("上一张");
-        let btn_gal_next = gtk4::Button::with_label("下一张");
-        btn_gal_prev.add_css_class("sheet-pill");
-        btn_gal_next.add_css_class("sheet-pill");
-        gal_nav.append(&btn_gal_prev);
-        gal_nav.append(&btn_gal_next);
-
-        gallery_overlay.append(&gal_top);
-        gallery_overlay.append(&gal_pic);
-        gallery_overlay.append(&gal_nav);
-        app_overlay.add_overlay(&gallery_overlay);
+        let on_gallery_deleted: Rc<dyn Fn()> = {
+            let td = Rc::clone(&thumb_data);
+            let ta = thumb_area.clone();
+            Rc::new(move || {
+                let next = list_saved_photos()
+                    .first()
+                    .and_then(|f| SquareThumb::from_file(f));
+                *td.borrow_mut() = next;
+                ta.queue_draw();
+            })
+        };
+        let gallery_viewer = GalleryOverlay::build(media_dir(), on_gallery_deleted);
+        app_overlay.add_overlay(&gallery_viewer.root);
 
         window.set_content(Some(&app_overlay));
 
@@ -1650,27 +1735,27 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
                 match aspect {
                     AspectRatio::Ratio4x3 => {
                         vf_aspect.set_yalign(0.0);
-                        vf_aspect.set_margin_top(58);
+                        vf_aspect.set_margin_top(78);
                         vf_aspect.set_margin_bottom(0);
-                        vf_bottom_stack.set_margin_bottom(14);
+                        vf_bottom_stack.set_margin_bottom(18);
                     }
                     AspectRatio::Ratio1x1 => {
                         vf_aspect.set_yalign(0.5);
-                        vf_aspect.set_margin_top(58);
-                        vf_aspect.set_margin_bottom(if is_pro { 236 } else { 184 });
-                        vf_bottom_stack.set_margin_bottom(14);
+                        vf_aspect.set_margin_top(78);
+                        vf_aspect.set_margin_bottom(if is_pro { 300 } else { 240 });
+                        vf_bottom_stack.set_margin_bottom(18);
                     }
                     AspectRatio::Ratio16x9 => {
                         vf_aspect.set_yalign(0.0);
                         vf_aspect.set_margin_top(0);
                         vf_aspect.set_margin_bottom(0);
-                        vf_bottom_stack.set_margin_bottom(16);
+                        vf_bottom_stack.set_margin_bottom(24);
                     }
                     AspectRatio::Ratio21x9 | AspectRatio::Full => {
                         vf_aspect.set_yalign(0.5);
                         vf_aspect.set_margin_top(0);
                         vf_aspect.set_margin_bottom(0);
-                        vf_bottom_stack.set_margin_bottom(if is_pro { 242 } else { 184 });
+                        vf_bottom_stack.set_margin_bottom(if is_pro { 310 } else { 246 });
                     }
                 }
                 if full_bleed {
@@ -1700,7 +1785,7 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
                 // 3. Top Bar Icons (Distinct per Photo / Video / Pro / Microscope!)
                 if is_micro {
                     let on = st.flash == FlashMode::Torch && st.microscope_torch_ratio > 0.01;
-                    set_svg_image(&img_flash, &svg_ring_light(on), 22);
+                    set_svg_image(&img_flash, &svg_ring_light(on), 32);
                 } else {
                     let svg = match st.flash {
                         FlashMode::Off => svg_flash_off(),
@@ -1708,24 +1793,24 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
                         FlashMode::On => svg_flash_on(),
                         FlashMode::Torch => svg_flash_torch(),
                     };
-                    set_svg_image(&img_flash, &svg, 22);
+                    set_svg_image(&img_flash, &svg, 32);
                 }
 
                 btn_hdr.set_visible(!is_video_ui && !is_pro);
-                set_svg_image(&img_hdr, &svg_hdr(st.hdr_enabled), 24);
+                set_svg_image(&img_hdr, &svg_hdr(st.hdr_enabled), 36);
 
                 btn_eis.set_visible(is_video_ui);
-                set_svg_image(&img_eis, &svg_eis_steady(st.eis_enabled), 22);
+                set_svg_image(&img_eis, &svg_eis_steady(st.eis_enabled), 32);
 
                 btn_pro_raw.set_visible(is_pro);
                 let raw_on = matches!(
                     st.pro.still_format,
                     StillFormat::RawPlusJpeg | StillFormat::DngRaw
                 );
-                set_svg_image(&img_pro_raw, &svg_raw_badge(raw_on), 26);
+                set_svg_image(&img_pro_raw, &svg_raw_badge(raw_on), 38);
 
                 btn_ai.set_visible(!is_video_ui && !is_pro);
-                set_svg_image(&img_ai, &svg_ai(st.ai_scene), 24);
+                set_svg_image(&img_ai, &svg_ai(st.ai_scene), 36);
 
                 btn_video_spec.set_visible(is_video_ui);
                 btn_video_spec.set_label(&st.video_profile.compact_badge());
@@ -1736,20 +1821,20 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
                 }
 
                 btn_pro_hist.set_visible(is_pro);
-                set_svg_image(&img_pro_hist, &svg_histogram(st.pro.show_histogram), 22);
+                set_svg_image(&img_pro_hist, &svg_histogram(st.pro.show_histogram), 32);
 
                 btn_filter.set_visible(!is_pro);
                 let filter_on =
                     drawer == ActiveDrawer::Filters || st.filter != ColorFilter::Original;
-                set_svg_image(&img_filter, &svg_filter_rings(filter_on), 22);
+                set_svg_image(&img_filter, &svg_filter_rings(filter_on), 32);
 
                 btn_pro_peak.set_visible(is_pro);
-                set_svg_image(&img_pro_peak, &svg_peaking(st.pro.focus_peaking), 22);
+                set_svg_image(&img_pro_peak, &svg_peaking(st.pro.focus_peaking), 32);
 
                 set_svg_image(
                     &img_top_more,
                     &svg_chevron_more(drawer == ActiveDrawer::TopMore),
-                    22,
+                    32,
                 );
 
                 // 4. Dropdown Sheets Visibility & Active States
@@ -1948,9 +2033,9 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
                 }
                 shutter_area.queue_draw();
                 if st.recording {
-                    set_svg_image(&img_flip, &svg_video_snap(), 22);
+                    set_svg_image(&img_flip, &svg_video_snap(), 32);
                 } else {
-                    set_svg_image(&img_flip, &svg_flip_camera(), 22);
+                    set_svg_image(&img_flip, &svg_flip_camera(), 32);
                 }
             })
         };
@@ -2746,105 +2831,14 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
             vf_overlay.add_controller(pinch);
         }
 
-        // Quick Gallery Lightbox (Opened from Fixed 46x46 Circular Thumbnail)
-        let load_gallery_current: Rc<dyn Fn()> = {
-            let gallery_files = Rc::clone(&gallery_files);
-            let gallery_idx = Rc::clone(&gallery_idx);
-            let gal_pic = gal_pic.clone();
-            let gal_meta = gal_meta.clone();
-            Rc::new(move || {
-                let files = gallery_files.borrow().clone();
-                if files.is_empty() {
-                    gal_pic.set_paintable(gtk4::gdk::Paintable::NONE);
-                    gal_meta.set_text("暂无照片");
-                    return;
-                }
-                let idx = gallery_idx.get().min(files.len() - 1);
-                gallery_idx.set(idx);
-                let p = &files[idx];
-                if let Ok(tex) = gdk::Texture::from_filename(p) {
-                    gal_pic.set_paintable(Some(&tex));
-                }
-                let name = p
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let kb = fs::metadata(p).map_or(0, |m| m.len() / 1024);
-                gal_meta.set_text(&format!(
-                    "{}/{}  {}  ({} KB)",
-                    idx + 1,
-                    files.len(),
-                    name,
-                    kb
-                ));
-            })
-        };
+        // Interactive Mobile Media Viewer (Opened from Fixed 66x66 Circular Thumbnail)
         {
             let tap_thumb = gtk4::GestureClick::new();
-            let gallery_files = Rc::clone(&gallery_files);
-            let gallery_idx = Rc::clone(&gallery_idx);
-            let gallery_overlay = gallery_overlay.clone();
-            let load_gal = Rc::clone(&load_gallery_current);
+            let viewer = gallery_viewer.clone();
             tap_thumb.connect_released(move |_, _, _, _| {
-                *gallery_files.borrow_mut() = list_saved_photos();
-                gallery_idx.set(0);
-                load_gal();
-                gallery_overlay.set_visible(true);
+                viewer.open();
             });
             thumb_area.add_controller(tap_thumb);
-        }
-        {
-            let gallery_overlay = gallery_overlay.clone();
-            btn_gal_back.connect_clicked(move |_| gallery_overlay.set_visible(false));
-        }
-        {
-            let gallery_idx = Rc::clone(&gallery_idx);
-            let load_gal = Rc::clone(&load_gallery_current);
-            btn_gal_prev.connect_clicked(move |_| {
-                let cur = gallery_idx.get();
-                if cur > 0 {
-                    gallery_idx.set(cur - 1);
-                    load_gal();
-                }
-            });
-        }
-        {
-            let gallery_files = Rc::clone(&gallery_files);
-            let gallery_idx = Rc::clone(&gallery_idx);
-            let load_gal = Rc::clone(&load_gallery_current);
-            btn_gal_next.connect_clicked(move |_| {
-                let len = gallery_files.borrow().len();
-                let cur = gallery_idx.get();
-                if cur + 1 < len {
-                    gallery_idx.set(cur + 1);
-                    load_gal();
-                }
-            });
-        }
-        {
-            let gallery_files = Rc::clone(&gallery_files);
-            let gallery_idx = Rc::clone(&gallery_idx);
-            let thumb_data = Rc::clone(&thumb_data);
-            let thumb_area = thumb_area.clone();
-            let load_gal = Rc::clone(&load_gallery_current);
-            let show_toast = Rc::clone(&show_toast);
-            btn_gal_del.connect_clicked(move |_| {
-                let target = {
-                    let files = gallery_files.borrow();
-                    let idx = gallery_idx.get();
-                    files.get(idx).cloned()
-                };
-                if let Some(p) = target {
-                    let _ = fs::remove_file(&p);
-                    let updated = list_saved_photos();
-                    let next_thumb = updated.first().and_then(|f| SquareThumb::from_file(f));
-                    *thumb_data.borrow_mut() = next_thumb;
-                    thumb_area.queue_draw();
-                    *gallery_files.borrow_mut() = updated;
-                    load_gal();
-                    show_toast("照片已删除".into());
-                }
-            });
         }
 
         // =====================================================================
@@ -2966,7 +2960,6 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
             let toast_deadline = Rc::clone(&toast_deadline);
             let thumb_data = Rc::clone(&thumb_data);
             let thumb_area = thumb_area.clone();
-            let gallery_files = Rc::clone(&gallery_files);
             let ui_state = Rc::clone(&ui_state);
             let refresh_ui = Rc::clone(&refresh_ui);
             let show_toast = Rc::clone(&show_toast);
@@ -2994,7 +2987,6 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
                                 *thumb_data.borrow_mut() = Some(t);
                                 thumb_area.queue_draw();
                             }
-                            *gallery_files.borrow_mut() = list_saved_photos();
                         }
                     }
                 }
