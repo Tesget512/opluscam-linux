@@ -416,7 +416,7 @@ impl VulkanPreviewIsp {
             vk::BufferUsageFlags::STORAGE_BUFFER,
         )?;
 
-        let mut engine = Self {
+        let engine = Self {
             _entry: entry,
             instance,
             device,
