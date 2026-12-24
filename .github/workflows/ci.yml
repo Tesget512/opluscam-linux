@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    name: Format, Clippy & Offline Tests (Ubuntu 24.04)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install Linux multimedia, Vulkan & GTK4 dev libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config build-essential \
+            libgtk-4-dev libadwaita-1-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            libvulkan-dev mesa-vulkan-drivers
+
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (default features, all targets)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Unit & offline replay regression tests
+        run: cargo test --workspace --all-targets
+
+      - name: Build & test GTK4 UI and Vulkan/GStreamer feature-gated crates
+        run: |
+          cargo clippy -p cam-isp --features vulkan --all-targets -- -D warnings
+          cargo test -p cam-isp --features vulkan
+          cargo clippy -p cam-video --features gstreamer --all-targets -- -D warnings
+          cargo test -p cam-video --features gstreamer
+          cargo clippy -p cam-ui --features gtk-ui --all-targets -- -D warnings
+          cargo test -p cam-ui --features gtk-ui
+
+  cross-check-arm64:
+    name: Cross-Check Core Crates (aarch64-unknown-linux-gnu)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust ARM64 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+
+      - name: Install ARM64 cross linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cross-check pure-Rust & Linux V4L2 crates for ARM64
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          cargo check --target aarch64-unknown-linux-gnu \
+            -p cam-core -p cam-backend -p cam-isp -p cam-photo -p cam-video

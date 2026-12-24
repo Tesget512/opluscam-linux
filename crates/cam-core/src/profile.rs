@@ -1,0 +1,228 @@
+use crate::types::{BayerOrder, CameraRole, VideoCodec};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::Path;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum ProfileError {
+    #[error("failed to read profile file: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("failed to parse profile TOML: {0}")]
+    Toml(#[from] toml::de::Error),
+    #[error("invalid profile: {0}")]
+    Validation(String),
+}
+
+/// SMIA rational analogue gain model: `gain = (m0 * code + c0) / (m1 * code + c1)`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AnalogueGainModel {
+    pub m0: i32,
+    pub c0: i32,
+    pub m1: i32,
+    pub c1: i32,
+    pub max_gain: f32,
+}
+
+impl AnalogueGainModel {
+    /// Converts a sensor V4L2 `ANALOGUE_GAIN` register code into linear gain.
+    pub fn code_to_gain(&self, code: i32) -> f32 {
+        let num = (self.m0 as f64) * (code as f64) + (self.c0 as f64);
+        let den = (self.m1 as f64) * (code as f64) + (self.c1 as f64);
+        if den <= 0.0 || num <= 0.0 {
+            return 1.0;
+        }
+        (num / den).clamp(1.0, self.max_gain as f64) as f32
+    }
+
+    /// Converts a desired linear gain into the closest sensor V4L2 register code.
+    pub fn gain_to_code(&self, gain: f32) -> i32 {
+        let g = (gain as f64).clamp(1.0, self.max_gain as f64);
+        let num = (self.c0 as f64) - g * (self.c1 as f64);
+        let den = g * (self.m1 as f64) - (self.m0 as f64);
+        if den.abs() < 1e-9 {
+            return 0;
+        }
+        (num / den).round() as i32
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FocusProfile {
+    pub min_position: u32,
+    pub max_position: u32,
+    pub default_position: u32,
+    pub coarse_step: u32,
+    pub fine_step: u32,
+    pub settle_frames: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DistortionModel {
+    pub model: String,
+    pub fov_deg: f32,
+    pub k1: f32,
+    pub k2: f32,
+    pub k3: f32,
+    pub k4: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CameraProfile {
+    pub id: String,
+    pub label: String,
+    pub role: CameraRole,
+    pub sensor_entity: String,
+    pub csiphy_entity: Option<String>,
+    pub vcm_entity: Option<String>,
+    pub facing: String,
+    pub rotation_ccw: u32,
+    #[serde(default)]
+    pub mirror_preview: bool,
+    pub bayer_order: BayerOrder,
+    pub bit_depth: u8,
+    pub black_level: u16,
+    pub white_level: u16,
+    pub default_width: u32,
+    pub default_height: u32,
+    pub hires_width: Option<u32>,
+    pub hires_height: Option<u32>,
+    pub max_fps: u32,
+    pub focal_length_mm: f32,
+    pub equiv_35mm_mm: f32,
+    pub aperture_f: f32,
+    #[serde(default)]
+    pub supports_2x_crop: bool,
+    #[serde(default)]
+    pub supports_fisheye_150: bool,
+    #[serde(default)]
+    pub auto_torch_on_enter: bool,
+    pub analogue_gain: AnalogueGainModel,
+    pub focus: Option<FocusProfile>,
+    pub distortion: Option<DistortionModel>,
+}
+
+impl CameraProfile {
+    /// Clockwise rotation in degrees needed to bring a sensor frame upright,
+    /// matching Linux `V4L2_CID_CAMERA_SENSOR_ROTATION` (CCW convention).
+    pub const fn upright_rotation_cw(&self) -> u32 {
+        (360 - (self.rotation_ccw % 360)) % 360
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DeviceMeta {
+    pub name: String,
+    pub codename: String,
+    pub compatible: String,
+    pub preferred_backend: String,
+    pub media_device_driver: Option<String>,
+    #[serde(default)]
+    pub require_full_link_reset: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FlashProfile {
+    pub led_sysfs_path: String,
+    pub max_torch_ma: u32,
+    pub max_flash_ma: u32,
+    pub max_flash_timeout_ms: u32,
+    pub microscope_torch_ratio: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VideoHwProfile {
+    pub v4l2_encoder_name: String,
+    pub nv12_width_align: u32,
+    pub nv12_height_align: u32,
+    pub max_bitrate_bps: u32,
+    pub supported_codecs: Vec<VideoCodec>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DeviceProfile {
+    pub device: DeviceMeta,
+    pub flash: Option<FlashProfile>,
+    pub video: Option<VideoHwProfile>,
+    pub cameras: Vec<CameraProfile>,
+}
+
+impl DeviceProfile {
+    pub fn from_toml_str(text: &str) -> Result<Self, ProfileError> {
+        let profile: Self = toml::from_str(text)?;
+        profile.validate()?;
+        Ok(profile)
+    }
+
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, ProfileError> {
+        let text = fs::read_to_string(path)?;
+        Self::from_toml_str(&text)
+    }
+
+    pub fn camera_by_role(&self, role: CameraRole) -> Option<&CameraProfile> {
+        self.cameras.iter().find(|c| c.role == role)
+    }
+
+    pub fn validate(&self) -> Result<(), ProfileError> {
+        if self.cameras.is_empty() {
+            return Err(ProfileError::Validation(
+                "profile must declare at least one camera".into(),
+            ));
+        }
+        for cam in &self.cameras {
+            if cam.default_width == 0 || cam.default_width % 4 != 0 || cam.default_height == 0 {
+                return Err(ProfileError::Validation(format!(
+                    "camera '{}' has invalid dimensions {}x{}",
+                    cam.id, cam.default_width, cam.default_height
+                )));
+            }
+            if cam.white_level <= cam.black_level {
+                return Err(ProfileError::Validation(format!(
+                    "camera '{}' white_level ({}) must exceed black_level ({})",
+                    cam.id, cam.white_level, cam.black_level
+                )));
+            }
+            if cam.rotation_ccw % 90 != 0 {
+                return Err(ProfileError::Validation(format!(
+                    "camera '{}' rotation_ccw ({}) must be a multiple of 90",
+                    cam.id, cam.rotation_ccw
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_ferrari_four_camera_profile_and_smia_gains() {
+        let toml_text = include_str!("../../../configs/profiles/realme-gt2-pro-ferrari.toml");
+        let profile = DeviceProfile::from_toml_str(toml_text).unwrap();
+        assert_eq!(profile.device.codename, "ferrari");
+        assert_eq!(profile.cameras.len(), 4);
+
+        let main = profile.camera_by_role(CameraRole::RearMain).unwrap();
+        assert_eq!(main.sensor_entity, "imx766");
+        assert_eq!(main.upright_rotation_cw(), 90);
+        // Sony 1024/(1024-c): code=512 -> 2.0x, code=960 -> 16.0x
+        assert!((main.analogue_gain.code_to_gain(512) - 2.0).abs() < 1e-4);
+        assert!((main.analogue_gain.code_to_gain(960) - 16.0).abs() < 1e-4);
+        assert_eq!(main.analogue_gain.gain_to_code(2.0), 512);
+
+        let uw = profile.camera_by_role(CameraRole::RearUltrawide).unwrap();
+        assert_eq!(uw.bayer_order, BayerOrder::Grbg);
+        assert!(uw.supports_fisheye_150);
+        assert!((uw.analogue_gain.code_to_gain(4) - 4.0).abs() < 1e-4);
+
+        let micro = profile.camera_by_role(CameraRole::RearMicroscope).unwrap();
+        assert!(micro.auto_torch_on_enter);
+        assert!((micro.analogue_gain.code_to_gain(2048) - 2.0).abs() < 1e-4);
+
+        let front = profile.camera_by_role(CameraRole::Front).unwrap();
+        assert_eq!(front.upright_rotation_cw(), 270);
+        assert!(front.mirror_preview);
+    }
+}

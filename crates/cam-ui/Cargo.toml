@@ -1,0 +1,17 @@
+[package]
+name = "cam-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+gtk-ui = []
+
+[dependencies]
+cam-backend = { path = "../cam-backend" }
+cam-core = { path = "../cam-core" }
+cam-isp = { path = "../cam-isp" }
+cam-photo = { path = "../cam-photo" }
+cam-video = { path = "../cam-video" }
+tracing.workspace = true

@@ -1,0 +1,13 @@
+[package]
+name = "cam-isp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+vulkan = []
+
+[dependencies]
+cam-core = { path = "../cam-core" }
+thiserror.workspace = true

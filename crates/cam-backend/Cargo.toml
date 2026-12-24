@@ -1,0 +1,14 @@
+[package]
+name = "cam-backend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+libcamera = []
+
+[dependencies]
+cam-core = { path = "../cam-core" }
+thiserror.workspace = true
+tracing.workspace = true

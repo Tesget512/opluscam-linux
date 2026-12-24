@@ -1,0 +1,10 @@
+[package]
+name = "cam-photo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cam-core = { path = "../cam-core" }
+cam-isp = { path = "../cam-isp" }
+thiserror.workspace = true

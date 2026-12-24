@@ -1,0 +1,29 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local tuning, calibration dumps, captures & scratch outputs
+/local-tuning/
+/captures/
+/scratch/
+*.raw
+*.dng
+*.jpg
+*.jpeg
+*.heic
+*.heif
+*.mp4
+*.mkv
+*.cube.local
+*.bin
+
+# Editor / OS / Agent local files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+AGENTS.md
+CLAUDE.md

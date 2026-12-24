@@ -1,0 +1,47 @@
+//! Camera hardware abstraction (`CameraBackend`) with offline deterministic
+//! synthetic RAW10 replay (`MockReplayBackend`), plus upcoming `v4l2-mc` and
+//! `libcamera` backends.
+
+pub mod mock;
+
+use cam_core::{CameraProfile, CameraRole, FlashMode, RawFrame};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum BackendError {
+    #[error("camera role {0:?} not available on this device")]
+    CameraNotFound(CameraRole),
+    #[error("camera stream is not started")]
+    NotStreaming,
+    #[error("control unsupported: {0}")]
+    Unsupported(&'static str),
+    #[error("hardware I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("backend protocol error: {0}")]
+    Protocol(String),
+}
+
+/// Runtime exposure, gain, focus, and illumination controls applied to an open camera.
+#[derive(Clone, Debug, Default)]
+pub struct CaptureControls {
+    pub exposure_us: Option<u64>,
+    pub analogue_gain: Option<f32>,
+    pub focus_position: Option<u32>,
+    pub flash_mode: FlashMode,
+    pub torch_ratio: f32,
+}
+
+/// Distro-independent camera backend interface shared by `libcamera`, direct
+/// `v4l2-mc` (e.g. SM8450 `qcom-camss`), and offline `MockReplayBackend`.
+pub trait CameraBackend: Send {
+    fn backend_name(&self) -> &'static str;
+    fn cameras(&self) -> &[CameraProfile];
+    fn active_camera(&self) -> Option<&CameraProfile>;
+    fn select_camera(&mut self, role: CameraRole) -> Result<&CameraProfile, BackendError>;
+    fn start_stream(&mut self, width: u32, height: u32) -> Result<(), BackendError>;
+    fn stop_stream(&mut self) -> Result<(), BackendError>;
+    fn apply_controls(&mut self, controls: &CaptureControls) -> Result<(), BackendError>;
+    fn next_frame(&mut self) -> Result<RawFrame, BackendError>;
+}
+
+pub use mock::{MockReplayBackend, MockSceneConfig};

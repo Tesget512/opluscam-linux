@@ -1,0 +1,154 @@
+# Declarative hardware profile for Realme GT2 Pro (RMX3301 / ferrari / SM8450)
+# Matches linux-perpetua ferrari/v7.3 DTS & sensor drivers.
+
+[device]
+name = "Realme GT2 Pro"
+codename = "ferrari"
+compatible = "realme,ferrari"
+preferred_backend = "v4l2-mc"
+media_device_driver = "qcom-camss"
+require_full_link_reset = true
+
+[flash]
+# Stock DT routes rear main, ultrawide, and microscope fill to the same
+# PM8350C MVFLASH dual-channel LED controller.
+led_sysfs_path = "/sys/class/leds/white:flash"
+max_torch_ma = 500
+max_flash_ma = 1500
+max_flash_timeout_ms = 1280
+microscope_torch_ratio = 0.35
+
+[video]
+v4l2_encoder_name = "qcom-iris-encoder"
+nv12_width_align = 128
+nv12_height_align = 32
+max_bitrate_bps = 100000000
+supported_codecs = ["h264", "hevc"]
+
+[[cameras]]
+id = "rear_main"
+label = "1x"
+role = "rear_main"
+sensor_entity = "imx766"
+csiphy_entity = "msm_csiphy1"
+vcm_entity = "ak7377"
+facing = "back"
+rotation_ccw = 270
+bayer_order = "RGGB"
+bit_depth = 10
+black_level = 64
+white_level = 1000
+default_width = 4096
+default_height = 3072
+max_fps = 30
+focal_length_mm = 5.59
+equiv_35mm_mm = 24.0
+aperture_f = 1.8
+supports_2x_crop = true
+
+[cameras.analogue_gain]
+m0 = 0
+c0 = 1024
+m1 = -1
+c1 = 1024
+max_gain = 16.0
+
+[cameras.focus]
+min_position = 0
+max_position = 1023
+default_position = 320
+coarse_step = 80
+fine_step = 16
+settle_frames = 1
+
+[[cameras]]
+id = "rear_ultrawide"
+label = "0.6x"
+role = "rear_ultrawide"
+sensor_entity = "s5kjn1"
+csiphy_entity = "msm_csiphy3"
+facing = "back"
+rotation_ccw = 270
+bayer_order = "GRBG"
+bit_depth = 10
+black_level = 64
+white_level = 1000
+default_width = 4080
+default_height = 3072
+hires_width = 8160
+hires_height = 6144
+max_fps = 30
+focal_length_mm = 1.85
+equiv_35mm_mm = 15.0
+aperture_f = 2.2
+supports_fisheye_150 = true
+
+[cameras.analogue_gain]
+m0 = 1
+c0 = 0
+m1 = 0
+c1 = 1
+max_gain = 16.0
+
+[cameras.distortion]
+# Placeholder Kannala-Brandt equidistant model; refine from stock distortionParams.bin on device.
+model = "kannala_brandt"
+fov_deg = 150.0
+k1 = -0.042
+k2 = 0.008
+k3 = 0.0
+k4 = 0.0
+
+[[cameras]]
+id = "rear_microscope"
+label = "Micro"
+role = "rear_microscope"
+sensor_entity = "gc02m1"
+csiphy_entity = "msm_csiphy5"
+facing = "back"
+rotation_ccw = 270
+bayer_order = "RGGB"
+bit_depth = 10
+black_level = 64
+white_level = 1000
+default_width = 1600
+default_height = 1200
+max_fps = 30
+focal_length_mm = 1.77
+equiv_35mm_mm = 40.0
+aperture_f = 3.3
+auto_torch_on_enter = true
+
+[cameras.analogue_gain]
+m0 = 1
+c0 = 0
+m1 = 0
+c1 = 1024
+max_gain = 16.0
+
+[[cameras]]
+id = "front_main"
+label = "Front"
+role = "front"
+sensor_entity = "imx615"
+csiphy_entity = "msm_csiphy4"
+facing = "front"
+rotation_ccw = 90
+mirror_preview = true
+bayer_order = "RGGB"
+bit_depth = 10
+black_level = 64
+white_level = 1000
+default_width = 3280
+default_height = 2464
+max_fps = 30
+focal_length_mm = 3.23
+equiv_35mm_mm = 26.0
+aperture_f = 2.4
+
+[cameras.analogue_gain]
+m0 = 0
+c0 = 1024
+m1 = -1
+c1 = 1024
+max_gain = 16.0
