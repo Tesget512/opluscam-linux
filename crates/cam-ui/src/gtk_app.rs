@@ -954,11 +954,11 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
         vf_stage.set_vexpand(true);
         vf_stage.set_valign(gtk4::Align::Fill);
 
-        let vf_aspect = gtk4::AspectFrame::new(0.5, 0.5, 0.75, false);
+        let vf_aspect = gtk4::AspectFrame::new(0.5, 0.0, 0.75, false);
         vf_aspect.set_hexpand(true);
         vf_aspect.set_vexpand(true);
         vf_aspect.set_halign(gtk4::Align::Fill);
-        vf_aspect.set_valign(gtk4::Align::Center);
+        vf_aspect.set_valign(gtk4::Align::Fill);
 
         let vf_overlay = gtk4::Overlay::new();
         vf_overlay.set_hexpand(true);
@@ -1650,28 +1650,24 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
                 match aspect {
                     AspectRatio::Ratio4x3 => {
                         vf_aspect.set_yalign(0.0);
-                        vf_aspect.set_valign(gtk4::Align::Start);
                         vf_aspect.set_margin_top(58);
                         vf_aspect.set_margin_bottom(0);
                         vf_bottom_stack.set_margin_bottom(14);
                     }
                     AspectRatio::Ratio1x1 => {
                         vf_aspect.set_yalign(0.5);
-                        vf_aspect.set_valign(gtk4::Align::Center);
                         vf_aspect.set_margin_top(58);
                         vf_aspect.set_margin_bottom(if is_pro { 236 } else { 184 });
                         vf_bottom_stack.set_margin_bottom(14);
                     }
                     AspectRatio::Ratio16x9 => {
                         vf_aspect.set_yalign(0.0);
-                        vf_aspect.set_valign(gtk4::Align::Start);
                         vf_aspect.set_margin_top(0);
                         vf_aspect.set_margin_bottom(0);
                         vf_bottom_stack.set_margin_bottom(16);
                     }
                     AspectRatio::Ratio21x9 | AspectRatio::Full => {
                         vf_aspect.set_yalign(0.5);
-                        vf_aspect.set_valign(gtk4::Align::Fill);
                         vf_aspect.set_margin_top(0);
                         vf_aspect.set_margin_bottom(0);
                         vf_bottom_stack.set_margin_bottom(if is_pro { 242 } else { 184 });
@@ -2877,36 +2873,34 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
             let picture_s = picture.clone();
             let window_s = window.clone();
 
-            glib::timeout_add_local(Duration::from_millis(320), move || {
+            glib::timeout_add_local(Duration::from_millis(380), move || {
                 let idx = step.get();
+                let dump = |name: &str| {
+                    if let Err(e) = snapshot_widget_to_png(&app_overlay_s, &out_dir.join(name)) {
+                        eprintln!("ui-snapshot {name} failed: {e}");
+                    }
+                };
                 match idx {
                     0 => {
                         // Capture Photo 4:3 (default) with circular thumbnail
-                        let _ = snapshot_widget_to_png(
-                            &app_overlay_s,
-                            &out_dir.join("01_photo_4x3.png"),
-                        );
+                        dump("01_photo_4x3.png");
                         // Switch to Video 16:9 tall viewport
                         ui_state.borrow_mut().set_mode(CameraMode::Video);
                         ui_state.borrow_mut().video_profile =
                             VideoProfile::uhd_4k_60(VideoCodec::Hevc);
                         picture_s.set_paintable(Some(&tex_16x9));
                         refresh_ui();
+                        app_overlay_s.queue_draw();
                     }
                     1 => {
-                        let _ = snapshot_widget_to_png(
-                            &app_overlay_s,
-                            &out_dir.join("02_video_16x9.png"),
-                        );
+                        dump("02_video_16x9.png");
                         // Open 2-Row Video Resolution x FPS Sheet
                         *active_drawer.borrow_mut() = ActiveDrawer::VideoSpec;
                         refresh_ui();
+                        app_overlay_s.queue_draw();
                     }
                     2 => {
-                        let _ = snapshot_widget_to_png(
-                            &app_overlay_s,
-                            &out_dir.join("03_video_spec_sheet.png"),
-                        );
+                        dump("03_video_spec_sheet.png");
                         // Switch to Pro mode with Histogram + Level
                         *active_drawer.borrow_mut() = ActiveDrawer::None;
                         {
@@ -2926,32 +2920,26 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
                         }
                         picture_s.set_paintable(Some(&tex_4x3));
                         refresh_ui();
+                        app_overlay_s.queue_draw();
                     }
                     3 => {
-                        let _ = snapshot_widget_to_png(
-                            &app_overlay_s,
-                            &out_dir.join("04_pro_mode.png"),
-                        );
+                        dump("04_pro_mode.png");
                         // Switch to Microscope 20x/40x
                         {
                             ui_state.borrow_mut().set_mode(CameraMode::Microscope);
                         }
                         refresh_ui();
+                        app_overlay_s.queue_draw();
                     }
                     4 => {
-                        let _ = snapshot_widget_to_png(
-                            &app_overlay_s,
-                            &out_dir.join("05_microscope.png"),
-                        );
+                        dump("05_microscope.png");
                         // Open 3-column More Modes Drawer
                         *active_drawer.borrow_mut() = ActiveDrawer::MoreModes;
                         refresh_ui();
+                        app_overlay_s.queue_draw();
                     }
                     5 => {
-                        let _ = snapshot_widget_to_png(
-                            &app_overlay_s,
-                            &out_dir.join("06_more_drawer.png"),
-                        );
+                        dump("06_more_drawer.png");
                         window_s.close();
                         return glib::ControlFlow::Break;
                     }
