@@ -160,8 +160,18 @@ pub const fn align_up(value: u32, align: u32) -> u32 {
     }
 }
 
+pub use cpu::{preview_dimensions, rgba8_to_nv12_bt709};
+
 pub fn process_frame_cpu(raw: &RawFrame, cfg: &IspConfig) -> Result<IspOutput, IspError> {
     cpu::process_frame(raw, cfg)
+}
+
+pub fn process_preview_cpu(
+    raw: &RawFrame,
+    cfg: &IspConfig,
+    max_edge: u32,
+) -> Result<IspOutput, IspError> {
+    cpu::process_preview(raw, cfg, max_edge)
 }
 
 #[cfg(test)]

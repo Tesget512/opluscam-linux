@@ -8,6 +8,8 @@
 
 pub mod flash;
 pub mod libcamera;
+#[cfg(target_os = "linux")]
+pub mod linux_camss;
 pub mod mock;
 pub mod v4l2_mc;
 

@@ -5,6 +5,7 @@ use naga::valid::{Capabilities, ValidationFlags, Validator};
 
 pub const PASS1_WGSL: &str = include_str!("../shaders/pass1_demosaic_stats.wgsl");
 pub const PASS2_WGSL: &str = include_str!("../shaders/pass2_color_output.wgsl");
+pub const PREVIEW_FAST_WGSL: &str = include_str!("../shaders/preview_fast.wgsl");
 
 /// Compiles a WGSL compute shader into validated SPIR-V 1.3 words for Vulkan 1.1+.
 pub fn compile_wgsl_to_spirv(source: &str) -> Result<Vec<u32>, IspError> {
@@ -28,9 +29,13 @@ mod tests {
     fn wgsl_isp_shaders_validate_and_compile_to_spirv13() {
         let spv1 = compile_wgsl_to_spirv(PASS1_WGSL).expect("pass1 WGSL must compile");
         let spv2 = compile_wgsl_to_spirv(PASS2_WGSL).expect("pass2 WGSL must compile");
+        let spv_fast =
+            compile_wgsl_to_spirv(PREVIEW_FAST_WGSL).expect("preview_fast WGSL must compile");
         assert_eq!(spv1[0], 0x0723_0203); // SPIR-V magic
         assert_eq!(spv2[0], 0x0723_0203);
+        assert_eq!(spv_fast[0], 0x0723_0203);
         assert!(spv1.len() > 64);
         assert!(spv2.len() > 64);
+        assert!(spv_fast.len() > 64);
     }
 }

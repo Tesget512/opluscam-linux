@@ -2,6 +2,7 @@
 //! targeting Qualcomm Iris VPU20 (`qcom-iris-encoder`, 128x32-aligned BT.709 NV12)
 //! with automatic software encoder fallback and PipeWire 48 kHz audio.
 
+pub mod ffmpeg_recorder;
 #[cfg(feature = "gstreamer")]
 pub mod gst_runtime;
 pub mod nv12;
@@ -22,6 +23,10 @@ pub enum VideoError {
     GStreamer(String),
 }
 
+pub use ffmpeg_recorder::{
+    probe_ffmpeg_encoders, select_ffmpeg_encoder, FfmpegEncoder, LiveVideoRecorder,
+    RecordingSummary,
+};
 #[cfg(feature = "gstreamer")]
 pub use gst_runtime::probe_gstreamer_capabilities;
 pub use nv12::Nv12BufferLayout;

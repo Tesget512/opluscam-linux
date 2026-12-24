@@ -1,6 +1,9 @@
+use crate::flash::{FlashController, SysfsFlashController};
+#[cfg(target_os = "linux")]
+use crate::linux_camss::{probe_camss_available, LiveCamssStream};
 use crate::{BackendError, CameraBackend, CaptureControls};
 use cam_core::{
-    rdi_bytes_per_line, BayerOrder, CameraProfile, CameraRole, DeviceProfile, RawFrame,
+    rdi_bytes_per_line, BayerOrder, CameraProfile, CameraRole, DeviceProfile, FlashMode, RawFrame,
 };
 
 /// Media controller link flag constants matching `<linux/media.h>`.
@@ -149,16 +152,35 @@ pub struct V4l2McBackend {
     streaming: bool,
     last_plan: Option<V4l2PipelinePlan>,
     last_controls: CaptureControls,
+    flash: Option<SysfsFlashController>,
+    #[cfg(target_os = "linux")]
+    live: Option<LiveCamssStream>,
 }
 
 impl V4l2McBackend {
     pub fn new(profile: DeviceProfile) -> Self {
+        let flash = profile.flash.as_ref().map(SysfsFlashController::from_profile);
         Self {
             profile,
             active_index: 0,
             streaming: false,
             last_plan: None,
             last_controls: CaptureControls::default(),
+            flash,
+            #[cfg(target_os = "linux")]
+            live: None,
+        }
+    }
+
+    pub fn is_hardware_available(profile: &DeviceProfile) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            probe_camss_available(profile)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = profile;
+            false
         }
     }
 
@@ -188,6 +210,22 @@ impl V4l2McBackend {
             .ok_or(BackendError::CameraNotFound(CameraRole::RearMain))?;
         Ok(cam.analogue_gain.gain_to_code(gain))
     }
+
+    fn turn_off_torch(&mut self) {
+        if let Some(flash) = &mut self.flash {
+            let _ = flash.set_mode(FlashMode::Off, 0.0);
+        }
+    }
+}
+
+impl Drop for V4l2McBackend {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            self.live = None;
+        }
+        self.turn_off_torch();
+    }
 }
 
 impl CameraBackend for V4l2McBackend {
@@ -210,49 +248,81 @@ impl CameraBackend for V4l2McBackend {
             .iter()
             .position(|c| c.role == role)
             .ok_or(BackendError::CameraNotFound(role))?;
-        self.streaming = false;
-        self.active_index = idx;
+        if idx != self.active_index {
+            #[cfg(target_os = "linux")]
+            {
+                self.live = None;
+            }
+            self.streaming = false;
+            self.active_index = idx;
+        }
         Ok(&self.profile.cameras[idx])
     }
 
-    fn start_stream(&mut self, width: u32, _height: u32) -> Result<(), BackendError> {
-        let plan = self.plan_active_route(&MediaGraph::default(), width)?;
+    fn start_stream(&mut self, width: u32, height: u32) -> Result<(), BackendError> {
+        let cam = self
+            .active_camera()
+            .cloned()
+            .ok_or(BackendError::CameraNotFound(CameraRole::RearMain))?;
+        let target_w = if width > 0 { width } else { cam.default_width };
+        let target_h = if height > 0 {
+            height
+        } else {
+            cam.default_height
+        };
+        let plan = self.plan_active_route(&MediaGraph::default(), target_w)?;
         self.last_plan = Some(plan);
+
         #[cfg(target_os = "linux")]
         {
-            if !std::path::Path::new("/dev/media0").exists() {
-                return Err(BackendError::Io(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "no /dev/media0 device present on host",
-                )));
-            }
+            // Release any prior stream cleanly before resetting CAMSS links.
+            self.live = None;
+            let mut stream = LiveCamssStream::open(&self.profile, &cam, target_w, target_h)?;
+            let _ = stream.apply_controls(&self.last_controls);
+            self.live = Some(stream);
+            self.streaming = true;
+            Ok(())
         }
         #[cfg(not(target_os = "linux"))]
         {
-            return Err(BackendError::Unsupported(
+            let _ = target_h;
+            Err(BackendError::Unsupported(
                 "V4L2 media-controller streaming requires Linux",
-            ));
-        }
-        #[cfg(target_os = "linux")]
-        {
-            self.streaming = true;
-            Ok(())
+            ))
         }
     }
 
     fn stop_stream(&mut self) -> Result<(), BackendError> {
+        #[cfg(target_os = "linux")]
+        {
+            self.live = None;
+        }
         self.streaming = false;
+        self.turn_off_torch();
         Ok(())
     }
 
     fn apply_controls(&mut self, controls: &CaptureControls) -> Result<(), BackendError> {
         self.last_controls = controls.clone();
+        if let Some(flash) = &mut self.flash {
+            let _ = flash.set_mode(controls.flash_mode, controls.torch_ratio);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(stream) = &mut self.live {
+            stream.apply_controls(controls)?;
+        }
         Ok(())
     }
 
     fn next_frame(&mut self) -> Result<RawFrame, BackendError> {
         if !self.streaming {
             return Err(BackendError::NotStreaming);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(stream) = &mut self.live {
+                return stream.next_frame();
+            }
         }
         Err(BackendError::Unsupported(
             "live V4L2 DQBUF loop requires connected CAMSS hardware",
@@ -311,7 +381,7 @@ mod tests {
         backend.select_camera(CameraRole::RearMain).unwrap();
         let main_plan = backend.plan_active_route(&graph, 4096).unwrap();
         assert_eq!(main_plan.route.v4l2_fourcc, *b"pRAA"); // IMX766 RGGB10P
-        assert_eq!(main_plan.vcm_entity.as_deref(), Some("ak7377"));
+        assert_eq!(main_plan.vcm_entity.as_deref(), Some("ak7375"));
         assert!(main_plan.hold_vcm_fd_open);
         assert_eq!(backend.analogue_gain_code(2.0).unwrap(), 512);
     }

@@ -1,6 +1,8 @@
-use crate::shaders::{compile_wgsl_to_spirv, PASS1_WGSL, PASS2_WGSL};
-use crate::{IspError, DRM_FORMAT_MOD_LINEAR};
+use crate::cpu::{preview_dimensions, rgba8_to_nv12_bt709};
+use crate::shaders::{compile_wgsl_to_spirv, PASS1_WGSL, PASS2_WGSL, PREVIEW_FAST_WGSL};
+use crate::{IspConfig, IspError, IspOutput, DRM_FORMAT_MOD_LINEAR};
 use ash::vk;
+use cam_core::{BayerOrder, FrameStats, RawFrame};
 use std::ffi::CStr;
 
 /// Runtime capabilities probed from the system Vulkan 1.1+ compute device
@@ -13,7 +15,7 @@ pub struct VulkanIspCapabilities {
     pub exported_modifiers: Vec<u64>,
 }
 
-/// Probes Vulkan 1.1+ compute capability and validates that both WGSL shaders
+/// Probes Vulkan 1.1+ compute capability and validates that all WGSL shaders
 /// compile into Vulkan shader modules on the available ICD (including Lavapipe).
 pub fn probe_vulkan_isp() -> Result<VulkanIspCapabilities, IspError> {
     let entry = unsafe { ash::Entry::load() }
@@ -66,11 +68,18 @@ pub fn probe_vulkan_isp() -> Result<VulkanIspCapabilities, IspError> {
 
         let spv1 = compile_wgsl_to_spirv(PASS1_WGSL)?;
         let spv2 = compile_wgsl_to_spirv(PASS2_WGSL)?;
+        let spv_fast = compile_wgsl_to_spirv(PREVIEW_FAST_WGSL)?;
         let m1 = unsafe {
             device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&spv1), None)
         };
         let m2 = unsafe {
             device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&spv2), None)
+        };
+        let m3 = unsafe {
+            device.create_shader_module(
+                &vk::ShaderModuleCreateInfo::default().code(&spv_fast),
+                None,
+            )
         };
 
         if let Ok(module) = m1 {
@@ -79,10 +88,14 @@ pub fn probe_vulkan_isp() -> Result<VulkanIspCapabilities, IspError> {
         if let Ok(module) = m2 {
             unsafe { device.destroy_shader_module(module, None) };
         }
+        if let Ok(module) = m3 {
+            unsafe { device.destroy_shader_module(module, None) };
+        }
         unsafe { device.destroy_device(None) };
 
         m1.map_err(|e| IspError::Shader(format!("pass1 vkCreateShaderModule: {e}")))?;
         m2.map_err(|e| IspError::Shader(format!("pass2 vkCreateShaderModule: {e}")))?;
+        m3.map_err(|e| IspError::Shader(format!("preview_fast vkCreateShaderModule: {e}")))?;
 
         let exported_modifiers = if supports_dmabuf_fd {
             vec![DRM_FORMAT_MOD_LINEAR]
@@ -102,9 +115,614 @@ pub fn probe_vulkan_isp() -> Result<VulkanIspCapabilities, IspError> {
     result
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PreviewUniformsGpu {
+    src_width: u32,
+    src_height: u32,
+    src_stride: u32,
+    bayer_order: u32,
+    dst_width: u32,
+    dst_height: u32,
+    rotation_cw: u32,
+    mirror_x: u32,
+    undistort_enable: u32,
+    flags: u32,
+    black_level: f32,
+    inv_white_span: f32,
+    digital_zoom: f32,
+    k1: f32,
+    k2: f32,
+    lsc_attenuation: f32,
+    wb_gains: [f32; 4],
+    ccm_row0: [f32; 4],
+    ccm_row1: [f32; 4],
+    ccm_row2: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PreviewStatsGpu {
+    histogram: [u32; 256],
+    sum_r: u32,
+    sum_g: u32,
+    sum_b: u32,
+    sample_count: u32,
+    clipped_count: u32,
+    sharpness_accum: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<PreviewUniformsGpu>() == 128);
+const _: () = assert!(std::mem::size_of::<PreviewStatsGpu>() == 262 * 4);
+
+struct MappedGpuBuffer {
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    size: u64,
+    ptr: *mut u8,
+}
+
+impl MappedGpuBuffer {
+    fn create(
+        device: &ash::Device,
+        mem_props: &vk::PhysicalDeviceMemoryProperties,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+    ) -> Result<Self, IspError> {
+        let alloc_size = size.max(16);
+        let buf_info = vk::BufferCreateInfo::default()
+            .size(alloc_size)
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let buffer = unsafe { device.create_buffer(&buf_info, None) }
+            .map_err(|e| IspError::VulkanUnavailable(format!("vkCreateBuffer: {e}")))?;
+        let req = unsafe { device.get_buffer_memory_requirements(buffer) };
+        let wanted = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let mem_type = (0..mem_props.memory_type_count)
+            .find(|&i| {
+                (req.memory_type_bits & (1 << i)) != 0
+                    && mem_props.memory_types[i as usize]
+                        .property_flags
+                        .contains(wanted)
+            })
+            .ok_or_else(|| {
+                unsafe { device.destroy_buffer(buffer, None) };
+                IspError::VulkanUnavailable("no HOST_VISIBLE|HOST_COHERENT memory type".into())
+            })?;
+        let alloc_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(mem_type);
+        let memory = unsafe { device.allocate_memory(&alloc_info, None) }.map_err(|e| {
+            unsafe { device.destroy_buffer(buffer, None) };
+            IspError::VulkanUnavailable(format!("vkAllocateMemory: {e}"))
+        })?;
+        if let Err(e) = unsafe { device.bind_buffer_memory(buffer, memory, 0) } {
+            unsafe {
+                device.free_memory(memory, None);
+                device.destroy_buffer(buffer, None);
+            }
+            return Err(IspError::VulkanUnavailable(format!(
+                "vkBindBufferMemory: {e}"
+            )));
+        }
+        let ptr = unsafe { device.map_memory(memory, 0, alloc_size, vk::MemoryMapFlags::empty()) }
+            .map_err(|e| {
+                unsafe {
+                    device.free_memory(memory, None);
+                    device.destroy_buffer(buffer, None);
+                }
+                IspError::VulkanUnavailable(format!("vkMapMemory: {e}"))
+            })? as *mut u8;
+        Ok(Self {
+            buffer,
+            memory,
+            size: alloc_size,
+            ptr,
+        })
+    }
+
+    fn destroy(&self, device: &ash::Device) {
+        unsafe {
+            device.unmap_memory(self.memory);
+            device.destroy_buffer(self.buffer, None);
+            device.free_memory(self.memory, None);
+        }
+    }
+}
+
+/// Persistent Vulkan 1.1 Compute ISP engine executing `preview_fast.wgsl`
+/// on Adreno 730 (Mesa Turnip) or any Vulkan compute ICD (including Lavapipe).
+pub struct VulkanPreviewIsp {
+    _entry: ash::Entry,
+    instance: ash::Instance,
+    device: ash::Device,
+    mem_props: vk::PhysicalDeviceMemoryProperties,
+    queue: vk::Queue,
+    command_pool: vk::CommandPool,
+    command_buffer: vk::CommandBuffer,
+    fence: vk::Fence,
+    desc_set_layout: vk::DescriptorSetLayout,
+    desc_pool: vk::DescriptorPool,
+    desc_set: vk::DescriptorSet,
+    pipeline_layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+    uniform_buf: MappedGpuBuffer,
+    lsc_buf: MappedGpuBuffer,
+    stats_buf: MappedGpuBuffer,
+    raw_buf: MappedGpuBuffer,
+    out_buf: MappedGpuBuffer,
+    device_name: String,
+}
+
+unsafe impl Send for VulkanPreviewIsp {}
+
+impl VulkanPreviewIsp {
+    pub fn new() -> Result<Self, IspError> {
+        let entry = unsafe { ash::Entry::load() }
+            .map_err(|e| IspError::VulkanUnavailable(format!("failed to load libvulkan: {e}")))?;
+        let app_info = vk::ApplicationInfo::default().api_version(vk::make_api_version(0, 1, 1, 0));
+        let instance_info = vk::InstanceCreateInfo::default().application_info(&app_info);
+        let instance = unsafe { entry.create_instance(&instance_info, None) }
+            .map_err(|e| IspError::VulkanUnavailable(format!("vkCreateInstance: {e}")))?;
+
+        let pdevs = unsafe { instance.enumerate_physical_devices() }
+            .map_err(|e| IspError::VulkanUnavailable(format!("enumerate devices: {e}")))?;
+        let pdev = *pdevs
+            .first()
+            .ok_or_else(|| IspError::VulkanUnavailable("no Vulkan physical device".into()))?;
+        let props = unsafe { instance.get_physical_device_properties(pdev) };
+        let device_name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        let mem_props = unsafe { instance.get_physical_device_memory_properties(pdev) };
+
+        let queue_families = unsafe { instance.get_physical_device_queue_family_properties(pdev) };
+        let compute_family = queue_families
+            .iter()
+            .position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE))
+            .ok_or_else(|| IspError::VulkanUnavailable("no Vulkan compute queue family".into()))?
+            as u32;
+
+        let priorities = [1.0_f32];
+        let q_info = [vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(compute_family)
+            .queue_priorities(&priorities)];
+        let dev_info = vk::DeviceCreateInfo::default().queue_create_infos(&q_info);
+        let device = unsafe { instance.create_device(pdev, &dev_info, None) }
+            .map_err(|e| IspError::VulkanUnavailable(format!("vkCreateDevice: {e}")))?;
+        let queue = unsafe { device.get_device_queue(compute_family, 0) };
+
+        let bindings = [
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(2)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(3)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(4)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+        ];
+        let dsl_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+        let desc_set_layout = unsafe { device.create_descriptor_set_layout(&dsl_info, None) }
+            .map_err(|e| IspError::VulkanUnavailable(format!("create_descriptor_set_layout: {e}")))?;
+
+        let layouts = [desc_set_layout];
+        let pl_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts);
+        let pipeline_layout = unsafe { device.create_pipeline_layout(&pl_info, None) }
+            .map_err(|e| IspError::VulkanUnavailable(format!("create_pipeline_layout: {e}")))?;
+
+        let spv = compile_wgsl_to_spirv(PREVIEW_FAST_WGSL)?;
+        let shader_module = unsafe {
+            device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&spv), None)
+        }
+        .map_err(|e| IspError::Shader(format!("preview_fast vkCreateShaderModule: {e}")))?;
+
+        let stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(shader_module)
+            .name(c"main");
+        let cp_info = [vk::ComputePipelineCreateInfo::default()
+            .stage(stage)
+            .layout(pipeline_layout)];
+        let pipeline =
+            unsafe { device.create_compute_pipelines(vk::PipelineCache::null(), &cp_info, None) }
+                .map_err(|(_, e)| {
+                    unsafe { device.destroy_shader_module(shader_module, None) };
+                    IspError::VulkanUnavailable(format!("create_compute_pipelines: {e}"))
+                })?[0];
+        unsafe { device.destroy_shader_module(shader_module, None) };
+
+        let pool_sizes = [
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::UNIFORM_BUFFER,
+                descriptor_count: 1,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::STORAGE_BUFFER,
+                descriptor_count: 4,
+            },
+        ];
+        let dp_info = vk::DescriptorPoolCreateInfo::default()
+            .max_sets(1)
+            .pool_sizes(&pool_sizes);
+        let desc_pool = unsafe { device.create_descriptor_pool(&dp_info, None) }
+            .map_err(|e| IspError::VulkanUnavailable(format!("create_descriptor_pool: {e}")))?;
+        let ds_alloc = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(desc_pool)
+            .set_layouts(&layouts);
+        let desc_set = unsafe { device.allocate_descriptor_sets(&ds_alloc) }
+            .map_err(|e| IspError::VulkanUnavailable(format!("allocate_descriptor_sets: {e}")))?[0];
+
+        let cp_create = vk::CommandPoolCreateInfo::default()
+            .queue_family_index(compute_family)
+            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
+        let command_pool = unsafe { device.create_command_pool(&cp_create, None) }
+            .map_err(|e| IspError::VulkanUnavailable(format!("create_command_pool: {e}")))?;
+        let cb_alloc = vk::CommandBufferAllocateInfo::default()
+            .command_pool(command_pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        let command_buffer = unsafe { device.allocate_command_buffers(&cb_alloc) }
+            .map_err(|e| IspError::VulkanUnavailable(format!("allocate_command_buffers: {e}")))?[0];
+        let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
+            .map_err(|e| IspError::VulkanUnavailable(format!("create_fence: {e}")))?;
+
+        let uniform_buf = MappedGpuBuffer::create(
+            &device,
+            &mem_props,
+            std::mem::size_of::<PreviewUniformsGpu>() as u64,
+            vk::BufferUsageFlags::UNIFORM_BUFFER,
+        )?;
+        let lsc_buf = MappedGpuBuffer::create(
+            &device,
+            &mem_props,
+            (17 * 13 * std::mem::size_of::<[f32; 4]>()) as u64,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+        )?;
+        let stats_buf = MappedGpuBuffer::create(
+            &device,
+            &mem_props,
+            std::mem::size_of::<PreviewStatsGpu>() as u64,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+        )?;
+        // Pre-size for 12MP RAW10 (~16 MiB) and 1080p RGBA8 (~8 MiB); grows automatically if needed.
+        let raw_buf = MappedGpuBuffer::create(
+            &device,
+            &mem_props,
+            16 * 1024 * 1024,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+        )?;
+        let out_buf = MappedGpuBuffer::create(
+            &device,
+            &mem_props,
+            8 * 1024 * 1024,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+        )?;
+
+        let mut engine = Self {
+            _entry: entry,
+            instance,
+            device,
+            mem_props,
+            queue,
+            command_pool,
+            command_buffer,
+            fence,
+            desc_set_layout,
+            desc_pool,
+            desc_set,
+            pipeline_layout,
+            pipeline,
+            uniform_buf,
+            lsc_buf,
+            stats_buf,
+            raw_buf,
+            out_buf,
+            device_name,
+        };
+        engine.update_descriptors();
+        Ok(engine)
+    }
+
+    pub fn device_name(&self) -> &str {
+        &self.device_name
+    }
+
+    fn update_descriptors(&self) {
+        let u_info = [vk::DescriptorBufferInfo {
+            buffer: self.uniform_buf.buffer,
+            offset: 0,
+            range: self.uniform_buf.size,
+        }];
+        let raw_info = [vk::DescriptorBufferInfo {
+            buffer: self.raw_buf.buffer,
+            offset: 0,
+            range: self.raw_buf.size,
+        }];
+        let lsc_info = [vk::DescriptorBufferInfo {
+            buffer: self.lsc_buf.buffer,
+            offset: 0,
+            range: self.lsc_buf.size,
+        }];
+        let out_info = [vk::DescriptorBufferInfo {
+            buffer: self.out_buf.buffer,
+            offset: 0,
+            range: self.out_buf.size,
+        }];
+        let stats_info = [vk::DescriptorBufferInfo {
+            buffer: self.stats_buf.buffer,
+            offset: 0,
+            range: self.stats_buf.size,
+        }];
+        let writes = [
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.desc_set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .buffer_info(&u_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.desc_set)
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&raw_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.desc_set)
+                .dst_binding(2)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&lsc_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.desc_set)
+                .dst_binding(3)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&out_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.desc_set)
+                .dst_binding(4)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&stats_info),
+        ];
+        unsafe {
+            self.device.update_descriptor_sets(&writes, &[]);
+        }
+    }
+
+    /// Executes the single-pass GPU-ISP compute pipeline on `raw`, returning an
+    /// upright RGBA8 preview frame (fit within `max_edge`), 3A/CDAF stats, and
+    /// optional NV12 video frame.
+    pub fn process_preview(
+        &mut self,
+        raw: &RawFrame,
+        cfg: &IspConfig,
+        max_edge: u32,
+    ) -> Result<IspOutput, IspError> {
+        let (dst_w, dst_h) = preview_dimensions(raw.width, raw.height, cfg.rotation_cw, max_edge);
+        let raw_bytes_aligned = ((raw.data.len() + 3) & !3) as u64;
+        let out_bytes = (dst_w as u64) * (dst_h as u64) * 4;
+
+        let mut descriptors_dirty = false;
+        if raw_bytes_aligned > self.raw_buf.size {
+            let new_buf = MappedGpuBuffer::create(
+                &self.device,
+                &self.mem_props,
+                raw_bytes_aligned,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+            )?;
+            self.raw_buf.destroy(&self.device);
+            self.raw_buf = new_buf;
+            descriptors_dirty = true;
+        }
+        if out_bytes > self.out_buf.size {
+            let new_buf = MappedGpuBuffer::create(
+                &self.device,
+                &self.mem_props,
+                out_bytes,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+            )?;
+            self.out_buf.destroy(&self.device);
+            self.out_buf = new_buf;
+            descriptors_dirty = true;
+        }
+        if descriptors_dirty {
+            self.update_descriptors();
+        }
+
+        let bayer_order = match raw.bayer {
+            BayerOrder::Rggb => 0u32,
+            BayerOrder::Grbg => 1u32,
+            BayerOrder::Gbrg => 2u32,
+            BayerOrder::Bggr => 3u32,
+        };
+        let (undistort_enable, k1, k2) = match &cfg.undistort {
+            Some(d) => (1u32, d.k1, d.k2),
+            None => (0u32, 0.0, 0.0),
+        };
+        let mut flags = 0u32;
+        if cfg.focus_peaking {
+            flags |= 1;
+        }
+        if cfg.zebra_highlights {
+            flags |= 2;
+        }
+        let inv_span = 1.0 / (raw.white_level.saturating_sub(raw.black_level).max(1) as f32);
+        let uniforms = PreviewUniformsGpu {
+            src_width: raw.width,
+            src_height: raw.height,
+            src_stride: raw.stride as u32,
+            bayer_order,
+            dst_width: dst_w,
+            dst_height: dst_h,
+            rotation_cw: cfg.rotation_cw % 360,
+            mirror_x: u32::from(cfg.mirror_x),
+            undistort_enable,
+            flags,
+            black_level: raw.black_level as f32,
+            inv_white_span: inv_span,
+            digital_zoom: cfg.digital_zoom.max(1.0),
+            k1,
+            k2,
+            lsc_attenuation: cfg.lsc_attenuation.clamp(0.0, 1.0),
+            wb_gains: [cfg.wb_gains.r, cfg.wb_gains.g, cfg.wb_gains.b, 1.0],
+            ccm_row0: [cfg.ccm[0][0], cfg.ccm[0][1], cfg.ccm[0][2], 0.0],
+            ccm_row1: [cfg.ccm[1][0], cfg.ccm[1][1], cfg.ccm[1][2], 0.0],
+            ccm_row2: [cfg.ccm[2][0], cfg.ccm[2][1], cfg.ccm[2][2], 0.0],
+        };
+
+        // Upload uniforms, LSC, RAW10, and zero stats buffer.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (&uniforms as *const PreviewUniformsGpu).cast::<u8>(),
+                self.uniform_buf.ptr,
+                std::mem::size_of::<PreviewUniformsGpu>(),
+            );
+            let lsc_dst = self.lsc_buf.ptr.cast::<[f32; 4]>();
+            for (i, rgb) in cfg.lsc.rgb_gains.iter().take(17 * 13).enumerate() {
+                *lsc_dst.add(i) = [rgb[0], rgb[1], rgb[2], 1.0];
+            }
+            std::ptr::copy_nonoverlapping(raw.data.as_ptr(), self.raw_buf.ptr, raw.data.len());
+            let tail = raw_bytes_aligned as usize - raw.data.len();
+            if tail > 0 {
+                std::ptr::write_bytes(self.raw_buf.ptr.add(raw.data.len()), 0, tail);
+            }
+            std::ptr::write_bytes(
+                self.stats_buf.ptr,
+                0,
+                std::mem::size_of::<PreviewStatsGpu>(),
+            );
+        }
+
+        // Record & dispatch compute shader.
+        unsafe {
+            self.device
+                .reset_command_buffer(self.command_buffer, vk::CommandBufferResetFlags::empty())
+                .map_err(|e| IspError::VulkanUnavailable(format!("reset_command_buffer: {e}")))?;
+            self.device
+                .begin_command_buffer(
+                    self.command_buffer,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .map_err(|e| IspError::VulkanUnavailable(format!("begin_command_buffer: {e}")))?;
+            self.device.cmd_bind_pipeline(
+                self.command_buffer,
+                vk::PipelineBindPoint::COMPUTE,
+                self.pipeline,
+            );
+            self.device.cmd_bind_descriptor_sets(
+                self.command_buffer,
+                vk::PipelineBindPoint::COMPUTE,
+                self.pipeline_layout,
+                0,
+                &[self.desc_set],
+                &[],
+            );
+            let gx = dst_w.div_ceil(16);
+            let gy = dst_h.div_ceil(16);
+            self.device.cmd_dispatch(self.command_buffer, gx, gy, 1);
+            self.device
+                .end_command_buffer(self.command_buffer)
+                .map_err(|e| IspError::VulkanUnavailable(format!("end_command_buffer: {e}")))?;
+
+            self.device
+                .reset_fences(&[self.fence])
+                .map_err(|e| IspError::VulkanUnavailable(format!("reset_fences: {e}")))?;
+            let cbs = [self.command_buffer];
+            let submit = [vk::SubmitInfo::default().command_buffers(&cbs)];
+            self.device
+                .queue_submit(self.queue, &submit, self.fence)
+                .map_err(|e| IspError::VulkanUnavailable(format!("queue_submit: {e}")))?;
+            self.device
+                .wait_for_fences(&[self.fence], true, 5_000_000_000)
+                .map_err(|e| IspError::VulkanUnavailable(format!("wait_for_fences: {e}")))?;
+        }
+
+        let mut rgba8 = vec![0u8; out_bytes as usize];
+        let gpu_stats = unsafe {
+            std::ptr::copy_nonoverlapping(self.out_buf.ptr, rgba8.as_mut_ptr(), out_bytes as usize);
+            std::ptr::read(self.stats_buf.ptr.cast::<PreviewStatsGpu>())
+        };
+
+        let mut stats = FrameStats {
+            histogram: gpu_stats.histogram,
+            ..Default::default()
+        };
+        if gpu_stats.sample_count > 0 {
+            let n = gpu_stats.sample_count as f64;
+            stats.mean_r = (gpu_stats.sum_r as f64 / (n * 1024.0)) as f32;
+            stats.mean_g = (gpu_stats.sum_g as f64 / (n * 1024.0)) as f32;
+            stats.mean_b = (gpu_stats.sum_b as f64 / (n * 1024.0)) as f32;
+            stats.mean_luma =
+                0.2126 * stats.mean_r + 0.7152 * stats.mean_g + 0.0722 * stats.mean_b;
+            stats.clipped_fraction = (gpu_stats.clipped_count as f64 / n) as f32;
+            stats.sharpness = (gpu_stats.sharpness_accum as f64 / (n * 1024.0)) * 1000.0;
+        }
+
+        let nv12 = if cfg.emit_nv12 {
+            Some(rgba8_to_nv12_bt709(
+                &rgba8,
+                dst_w,
+                dst_h,
+                cfg.nv12_width_align,
+                cfg.nv12_height_align,
+            ))
+        } else {
+            None
+        };
+
+        Ok(IspOutput {
+            width: dst_w,
+            height: dst_h,
+            rgba8,
+            stats,
+            nv12,
+        })
+    }
+}
+
+impl Drop for VulkanPreviewIsp {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.device.device_wait_idle();
+            self.uniform_buf.destroy(&self.device);
+            self.lsc_buf.destroy(&self.device);
+            self.stats_buf.destroy(&self.device);
+            self.raw_buf.destroy(&self.device);
+            self.out_buf.destroy(&self.device);
+            self.device.destroy_fence(self.fence, None);
+            self.device.destroy_command_pool(self.command_pool, None);
+            self.device.destroy_pipeline(self.pipeline, None);
+            self.device
+                .destroy_pipeline_layout(self.pipeline_layout, None);
+            self.device.destroy_descriptor_pool(self.desc_pool, None);
+            self.device
+                .destroy_descriptor_set_layout(self.desc_set_layout, None);
+            self.device.destroy_device(None);
+            self.instance.destroy_instance(None);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cam_backend::{CameraBackend, MockReplayBackend, MockSceneConfig};
+    use cam_core::{CameraRole, DeviceProfile};
 
     #[test]
     fn vulkan_shader_modules_load_on_available_icd_or_report_unavailable() {
@@ -117,5 +735,31 @@ mod tests {
             }
             Err(other) => panic!("unexpected shader compilation error: {other}"),
         }
+    }
+
+    #[test]
+    fn vulkan_preview_engine_executes_when_icd_available() {
+        let Ok(mut engine) = VulkanPreviewIsp::new() else {
+            return;
+        };
+        let toml_text = include_str!("../../../configs/profiles/realme-gt2-pro-ferrari.toml");
+        let profile = DeviceProfile::from_toml_str(toml_text).unwrap();
+        let mut backend = MockReplayBackend::from_profile(&profile, MockSceneConfig::default());
+        backend.select_camera(CameraRole::RearMain).unwrap();
+        backend.start_stream(64, 48).unwrap();
+        let raw = backend.next_frame().unwrap();
+        let out = engine
+            .process_preview(
+                &raw,
+                &IspConfig {
+                    rotation_cw: 90,
+                    ..Default::default()
+                },
+                64,
+            )
+            .expect("Vulkan compute dispatch succeeds");
+        assert_eq!((out.width, out.height), (48, 64));
+        assert_eq!(out.rgba8.len(), 48 * 64 * 4);
+        assert!(out.stats.mean_luma > 0.01);
     }
 }

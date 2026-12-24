@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [features]
 default = []
+vulkan = ["cam-isp/vulkan"]
 gtk-ui = ["dep:gtk4", "dep:libadwaita", "dep:tracing"]
 
 [dependencies]

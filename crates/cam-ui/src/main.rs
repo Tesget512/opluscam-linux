@@ -1,18 +1,45 @@
 use cam_backend::{MockReplayBackend, MockSceneConfig};
 use cam_core::{CameraMode, DeviceProfile, StillFormat, VideoCodec, VideoProfile};
-use cam_ui::{CameraSessionController, APPLICATION_ID};
+use cam_ui::{run_live_capture_suite, run_live_probe, CameraSessionController, APPLICATION_ID};
 use cam_video::EncoderCapabilities;
+use std::path::PathBuf;
+use std::process::ExitCode;
 
-fn main() {
+fn main() -> ExitCode {
     let default_toml = include_str!("../../../configs/profiles/realme-gt2-pro-ferrari.toml");
     let profile =
         DeviceProfile::from_toml_str(default_toml).expect("embedded default profile must be valid");
 
+    let args: Vec<String> = std::env::args().collect();
+
+    if args.iter().any(|a| a == "--live-probe") {
+        run_live_probe(&profile);
+        return ExitCode::SUCCESS;
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--live-capture") {
+        let out_dir = args
+            .get(pos + 1)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp/opluscam-live-capture"));
+        return match run_live_capture_suite(&profile, &out_dir) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{APPLICATION_ID}: live capture suite failed: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     #[cfg(feature = "gtk-ui")]
     {
-        if !std::env::args().any(|a| a == "--headless-selftest") {
-            let _ = cam_ui::gtk_app::run_gtk_app(profile);
-            return;
+        if !args.iter().any(|a| a == "--headless-selftest") {
+            let code = cam_ui::gtk_app::run_gtk_app(profile);
+            return if code == gtk4::glib::ExitCode::SUCCESS {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
         }
     }
 
@@ -37,7 +64,9 @@ fn main() {
         bitrate_bps: 8_000_000,
         codec: VideoCodec::H264,
     };
-    session.start_preview(64, 48).expect("video preview starts");
+    session
+        .start_preview(64, 48)
+        .expect("video preview starts");
     let plan = session
         .toggle_recording("/tmp/VID_selftest.mp4")
         .expect("video session plan succeeds")
@@ -55,4 +84,5 @@ fn main() {
         still.dng_bytes.as_ref().map_or(0, Vec::len),
         plan.encoder.gst_element()
     );
+    ExitCode::SUCCESS
 }

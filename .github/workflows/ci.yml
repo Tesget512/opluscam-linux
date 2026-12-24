@@ -52,32 +52,41 @@ jobs:
           cargo test -p cam-isp --features vulkan
           cargo clippy -p cam-video --features gstreamer --all-targets -- -D warnings
           cargo test -p cam-video --features gstreamer
-          cargo clippy -p cam-ui --features gtk-ui --all-targets -- -D warnings
-          cargo test -p cam-ui --features gtk-ui
+          cargo clippy -p cam-ui --features gtk-ui,vulkan --all-targets -- -D warnings
+          cargo test -p cam-ui --features gtk-ui,vulkan
 
-  cross-check-arm64:
-    name: Cross-Check Core Crates (aarch64-unknown-linux-gnu)
-    runs-on: ubuntu-24.04
+  build-arm64-release:
+    name: Build ARM64 Release Binary (GTK4 + Vulkan + CAMSS)
+    runs-on: ubuntu-24.04-arm
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Rust ARM64 target
+      - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-unknown-linux-gnu
 
-      - name: Install ARM64 cross linker
+      - name: Install ARM64 GTK4, libadwaita, Vulkan & GStreamer dev libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config build-essential \
+            libgtk-4-dev libadwaita-1-dev \
+            libvulkan-dev
 
       - name: Cargo cache
         uses: Swatinem/rust-cache@v2
 
-      - name: Cross-check pure-Rust & Linux V4L2 crates for ARM64
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+      - name: Build release binary for Realme GT2 Pro (aarch64)
         run: |
-          cargo check --target aarch64-unknown-linux-gnu \
-            -p cam-core -p cam-backend -p cam-isp -p cam-photo -p cam-video
+          cargo build --release -p cam-ui --features gtk-ui,vulkan
+          ls -lh target/release/opluscam-linux
+          sha256sum target/release/opluscam-linux
+
+      - name: Upload ARM64 release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: opluscam-linux-arm64
+          path: |
+            target/release/opluscam-linux
+            data/com.opluscam.linux.desktop
+            configs/profiles/realme-gt2-pro-ferrari.toml

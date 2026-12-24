@@ -1,5 +1,202 @@
 use crate::{align_up, IspConfig, IspError, IspOutput, Nv12Frame};
-use cam_core::{FrameStats, RawFrame};
+use cam_core::{BayerOrder, FrameStats, RawFrame};
+
+/// Computes upright even preview dimensions scaled to fit within `max_edge`.
+pub fn preview_dimensions(src_w: u32, src_h: u32, rotation_cw: u32, max_edge: u32) -> (u32, u32) {
+    let rot = rotation_cw % 360;
+    let (up_w, up_h) = if rot == 90 || rot == 270 {
+        (src_h, src_w)
+    } else {
+        (src_w, src_h)
+    };
+    let max_dim = up_w.max(up_h).max(1);
+    let cap = max_edge.max(16);
+    let (dw, dh) = if max_dim <= cap {
+        (up_w, up_h)
+    } else {
+        let scale = cap as f64 / max_dim as f64;
+        (
+            ((up_w as f64 * scale).round() as u32).max(16),
+            ((up_h as f64 * scale).round() as u32).max(16),
+        )
+    };
+    ((dw & !1).max(2), (dh & !1).max(2))
+}
+
+#[inline]
+fn read_raw10_packed(raw: &RawFrame, x: usize, y: usize, black: f32, inv_span: f32) -> f32 {
+    let cx = x.min(raw.width as usize - 1);
+    let cy = y.min(raw.height as usize - 1);
+    let group = cx >> 2;
+    let lane = cx & 3;
+    let base = cy * raw.stride + group * 5;
+    if base + 4 >= raw.data.len() {
+        return 0.0;
+    }
+    let msb = raw.data[base + lane] as u32;
+    let lsb = ((raw.data[base + 4] as u32) >> (lane * 2)) & 3;
+    let dn = ((msb << 2) | lsb) as f32;
+    ((dn - black) * inv_span).max(0.0)
+}
+
+/// Fast single-pass downscaled CPU preview matching `preview_fast.wgsl`.
+/// Directly samples packed MIPI RAW10 at upright preview resolution without
+/// allocating a full-resolution linear RGB buffer.
+pub fn process_preview(
+    raw: &RawFrame,
+    cfg: &IspConfig,
+    max_edge: u32,
+) -> Result<IspOutput, IspError> {
+    let (dst_w_u32, dst_h_u32) =
+        preview_dimensions(raw.width, raw.height, cfg.rotation_cw, max_edge);
+    let dst_w = dst_w_u32 as usize;
+    let dst_h = dst_h_u32 as usize;
+    let src_w = raw.width as usize;
+    let src_h = raw.height as usize;
+    let rot = cfg.rotation_cw % 360;
+    let zoom = cfg.digital_zoom.max(1.0);
+    let black = raw.black_level as f32;
+    let inv_span = 1.0 / (raw.white_level.saturating_sub(raw.black_level).max(1) as f32);
+
+    let mut rgba8 = vec![0u8; dst_w * dst_h * 4];
+    let mut stats = FrameStats::default();
+    let mut sum_r = 0.0_f64;
+    let mut sum_g = 0.0_f64;
+    let mut sum_b = 0.0_f64;
+    let mut clipped = 0u64;
+    let mut samples = 0u64;
+    let mut sharpness_sum = 0.0_f64;
+    let mut sharpness_count = 0u64;
+
+    for dy in 0..dst_h {
+        let dv = (dy as f32 + 0.5) / dst_h as f32;
+        for dx in 0..dst_w {
+            let mut du = (dx as f32 + 0.5) / dst_w as f32;
+            if cfg.mirror_x {
+                du = 1.0 - du;
+            }
+            let (su, sv) = match rot {
+                90 => (dv, 1.0 - du),
+                180 => (1.0 - du, 1.0 - dv),
+                270 => (1.0 - dv, du),
+                _ => (du, dv),
+            };
+            let mut cx = (su - 0.5) / zoom;
+            let mut cy = (sv - 0.5) / zoom;
+            if let Some(dist) = &cfg.undistort {
+                let r2 = cx * cx + cy * cy;
+                let factor = 1.0 + dist.k1 * r2 + dist.k2 * r2 * r2;
+                cx *= factor;
+                cy *= factor;
+            }
+            let u = (cx + 0.5).clamp(0.0, 1.0);
+            let v = (cy + 0.5).clamp(0.0, 1.0);
+            let sx = ((u * src_w.saturating_sub(1) as f32) as usize)
+                .min(src_w.saturating_sub(2))
+                & !1;
+            let sy = ((v * src_h.saturating_sub(1) as f32) as usize)
+                .min(src_h.saturating_sub(2))
+                & !1;
+
+            let p00 = read_raw10_packed(raw, sx, sy, black, inv_span);
+            let p10 = read_raw10_packed(raw, sx + 1, sy, black, inv_span);
+            let p01 = read_raw10_packed(raw, sx, sy + 1, black, inv_span);
+            let p11 = read_raw10_packed(raw, sx + 1, sy + 1, black, inv_span);
+            let mut linear_rgb = match raw.bayer {
+                BayerOrder::Rggb => [p00, 0.5 * (p10 + p01), p11],
+                BayerOrder::Grbg => [p10, 0.5 * (p00 + p11), p01],
+                BayerOrder::Gbrg => [p01, 0.5 * (p00 + p11), p10],
+                BayerOrder::Bggr => [p11, 0.5 * (p10 + p01), p00],
+            };
+            let lsc = cfg.lsc.sample(u, v, cfg.lsc_attenuation);
+            linear_rgb[0] *= lsc[0];
+            linear_rgb[1] *= lsc[1];
+            linear_rgb[2] *= lsc[2];
+
+            if (dx & 3) == 0 && (dy & 3) == 0 {
+                let luma = (0.2126 * linear_rgb[0] + 0.7152 * linear_rgb[1] + 0.0722 * linear_rgb[2])
+                    .clamp(0.0, 1.0);
+                let bin = ((luma * 255.0).round() as usize).min(255);
+                stats.histogram[bin] = stats.histogram[bin].saturating_add(1);
+                sum_r += linear_rgb[0] as f64;
+                sum_g += linear_rgb[1] as f64;
+                sum_b += linear_rgb[2] as f64;
+                if linear_rgb[0].max(linear_rgb[1]).max(linear_rgb[2]) > 0.98 {
+                    clipped += 1;
+                }
+                samples += 1;
+                if du > 0.3 && du < 0.7 && dv > 0.3 && dv < 0.7 {
+                    let gx = (read_raw10_packed(raw, sx + 2, sy, black, inv_span) - p00).abs() as f64;
+                    let gy = (read_raw10_packed(raw, sx, sy + 2, black, inv_span) - p00).abs() as f64;
+                    sharpness_sum += gx + gy;
+                    sharpness_count += 1;
+                }
+            }
+
+            let wb = [
+                linear_rgb[0] * cfg.wb_gains.r,
+                linear_rgb[1] * cfg.wb_gains.g,
+                linear_rgb[2] * cfg.wb_gains.b,
+            ];
+            let mut ccm_rgb = [0.0_f32; 3];
+            for row in 0..3 {
+                ccm_rgb[row] =
+                    wb[0] * cfg.ccm[row][0] + wb[1] * cfg.ccm[row][1] + wb[2] * cfg.ccm[row][2];
+            }
+            let mut srgb = [
+                filmic_channel(ccm_rgb[0]),
+                filmic_channel(ccm_rgb[1]),
+                filmic_channel(ccm_rgb[2]),
+            ];
+            if let Some(lut) = &cfg.lut_3d {
+                srgb = lut.sample(srgb);
+            }
+            if cfg.zebra_highlights {
+                let luma = 0.2126 * srgb[0] + 0.7152 * srgb[1] + 0.0722 * srgb[2];
+                if luma > 0.96 && (((dx + dy) >> 2) & 1) == 0 {
+                    srgb = [1.0, 0.2, 0.2];
+                }
+            }
+            let base = (dy * dst_w + dx) * 4;
+            rgba8[base] = (srgb[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba8[base + 1] = (srgb[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba8[base + 2] = (srgb[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba8[base + 3] = 255;
+        }
+    }
+
+    if samples > 0 {
+        let inv_n = 1.0 / samples as f64;
+        stats.mean_r = (sum_r * inv_n) as f32;
+        stats.mean_g = (sum_g * inv_n) as f32;
+        stats.mean_b = (sum_b * inv_n) as f32;
+        stats.mean_luma = 0.2126 * stats.mean_r + 0.7152 * stats.mean_g + 0.0722 * stats.mean_b;
+        stats.clipped_fraction = (clipped as f64 * inv_n) as f32;
+    }
+    if sharpness_count > 0 {
+        stats.sharpness = (sharpness_sum / sharpness_count as f64) * 1000.0;
+    }
+
+    let nv12 = if cfg.emit_nv12 {
+        Some(rgba8_to_nv12_bt709(
+            &rgba8,
+            dst_w_u32,
+            dst_h_u32,
+            cfg.nv12_width_align,
+            cfg.nv12_height_align,
+        ))
+    } else {
+        None
+    };
+
+    Ok(IspOutput {
+        width: dst_w_u32,
+        height: dst_h_u32,
+        rgba8,
+        stats,
+        nv12,
+    })
+}
 
 /// Bit-accurate CPU reference implementation of the dual-pass GPU-ISP pipeline.
 /// Serves both as a fallback on compositors/GPUs without Vulkan DMA-BUF support
