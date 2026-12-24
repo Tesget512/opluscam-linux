@@ -241,8 +241,13 @@ impl StillCapturePipeline {
         }
 
         // Stage 6: Upright orientation, optical ultrawide undistortion, zoom, aspect crop & color look.
-        let (out_w, out_h, final_rgb) =
-            orient_undistort_crop(&srgb_rgb, hdr.width, hdr.height, &req.isp_config, req.aspect);
+        let (out_w, out_h, final_rgb) = orient_undistort_crop(
+            &srgb_rgb,
+            hdr.width,
+            hdr.height,
+            &req.isp_config,
+            req.aspect,
+        );
 
         let thumb = build_square_thumb_rgba(&final_rgb, out_w, out_h, 128);
         let jpeg_raw = encode_rgb8_to_jpeg(
@@ -936,8 +941,12 @@ fn orient_undistort_crop(
                                 let bot = c01 + (c11 - c01) * fx;
                                 (top + (bot - top) * fy) / 255.0
                             };
-                            let mut c =
-                                apply_filter_rgb([sample(0), sample(1), sample(2)], cfg.color_filter, du_orig, dv_orig);
+                            let mut c = apply_filter_rgb(
+                                [sample(0), sample(1), sample(2)],
+                                cfg.color_filter,
+                                du_orig,
+                                dv_orig,
+                            );
                             c[0] *= fisheye_mask;
                             c[1] *= fisheye_mask;
                             c[2] *= fisheye_mask;

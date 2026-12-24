@@ -137,12 +137,36 @@ impl SensorCalibration {
         if lower.contains("s5kjn1") {
             Self {
                 locus: vec![
-                    LocusPoint { ct: 2400.0, rg: 0.96, bg: 0.34 },
-                    LocusPoint { ct: 2900.0, rg: 0.78, bg: 0.41 },
-                    LocusPoint { ct: 4200.0, rg: 0.61, bg: 0.55 },
-                    LocusPoint { ct: 5500.0, rg: 0.52, bg: 0.66 },
-                    LocusPoint { ct: 6500.0, rg: 0.47, bg: 0.74 },
-                    LocusPoint { ct: 9500.0, rg: 0.31, bg: 1.04 },
+                    LocusPoint {
+                        ct: 2400.0,
+                        rg: 0.96,
+                        bg: 0.34,
+                    },
+                    LocusPoint {
+                        ct: 2900.0,
+                        rg: 0.78,
+                        bg: 0.41,
+                    },
+                    LocusPoint {
+                        ct: 4200.0,
+                        rg: 0.61,
+                        bg: 0.55,
+                    },
+                    LocusPoint {
+                        ct: 5500.0,
+                        rg: 0.52,
+                        bg: 0.66,
+                    },
+                    LocusPoint {
+                        ct: 6500.0,
+                        rg: 0.47,
+                        bg: 0.74,
+                    },
+                    LocusPoint {
+                        ct: 9500.0,
+                        rg: 0.31,
+                        bg: 1.04,
+                    },
                 ],
                 ccms: vec![
                     CcmEntry {
@@ -163,9 +187,21 @@ impl SensorCalibration {
         } else if lower.contains("gc02m1") {
             Self {
                 locus: vec![
-                    LocusPoint { ct: 2800.0, rg: 0.82, bg: 0.42 },
-                    LocusPoint { ct: 5000.0, rg: 0.58, bg: 0.58 },
-                    LocusPoint { ct: 6500.0, rg: 0.50, bg: 0.68 },
+                    LocusPoint {
+                        ct: 2800.0,
+                        rg: 0.82,
+                        bg: 0.42,
+                    },
+                    LocusPoint {
+                        ct: 5000.0,
+                        rg: 0.58,
+                        bg: 0.58,
+                    },
+                    LocusPoint {
+                        ct: 6500.0,
+                        rg: 0.50,
+                        bg: 0.68,
+                    },
                 ],
                 ccms: vec![
                     CcmEntry {
@@ -182,11 +218,31 @@ impl SensorCalibration {
         } else if lower.contains("imx615") {
             Self {
                 locus: vec![
-                    LocusPoint { ct: 2400.0, rg: 0.98, bg: 0.33 },
-                    LocusPoint { ct: 3000.0, rg: 0.79, bg: 0.40 },
-                    LocusPoint { ct: 5000.0, rg: 0.55, bg: 0.59 },
-                    LocusPoint { ct: 6500.0, rg: 0.48, bg: 0.71 },
-                    LocusPoint { ct: 9500.0, rg: 0.28, bg: 1.08 },
+                    LocusPoint {
+                        ct: 2400.0,
+                        rg: 0.98,
+                        bg: 0.33,
+                    },
+                    LocusPoint {
+                        ct: 3000.0,
+                        rg: 0.79,
+                        bg: 0.40,
+                    },
+                    LocusPoint {
+                        ct: 5000.0,
+                        rg: 0.55,
+                        bg: 0.59,
+                    },
+                    LocusPoint {
+                        ct: 6500.0,
+                        rg: 0.48,
+                        bg: 0.71,
+                    },
+                    LocusPoint {
+                        ct: 9500.0,
+                        rg: 0.28,
+                        bg: 1.08,
+                    },
                 ],
                 ccms: vec![
                     CcmEntry {
@@ -208,12 +264,36 @@ impl SensorCalibration {
             // Sony IMX766 50MP 1/1.56" main camera (aligned to Sony IMX766/IMX890 spectral response)
             Self {
                 locus: vec![
-                    LocusPoint { ct: 2300.0, rg: 1.0038, bg: 0.3092 },
-                    LocusPoint { ct: 2850.0, rg: 0.8169, bg: 0.3750 },
-                    LocusPoint { ct: 5000.0, rg: 0.5400, bg: 0.5852 },
-                    LocusPoint { ct: 6500.0, rg: 0.4648, bg: 0.7211 },
-                    LocusPoint { ct: 7500.0, rg: 0.4502, bg: 0.7518 },
-                    LocusPoint { ct: 10000.0, rg: 0.2455, bg: 1.1379 },
+                    LocusPoint {
+                        ct: 2300.0,
+                        rg: 1.0038,
+                        bg: 0.3092,
+                    },
+                    LocusPoint {
+                        ct: 2850.0,
+                        rg: 0.8169,
+                        bg: 0.3750,
+                    },
+                    LocusPoint {
+                        ct: 5000.0,
+                        rg: 0.5400,
+                        bg: 0.5852,
+                    },
+                    LocusPoint {
+                        ct: 6500.0,
+                        rg: 0.4648,
+                        bg: 0.7211,
+                    },
+                    LocusPoint {
+                        ct: 7500.0,
+                        rg: 0.4502,
+                        bg: 0.7518,
+                    },
+                    LocusPoint {
+                        ct: 10000.0,
+                        rg: 0.2455,
+                        bg: 1.1379,
+                    },
                 ],
                 ccms: vec![
                     CcmEntry {
@@ -370,9 +450,7 @@ pub fn apply_color_look(ccm: [f32; 9], saturation: f32, hue_deg: f32) -> [[f32; 
     for r in 0..3 {
         for c in 0..3 {
             let chroma: f32 = (0..3)
-                .map(|inner| {
-                    rot[r * 3 + inner] * (if inner == c { 1.0 } else { 0.0 } - luma[c])
-                })
+                .map(|inner| rot[r * 3 + inner] * (if inner == c { 1.0 } else { 0.0 } - luma[c]))
                 .sum();
             look[r * 3 + c] = luma[c] + saturation * chroma;
         }

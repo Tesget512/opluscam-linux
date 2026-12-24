@@ -348,9 +348,7 @@ impl AeState {
         self.digital_gain = digital;
 
         // Wait 1 settle frame whenever sensor registers changed to prevent oscillation.
-        if (exp as i64 - prev_sensor.0 as i64).abs() > 80
-            || (gain - prev_sensor.1).abs() > 0.05
-        {
+        if (exp as i64 - prev_sensor.0 as i64).abs() > 80 || (gain - prev_sensor.1).abs() > 0.05 {
             self.settle_countdown = 1;
         }
         (self.exposure_us, self.analogue_gain)
@@ -457,8 +455,8 @@ impl CdafController {
             self.locked_luma = luma;
             return None;
         }
-        let sharp_drop = sharpness < self.locked_sharpness * 0.68
-            || sharpness > self.locked_sharpness * 1.55;
+        let sharp_drop =
+            sharpness < self.locked_sharpness * 0.68 || sharpness > self.locked_sharpness * 1.55;
         let luma_shift = (luma - self.locked_luma).abs() > 0.12;
         if sharp_drop || luma_shift {
             self.scene_change_frames += 1;

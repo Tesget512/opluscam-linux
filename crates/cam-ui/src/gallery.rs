@@ -466,7 +466,11 @@ impl GalleryOverlay {
                         }
                         cs.scale
                     };
-                    btn_z.set_label(if next_scale > 1.15 { "还原" } else { "放大" });
+                    btn_z.set_label(if next_scale > 1.15 {
+                        "还原"
+                    } else {
+                        "放大"
+                    });
                     canvas_t.queue_draw();
                 } else {
                     let vis = !chrome_vis.get();

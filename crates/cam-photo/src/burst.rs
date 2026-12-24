@@ -268,7 +268,8 @@ pub fn merge_hdr_mosaic(
         .max(1) as f32;
     let inv_span = 1.0 / span;
 
-    let ref_exp = ((reference.exposure_us.max(1) as f64) * (reference.analogue_gain.max(1.0) as f64))
+    let ref_exp = ((reference.exposure_us.max(1) as f64)
+        * (reference.analogue_gain.max(1.0) as f64))
         .max(1.0);
 
     // Unpack all frames in parallel on multi-core ARM64.

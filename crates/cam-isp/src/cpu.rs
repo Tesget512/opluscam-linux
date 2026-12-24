@@ -232,10 +232,15 @@ pub fn process_preview_exact(
             ];
             let brightest = p00.max(p10).max(p01).max(p11);
             if brightest > knee_norm && in_bounds {
-                let clipping = ((brightest - knee_norm) / (1.0 - knee_norm).max(0.05)).clamp(0.0, 1.0);
+                let clipping =
+                    ((brightest - knee_norm) / (1.0 - knee_norm).max(0.05)).clamp(0.0, 1.0);
                 wb = reconstruct_clipped_rgb(
                     wb,
-                    [p00 >= knee_norm, p10 >= knee_norm || p01 >= knee_norm, p11 >= knee_norm],
+                    [
+                        p00 >= knee_norm,
+                        p10 >= knee_norm || p01 >= knee_norm,
+                        p11 >= knee_norm,
+                    ],
                     clipping,
                 );
             }

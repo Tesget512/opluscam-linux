@@ -4,9 +4,7 @@ use crate::shaders::{
 };
 use crate::{IspConfig, IspError, IspOutput, DRM_FORMAT_MOD_LINEAR};
 use ash::vk;
-use cam_core::{
-    BayerOrder, FrameStats, RawFrame, ToneCurveLut, STAT_ZONES_TOTAL, TONE_LUT_LEN,
-};
+use cam_core::{BayerOrder, FrameStats, RawFrame, ToneCurveLut, STAT_ZONES_TOTAL, TONE_LUT_LEN};
 use std::ffi::CStr;
 
 /// Runtime capabilities probed from the system Vulkan 1.1+ compute device
@@ -230,12 +228,12 @@ impl MappedGpuBuffer {
         }
         let ptr = unsafe { device.map_memory(memory, 0, alloc_size, vk::MemoryMapFlags::empty()) }
             .map_err(|e| {
-                unsafe {
-                    device.free_memory(memory, None);
-                    device.destroy_buffer(buffer, None);
-                }
-                IspError::VulkanUnavailable(format!("vkMapMemory: {e}"))
-            })? as *mut u8;
+            unsafe {
+                device.free_memory(memory, None);
+                device.destroy_buffer(buffer, None);
+            }
+            IspError::VulkanUnavailable(format!("vkMapMemory: {e}"))
+        })? as *mut u8;
         Ok(Self {
             buffer,
             memory,
@@ -303,9 +301,7 @@ fn build_uniforms(raw: &RawFrame, cfg: &IspConfig, dst_w: u32, dst_h: u32) -> Pr
             [d.calib_width, d.calib_height, d.rectilinear_focal_px, d.k1],
             d.k2,
         ),
-        None if cfg.circular_fisheye_mask => {
-            (2u32, [0.0; 4], [4080.0, 3060.0, 1420.0, 0.0], 0.0)
-        }
+        None if cfg.circular_fisheye_mask => (2u32, [0.0; 4], [4080.0, 3060.0, 1420.0, 0.0], 0.0),
         None => (0u32, [0.0; 4], [4080.0, 3060.0, 1420.0, 0.0], 0.0),
     };
     let mut flags = 0u32;
@@ -500,9 +496,9 @@ impl VulkanPreviewIsp {
         let pipeline =
             unsafe { device.create_compute_pipelines(vk::PipelineCache::null(), &cp_info, None) }
                 .map_err(|(_, e)| {
-                    unsafe { device.destroy_shader_module(shader_module, None) };
-                    IspError::VulkanUnavailable(format!("create_compute_pipelines: {e}"))
-                })?[0];
+                unsafe { device.destroy_shader_module(shader_module, None) };
+                IspError::VulkanUnavailable(format!("create_compute_pipelines: {e}"))
+            })?[0];
         unsafe { device.destroy_shader_module(shader_module, None) };
 
         let spv_nv12 = compile_wgsl_to_spirv(PREVIEW_NV12_WGSL)?;
@@ -918,8 +914,12 @@ impl VulkanPreviewIsp {
                 &[self.preview_desc_set],
                 &[],
             );
-            self.device
-                .cmd_dispatch(self.command_buffer, dst_w.div_ceil(16), dst_h.div_ceil(16), 1);
+            self.device.cmd_dispatch(
+                self.command_buffer,
+                dst_w.div_ceil(16),
+                dst_h.div_ceil(16),
+                1,
+            );
             self.device
                 .end_command_buffer(self.command_buffer)
                 .map_err(|e| IspError::VulkanUnavailable(format!("end_command_buffer: {e}")))?;

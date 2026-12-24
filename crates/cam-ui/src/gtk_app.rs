@@ -518,8 +518,8 @@ impl CameraRuntime {
         req.enable_local_tone_map = hdr_on && !matches!(mode, CameraMode::Pro);
 
         // Run full-resolution computational pipeline asynchronously so live preview stays silky.
-        thread::spawn(move || {
-            match StillCapturePipeline::execute(&cam, &frames, &req) {
+        thread::spawn(
+            move || match StillCapturePipeline::execute(&cam, &frames, &req) {
                 Ok(art) => {
                     let mut saved_jpg: Option<PathBuf> = None;
                     if let Some(dng) = &art.dng_bytes {
@@ -556,8 +556,8 @@ impl CameraRuntime {
                 Err(e) => {
                     let _ = tx_bg.send(WorkerEvent::Toast(format!("成片失败: {e}")));
                 }
-            }
-        });
+            },
+        );
     }
 
     fn toggle_recording(&mut self, rotation_deg: u32, event_tx: &mpsc::Sender<WorkerEvent>) {
@@ -570,7 +570,11 @@ impl CameraRuntime {
             match rec.finish() {
                 Ok(sum) => {
                     let mb = sum.bytes_on_disk as f64 / (1024.0 * 1024.0);
-                    let aud_tag = if sum.audio_recorded { "有声" } else { "静音" };
+                    let aud_tag = if sum.audio_recorded {
+                        "有声"
+                    } else {
+                        "静音"
+                    };
                     if let Some(p) = saved_path {
                         let _ = event_tx.send(WorkerEvent::MediaSaved(p, first_thumb));
                     }
@@ -612,7 +616,11 @@ impl CameraRuntime {
         };
         match LiveVideoRecorder::start_with_options(&path, &opts) {
             Ok(rec) => {
-                let aud = if rec.audio_recorded() { "" } else { " (静音)" };
+                let aud = if rec.audio_recorded() {
+                    ""
+                } else {
+                    " (静音)"
+                };
                 self.recorder = Some(rec);
                 self.rec_output_path = Some(path);
                 self.rec_first_thumb = None;

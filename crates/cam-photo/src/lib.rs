@@ -28,7 +28,9 @@ pub enum PhotoError {
     Io(#[from] std::io::Error),
 }
 
-pub use burst::{merge_bayer_burst, merge_hdr_mosaic, BurstMergeConfig, BurstMergeResult, HdrMosaic};
+pub use burst::{
+    merge_bayer_burst, merge_hdr_mosaic, BurstMergeConfig, BurstMergeResult, HdrMosaic,
+};
 pub use capture::{
     encode_rgb8_to_jpeg, encode_rgba8_to_jpeg, CaptureArtifacts, CaptureRequest,
     StillCapturePipeline,
