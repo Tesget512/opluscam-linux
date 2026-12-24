@@ -1,7 +1,7 @@
 use crate::{BackendError, CameraBackend, CaptureControls};
 use cam_core::{
-    pack_raw10_line, rdi_bytes_per_line, BayerOrder, CameraProfile, CameraRole, DeviceProfile,
-    FlashMode, RawFrame,
+    pack_raw10_line, rdi_bytes_per_line, CameraProfile, CameraRole, DeviceProfile, FlashMode,
+    RawFrame,
 };
 
 /// Configures deterministic synthetic RAW10 generation for offline testing of
@@ -263,6 +263,7 @@ impl CameraBackend for MockReplayBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cam_core::BayerOrder;
 
     #[test]
     fn mock_replay_switches_all_four_ferrari_cameras_and_streams_raw10() {
