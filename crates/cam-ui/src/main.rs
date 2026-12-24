@@ -34,7 +34,7 @@ fn main() -> ExitCode {
     #[cfg(feature = "gtk-ui")]
     {
         if !args.iter().any(|a| a == "--headless-selftest") {
-            let code = cam_ui::gtk_app::run_gtk_app(profile);
+            let code = cam_ui::gtk_app::run_gtk_application(profile);
             return if code == gtk4::glib::ExitCode::SUCCESS {
                 ExitCode::SUCCESS
             } else {

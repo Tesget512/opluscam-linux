@@ -116,7 +116,7 @@ fn rgba8_to_nv12_tight_fast(rgba8: &[u8], width: u32, height: u32, out: &mut Vec
     for y in 0..h {
         let src = &rgba8[y * w * 4..(y + 1) * w * 4];
         let dst = &mut out[y * w..(y + 1) * w];
-        for (dst_px, px) in dst.iter_mut().zip(src.chunks_exact(4)) {
+        for (dst_px, px) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
             let r = px[0] as i32;
             let g = px[1] as i32;
             let b = px[2] as i32;
