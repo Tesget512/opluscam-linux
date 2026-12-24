@@ -326,7 +326,10 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
                 still_cfg.clone(),
             );
             let mut burst = vec![raw];
-            if matches!(role, CameraRole::RearMain | CameraRole::Front) {
+            if matches!(
+                role,
+                CameraRole::RearMain | CameraRole::RearUltrawide | CameraRole::Front
+            ) {
                 for _ in 0..3 {
                     if let Ok(extra) = backend.next_frame() {
                         burst.push(extra);
@@ -421,6 +424,20 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
             }
 
             if !probe_ffmpeg_encoders().is_empty() {
+                // Switch AE back to 30fps video shutter ceiling so dynamic VBLANK shrinks
+                // from 66ms (15fps dim-photo) back to full 30fps sensor cadence before recording.
+                ae.configure_pipeline(true, 30);
+                let _ = backend.apply_controls(&CaptureControls {
+                    exposure_us: Some(ae.exposure_us),
+                    analogue_gain: Some(ae.analogue_gain),
+                    focus_position: focus_pos,
+                    flash_mode: FlashMode::Off,
+                    torch_ratio,
+                });
+                for _ in 0..3 {
+                    let _ = backend.next_frame();
+                }
+
                 let video_tiers = [
                     ("vid_720p30.mp4", VideoProfile::hd_720_30(VideoCodec::Hevc)),
                     ("vid_720p60.mp4", VideoProfile::hd_720_60(VideoCodec::Hevc)),

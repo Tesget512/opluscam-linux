@@ -274,6 +274,8 @@ impl AeState {
             self.target_luma = 0.23;
             self.max_digital_gain = MAX_DIGITAL_GAIN;
         }
+        self.exposure_us = self.exposure_us.min(self.max_exposure_us);
+        self.digital_gain = self.digital_gain.min(self.max_digital_gain);
     }
 
     /// Configures extended optical exposure ceiling for handheld multi-frame Night mode.

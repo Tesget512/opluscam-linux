@@ -974,9 +974,22 @@ fn snapshot_widget_to_png(widget: &impl IsA<gtk4::Widget>, path: &Path) -> Resul
     let paintable = gtk4::WidgetPaintable::new(Some(widget));
     let snapshot = gtk4::Snapshot::new();
     paintable.snapshot(&snapshot, w as f64, h as f64);
-    let node = snapshot
-        .to_node()
-        .ok_or_else(|| "empty render node".to_string())?;
+    let node = match snapshot.to_node() {
+        Some(n) => n,
+        None => {
+            // When Wayland screen is asleep or compositor defers frame callbacks after layout
+            // mutations, `WidgetPaintable` can return an empty node. Fall back to snapshotting
+            // the widget directly via its immediate GTK parent container.
+            let parent = widget
+                .parent()
+                .ok_or_else(|| "empty render node (no parent)".to_string())?;
+            let direct = gtk4::Snapshot::new();
+            parent.snapshot_child(widget, &direct);
+            direct
+                .to_node()
+                .ok_or_else(|| "empty render node".to_string())?
+        }
+    };
     let renderer = gsk::CairoRenderer::new();
     renderer
         .realize_for_display(&gdk::Display::default().ok_or("no display")?)
@@ -1405,12 +1418,20 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
         app_overlay.add_overlay(&debug_hud_lbl);
 
         // =====================================================================
-        // LAYER 2: BOTTOM DECK (Pro Strip + Borderless Modes + 3-Slot Shutter)
+        // LAYER 2: BOTTOM DECK (Full-Bleed Zoom Slot + Pro Strip + Modes + Shutter)
         // =====================================================================
+        let bottom_deck_wrapper = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        bottom_deck_wrapper.set_halign(gtk4::Align::Fill);
+        bottom_deck_wrapper.set_valign(gtk4::Align::End);
+
+        let full_bleed_zoom_holder = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        full_bleed_zoom_holder.set_halign(gtk4::Align::Center);
+        full_bleed_zoom_holder.set_margin_bottom(12);
+        bottom_deck_wrapper.append(&full_bleed_zoom_holder);
+
         let bottom_deck = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
         bottom_deck.add_css_class("bottom-deck-solid");
         bottom_deck.set_halign(gtk4::Align::Fill);
-        bottom_deck.set_valign(gtk4::Align::End);
 
         // --- Pro Mode Parameter Deck ---
         let pro_deck = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
@@ -1542,8 +1563,9 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
         shutter_row.append(&mk_spacer());
         shutter_row.append(&btn_flip);
         bottom_deck.append(&shutter_row);
+        bottom_deck_wrapper.append(&bottom_deck);
 
-        app_overlay.add_overlay(&bottom_deck);
+        app_overlay.add_overlay(&bottom_deck_wrapper);
 
         // =====================================================================
         // LAYER 3: 3-COLUMN REALME UI "MORE" MODE DRAWER
@@ -1657,6 +1679,8 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
             let hud_state = Rc::clone(&hud_state);
             let shutter_vis = Rc::clone(&shutter_vis);
             let vf_aspect = vf_aspect.clone();
+            let vf_overlay = vf_overlay.clone();
+            let full_bleed_zoom_holder = full_bleed_zoom_holder.clone();
             let vf_bottom_stack = vf_bottom_stack.clone();
             let top_bar = top_bar.clone();
             let bottom_deck = bottom_deck.clone();
@@ -1755,33 +1779,45 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
                         vf_aspect.set_yalign(0.0);
                         vf_aspect.set_margin_top(78);
                         vf_aspect.set_margin_bottom(0);
-                        vf_bottom_stack.set_margin_bottom(18);
                     }
                     AspectRatio::Ratio1x1 => {
                         vf_aspect.set_yalign(0.5);
                         vf_aspect.set_margin_top(78);
                         vf_aspect.set_margin_bottom(if is_pro { 300 } else { 240 });
-                        vf_bottom_stack.set_margin_bottom(18);
                     }
                     AspectRatio::Ratio16x9 => {
                         vf_aspect.set_yalign(0.0);
                         vf_aspect.set_margin_top(0);
                         vf_aspect.set_margin_bottom(0);
-                        vf_bottom_stack.set_margin_bottom(24);
                     }
                     AspectRatio::Ratio21x9 | AspectRatio::Full => {
                         vf_aspect.set_yalign(0.5);
                         vf_aspect.set_margin_top(0);
                         vf_aspect.set_margin_bottom(0);
-                        vf_bottom_stack.set_margin_bottom(if is_pro { 310 } else { 246 });
                     }
                 }
+                // Keep the zoom / microscope pill mathematically above the bottom deck in
+                // full-bleed modes (16:9 / 21:9 / Full) and inside the viewfinder in 4:3 / 1:1.
                 if full_bleed {
+                    if vf_bottom_stack.parent().as_ref()
+                        != Some(full_bleed_zoom_holder.upcast_ref::<gtk4::Widget>())
+                    {
+                        vf_overlay.remove_overlay(&vf_bottom_stack);
+                        full_bleed_zoom_holder.append(&vf_bottom_stack);
+                    }
+                    vf_bottom_stack.set_margin_bottom(0);
                     top_bar.remove_css_class("top-bar-solid");
                     top_bar.add_css_class("top-bar-translucent");
                     bottom_deck.remove_css_class("bottom-deck-solid");
                     bottom_deck.add_css_class("bottom-deck-translucent");
                 } else {
+                    if vf_bottom_stack.parent().as_ref()
+                        != Some(vf_overlay.upcast_ref::<gtk4::Widget>())
+                    {
+                        full_bleed_zoom_holder.remove(&vf_bottom_stack);
+                        vf_overlay.add_overlay(&vf_bottom_stack);
+                    }
+                    vf_bottom_stack.set_margin_bottom(16);
                     top_bar.remove_css_class("top-bar-translucent");
                     top_bar.add_css_class("top-bar-solid");
                     bottom_deck.remove_css_class("bottom-deck-translucent");
