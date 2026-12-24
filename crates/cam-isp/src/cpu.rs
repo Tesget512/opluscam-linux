@@ -118,6 +118,8 @@ pub fn process_preview_exact(
         ToneCurveLut::photo()
     };
     let digital = cfg.digital_gain.clamp(1.0, 8.0);
+    let white_lvl = raw.white_level as f32;
+    let knee_norm = ((white_lvl - 120.0 - black) * inv_span).max(0.5);
 
     for dy in 0..dst_h {
         let dv_orig = (dy as f32 + 0.5) / dst_h as f32;
