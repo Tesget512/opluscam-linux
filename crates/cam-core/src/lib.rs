@@ -19,5 +19,5 @@ pub use raw10::{
 };
 pub use types::{
     BayerOrder, CameraMode, CameraRole, FlashMode, FocalPreset, ProControls, StillFormat,
-    VideoCodec, VideoProfile,
+    VideoCodec, VideoProfile, APP_ID,
 };

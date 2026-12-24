@@ -39,11 +39,15 @@ pub struct CameraSessionController<B: CameraBackend> {
 impl<B: CameraBackend> CameraSessionController<B> {
     pub fn new(profile: DeviceProfile, backend: B, encoder_caps: EncoderCapabilities) -> Self {
         let ui = CameraUiState::from_profile(&profile);
+        let max_gain = profile
+            .cameras
+            .first()
+            .map_or(16.0, |c| c.analogue_gain.max_gain);
         Self {
             profile,
             ui,
             backend,
-            ae: AeState::default(),
+            ae: AeState::new(max_gain),
             wb_gains: AwbGains::default(),
             encoder_caps,
             active_video_plan: None,
@@ -148,11 +152,17 @@ impl<B: CameraBackend> CameraSessionController<B> {
         let out = process_frame_cpu(&raw, &cfg)?;
 
         if self.ui.pro.exposure_us.is_none() {
-            let _ = self.ae.step(&out.stats, self.ui.pro.ev_bias);
+            let _ = self.ae.update(&out.stats, self.ui.pro.ev_bias);
         }
-        if self.ui.pro.wb_kelvin.is_none() {
-            let est = AwbGains::estimate_gray_world(&out.stats);
-            self.wb_gains = self.wb_gains.lerp(est, 0.2);
+        if let Some(kelvin) = self.ui.pro.wb_kelvin {
+            self.wb_gains = AwbGains::from_kelvin(kelvin);
+        } else {
+            let est = AwbGains::from_stats(&out.stats);
+            self.wb_gains = AwbGains {
+                r: self.wb_gains.r * 0.8 + est.r * 0.2,
+                g: 1.0,
+                b: self.wb_gains.b * 0.8 + est.b * 0.2,
+            };
         }
         if let (Some(plan), Some(nv12)) = (&self.active_video_plan, &out.nv12) {
             plan.nv12_layout.validate_frame(nv12)?;
