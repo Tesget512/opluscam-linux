@@ -190,6 +190,29 @@ fn format_shutter_speed(us: u64) -> String {
     }
 }
 
+fn make_pro_btn(title: &str, val: &str) -> gtk4::Button {
+    let lbl = gtk4::Label::new(None);
+    lbl.set_justify(gtk4::Justification::Center);
+    lbl.set_halign(gtk4::Align::Center);
+    lbl.set_valign(gtk4::Align::Center);
+    lbl.set_use_markup(true);
+    lbl.set_markup(&format!(
+        "<span size=\"x-small\" alpha=\"65%\">{title}</span>\n<b>{val}</b>"
+    ));
+    let btn = gtk4::Button::new();
+    btn.add_css_class("pro-param-btn");
+    btn.set_child(Some(&lbl));
+    btn
+}
+
+fn set_pro_btn_text(btn: &gtk4::Button, title: &str, val: &str) {
+    if let Some(lbl) = btn.child().and_then(|c| c.downcast::<gtk4::Label>().ok()) {
+        lbl.set_markup(&format!(
+            "<span size=\"x-small\" alpha=\"65%\">{title}</span>\n<b>{val}</b>"
+        ));
+    }
+}
+
 /// Computes upright preview dimensions matching the active mode's aspect ratio
 /// so Photo (4:3 / 1:1 / 16:9 / Full), Video (16:9), and Movie (21:9) each render
 /// with their true sensor crop and proportions.
@@ -1284,11 +1307,11 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
 
         let pro_btn_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
         pro_btn_row.set_homogeneous(true);
-        let btn_p_iso = gtk4::Button::with_label("ISO\nAUTO");
-        let btn_p_shutter = gtk4::Button::with_label("S\nAUTO");
-        let btn_p_ev = gtk4::Button::with_label("EV\n0.0");
-        let btn_p_wb = gtk4::Button::with_label("WB\nAUTO");
-        let btn_p_focus = gtk4::Button::with_label("AF\nAUTO");
+        let btn_p_iso = make_pro_btn("ISO", "AUTO");
+        let btn_p_shutter = make_pro_btn("S", "AUTO");
+        let btn_p_ev = make_pro_btn("EV", "+0.0");
+        let btn_p_wb = make_pro_btn("WB", "AUTO");
+        let btn_p_focus = make_pro_btn("AF", "AUTO");
         for b in [
             &btn_p_iso,
             &btn_p_shutter,
@@ -1296,7 +1319,6 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
             &btn_p_wb,
             &btn_p_focus,
         ] {
-            b.add_css_class("pro-param-btn");
             pro_btn_row.append(b);
         }
         pro_deck.append(&pro_btn_row);
@@ -1406,6 +1428,7 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
         more_drawer_overlay.set_visible(false);
 
         let more_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        more_hdr.set_vexpand(false);
         let more_title = gtk4::Label::new(Some("更多模式"));
         more_title.add_css_class("more-drawer-title");
         let btn_more_close = gtk4::Button::with_label("完成");
@@ -1416,11 +1439,14 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
         more_drawer_overlay.append(&more_hdr);
 
         let more_grid = gtk4::Grid::new();
-        more_grid.set_row_spacing(18);
-        more_grid.set_column_spacing(14);
+        more_grid.set_row_spacing(26);
+        more_grid.set_column_spacing(16);
         more_grid.set_column_homogeneous(true);
+        more_grid.set_row_homogeneous(false);
         more_grid.set_halign(gtk4::Align::Fill);
-        more_grid.set_margin_top(12);
+        more_grid.set_valign(gtk4::Align::Start);
+        more_grid.set_vexpand(false);
+        more_grid.set_margin_top(20);
 
         let more_items = [
             (CameraMode::Pro, "pro", "专业"),
@@ -1434,23 +1460,34 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
         ];
         let mut more_tiles: Vec<(gtk4::Button, gtk4::Box, CameraMode)> = Vec::new();
         for (idx, (mode, icon_key, title)) in more_items.into_iter().enumerate() {
-            let tile_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+            let tile_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
             tile_box.set_halign(gtk4::Align::Center);
+            tile_box.set_valign(gtk4::Align::Start);
+            tile_box.set_vexpand(false);
             let icon_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
             icon_box.add_css_class("more-tile-icon-box");
+            icon_box.set_size_request(64, 64);
+            icon_box.set_hexpand(false);
+            icon_box.set_vexpand(false);
             icon_box.set_halign(gtk4::Align::Center);
             icon_box.set_valign(gtk4::Align::Center);
             let ic = make_svg_image(&svg_more_mode(icon_key), 30);
+            ic.set_halign(gtk4::Align::Center);
+            ic.set_valign(gtk4::Align::Center);
             ic.set_hexpand(true);
-            ic.set_vexpand(true);
+            ic.set_vexpand(false);
             icon_box.append(&ic);
             let lbl = gtk4::Label::new(Some(title));
             lbl.add_css_class("more-tile-label");
+            lbl.set_halign(gtk4::Align::Center);
+            lbl.set_vexpand(false);
             tile_box.append(&icon_box);
             tile_box.append(&lbl);
 
             let btn = gtk4::Button::new();
             btn.add_css_class("more-tile");
+            btn.set_vexpand(false);
+            btn.set_valign(gtk4::Align::Start);
             btn.set_child(Some(&tile_box));
             more_grid.attach(&btn, (idx % 3) as i32, (idx / 3) as i32, 1, 1);
             more_tiles.push((btn, icon_box, mode));
@@ -1517,6 +1554,7 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
             let hud_state = Rc::clone(&hud_state);
             let shutter_vis = Rc::clone(&shutter_vis);
             let vf_aspect = vf_aspect.clone();
+            let vf_bottom_stack = vf_bottom_stack.clone();
             let top_bar = top_bar.clone();
             let bottom_deck = bottom_deck.clone();
             let img_flash = img_flash.clone();
@@ -1610,17 +1648,33 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
                     AspectRatio::Ratio16x9 | AspectRatio::Ratio21x9 | AspectRatio::Full
                 );
                 match aspect {
-                    AspectRatio::Ratio4x3 | AspectRatio::Ratio1x1 => {
-                        vf_aspect.set_margin_top(54);
-                        vf_aspect.set_margin_bottom(if is_pro { 228 } else { 174 });
+                    AspectRatio::Ratio4x3 => {
+                        vf_aspect.set_yalign(0.0);
+                        vf_aspect.set_valign(gtk4::Align::Start);
+                        vf_aspect.set_margin_top(58);
+                        vf_aspect.set_margin_bottom(0);
+                        vf_bottom_stack.set_margin_bottom(14);
+                    }
+                    AspectRatio::Ratio1x1 => {
+                        vf_aspect.set_yalign(0.5);
+                        vf_aspect.set_valign(gtk4::Align::Center);
+                        vf_aspect.set_margin_top(58);
+                        vf_aspect.set_margin_bottom(if is_pro { 236 } else { 184 });
+                        vf_bottom_stack.set_margin_bottom(14);
                     }
                     AspectRatio::Ratio16x9 => {
-                        vf_aspect.set_margin_top(0);
-                        vf_aspect.set_margin_bottom(76);
-                    }
-                    AspectRatio::Ratio21x9 | AspectRatio::Full => {
+                        vf_aspect.set_yalign(0.0);
+                        vf_aspect.set_valign(gtk4::Align::Start);
                         vf_aspect.set_margin_top(0);
                         vf_aspect.set_margin_bottom(0);
+                        vf_bottom_stack.set_margin_bottom(16);
+                    }
+                    AspectRatio::Ratio21x9 | AspectRatio::Full => {
+                        vf_aspect.set_yalign(0.5);
+                        vf_aspect.set_valign(gtk4::Align::Fill);
+                        vf_aspect.set_margin_top(0);
+                        vf_aspect.set_margin_bottom(0);
+                        vf_bottom_stack.set_margin_bottom(if is_pro { 242 } else { 184 });
                     }
                 }
                 if full_bleed {
@@ -1640,7 +1694,7 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
                     let mut h = hud_state.borrow_mut();
                     h.mode = st.mode;
                     h.grid = st.grid;
-                    h.show_level = st.pro.show_level || is_pro;
+                    h.show_level = (st.pro.show_level || is_pro) && !is_micro;
                     h.show_histogram = st.pro.show_histogram && is_pro;
                     h.ae_af_locked = st.ae_af_locked;
                     h.ev_bias = st.pro.ev_bias;
@@ -1830,20 +1884,24 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
                 set_active(&btn_p_wb, ap == Some(ProParam::Wb));
                 set_active(&btn_p_focus, ap == Some(ProParam::Focus));
                 if let Some(iso) = st.pro.iso {
-                    btn_p_iso.set_label(&format!("ISO\n{iso}"));
+                    set_pro_btn_text(&btn_p_iso, "ISO", &iso.to_string());
+                } else {
+                    set_pro_btn_text(&btn_p_iso, "ISO", "AUTO");
                 }
                 if let Some(us) = st.pro.exposure_us {
-                    btn_p_shutter.set_label(&format!("S\n{}", format_shutter_speed(us)));
+                    set_pro_btn_text(&btn_p_shutter, "S", &format_shutter_speed(us));
+                } else {
+                    set_pro_btn_text(&btn_p_shutter, "S", "AUTO");
                 }
-                btn_p_ev.set_label(&format!("EV\n{:+.1}", st.pro.ev_bias));
-                btn_p_wb.set_label(&match st.pro.wb_kelvin {
-                    Some(k) => format!("WB\n{k}K"),
-                    None => "WB\nAUTO".into(),
-                });
-                btn_p_focus.set_label(&match st.pro.manual_focus_pos {
-                    Some(p) => format!("MF\n{p}"),
-                    None => "AF\nAUTO".into(),
-                });
+                set_pro_btn_text(&btn_p_ev, "EV", &format!("{:+.1}", st.pro.ev_bias));
+                match st.pro.wb_kelvin {
+                    Some(k) => set_pro_btn_text(&btn_p_wb, "WB", &format!("{k}K")),
+                    None => set_pro_btn_text(&btn_p_wb, "WB", "AUTO"),
+                }
+                match st.pro.manual_focus_pos {
+                    Some(p) => set_pro_btn_text(&btn_p_focus, "MF", &p.to_string()),
+                    None => set_pro_btn_text(&btn_p_focus, "AF", "AUTO"),
+                }
 
                 // 7. Borderless Mode Strip + Realme Yellow Dot
                 let is_more_mode = matches!(
@@ -3000,17 +3058,18 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
                     };
                     if let Some((auto_iso, auto_s, auto_af)) = pro_readout {
                         if auto_iso {
-                            btn_p_iso.set_label(&format!("ISO\n{}", frame.iso));
+                            set_pro_btn_text(&btn_p_iso, "ISO", &frame.iso.to_string());
                         }
                         if auto_s {
-                            btn_p_shutter.set_label(&format!(
-                                "S\n{}",
-                                format_shutter_speed(frame.exposure_us)
-                            ));
+                            set_pro_btn_text(
+                                &btn_p_shutter,
+                                "S",
+                                &format_shutter_speed(frame.exposure_us),
+                            );
                         }
                         if auto_af {
                             if let Some(fp) = frame.focus_pos {
-                                btn_p_focus.set_label(&format!("AF\n{fp}"));
+                                set_pro_btn_text(&btn_p_focus, "AF", &fp.to_string());
                             }
                         }
                     }

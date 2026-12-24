@@ -180,14 +180,20 @@ impl MappedGpuBuffer {
         let buffer = unsafe { device.create_buffer(&buf_info, None) }
             .map_err(|e| IspError::VulkanUnavailable(format!("vkCreateBuffer: {e}")))?;
         let req = unsafe { device.get_buffer_memory_requirements(buffer) };
+        let cached = vk::MemoryPropertyFlags::HOST_VISIBLE
+            | vk::MemoryPropertyFlags::HOST_COHERENT
+            | vk::MemoryPropertyFlags::HOST_CACHED;
         let wanted = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-        let mem_type = (0..mem_props.memory_type_count)
-            .find(|&i| {
+        let find_mem = |flags: vk::MemoryPropertyFlags| {
+            (0..mem_props.memory_type_count).find(|&i| {
                 (req.memory_type_bits & (1 << i)) != 0
                     && mem_props.memory_types[i as usize]
                         .property_flags
-                        .contains(wanted)
+                        .contains(flags)
             })
+        };
+        let mem_type = find_mem(cached)
+            .or_else(|| find_mem(wanted))
             .ok_or_else(|| {
                 unsafe { device.destroy_buffer(buffer, None) };
                 IspError::VulkanUnavailable("no HOST_VISIBLE|HOST_COHERENT memory type".into())
