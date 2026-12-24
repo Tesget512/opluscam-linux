@@ -129,7 +129,9 @@ pub fn encode_rgba8_to_jpeg(
         .map_err(|_| PhotoError::Jpeg(format!("height {height} exceeds JPEG 65535 limit")))?;
     let expected = (width as usize) * (height as usize) * 4;
     if rgba8.len() < expected {
-        return Err(PhotoError::Jpeg("RGBA8 buffer smaller than dimensions".into()));
+        return Err(PhotoError::Jpeg(
+            "RGBA8 buffer smaller than dimensions".into(),
+        ));
     }
 
     let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);

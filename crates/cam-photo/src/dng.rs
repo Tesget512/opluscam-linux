@@ -201,32 +201,33 @@ pub fn write_dng(raw: &RawFrame, meta: &DngMetadata) -> Result<Vec<u8>, PhotoErr
         ),
     ];
 
+    // Standard Adobe DNG 1.4+ IFD0 tags (StripOffsets patched below after layout).
     let mut entries = vec![
-        IfdEntry::long_inline(254, 0),                             // NewSubfileType: full-res
-        IfdEntry::long_inline(256, raw.width),                     // ImageWidth
-        IfdEntry::long_inline(257, raw.height),                    // ImageLength
-        IfdEntry::short_inline(258, 16),                           // BitsPerSample
-        IfdEntry::short_inline(259, 1),                            // Compression: None
-        IfdEntry::short_inline(262, 32803),                        // Photometric: CFA
-        IfdEntry::ascii(271, &meta.make),                          // Make
-        IfdEntry::ascii(272, &meta.model),                         // Model
-        IfdEntry::long_inline(273, 0),                             // StripOffsets (patched below)
-        IfdEntry::short_inline(274, meta.orientation),             // Orientation
-        IfdEntry::short_inline(277, 1),                            // SamplesPerPixel
-        IfdEntry::long_inline(278, raw.height),                    // RowsPerStrip
-        IfdEntry::long_inline(279, strip_byte_count),              // StripByteCounts
-        IfdEntry::short_inline(284, 1),                            // PlanarConfiguration
-        IfdEntry::ascii(305, &meta.software),                      // Software
-        IfdEntry::two_shorts_inline(33421, 2, 2),                  // CFARepeatPatternDim
-        IfdEntry::four_bytes_inline(33422, raw.bayer.dng_cfa_pattern()), // CFAPattern
-        IfdEntry::four_bytes_inline(50706, [1, 4, 0, 0]),          // DNGVersion 1.4.0.0
-        IfdEntry::four_bytes_inline(50707, [1, 1, 0, 0]),          // DNGBackwardVersion
-        IfdEntry::ascii(50708, &meta.unique_camera_model),         // UniqueCameraModel
-        IfdEntry::long_inline(50714, raw.black_level as u32),      // BlackLevel
-        IfdEntry::long_inline(50717, raw.white_level as u32),      // WhiteLevel
-        IfdEntry::srationals(50721, &cm1),                         // ColorMatrix1
-        IfdEntry::rationals(50728, &as_shot),                      // AsShotNeutral
-        IfdEntry::short_inline(50778, 21),                         // CalibrationIlluminant1: D65
+        IfdEntry::long_inline(254, 0),
+        IfdEntry::long_inline(256, raw.width),
+        IfdEntry::long_inline(257, raw.height),
+        IfdEntry::short_inline(258, 16),
+        IfdEntry::short_inline(259, 1),
+        IfdEntry::short_inline(262, 32803),
+        IfdEntry::ascii(271, &meta.make),
+        IfdEntry::ascii(272, &meta.model),
+        IfdEntry::long_inline(273, 0),
+        IfdEntry::short_inline(274, meta.orientation),
+        IfdEntry::short_inline(277, 1),
+        IfdEntry::long_inline(278, raw.height),
+        IfdEntry::long_inline(279, strip_byte_count),
+        IfdEntry::short_inline(284, 1),
+        IfdEntry::ascii(305, &meta.software),
+        IfdEntry::two_shorts_inline(33421, 2, 2),
+        IfdEntry::four_bytes_inline(33422, raw.bayer.dng_cfa_pattern()),
+        IfdEntry::four_bytes_inline(50706, [1, 4, 0, 0]),
+        IfdEntry::four_bytes_inline(50707, [1, 1, 0, 0]),
+        IfdEntry::ascii(50708, &meta.unique_camera_model),
+        IfdEntry::long_inline(50714, raw.black_level as u32),
+        IfdEntry::long_inline(50717, raw.white_level as u32),
+        IfdEntry::srationals(50721, &cm1),
+        IfdEntry::rationals(50728, &as_shot),
+        IfdEntry::short_inline(50778, 21),
     ];
 
     entries.sort_by_key(|e| e.tag);
@@ -283,7 +284,9 @@ pub fn write_dng(raw: &RawFrame, meta: &DngMetadata) -> Result<Vec<u8>, PhotoErr
 /// Parses a little-endian DNG/TIFF IFD0 header to validate structural integrity.
 pub fn parse_dng_header_summary(bytes: &[u8]) -> Result<DngSummary, PhotoError> {
     if bytes.len() < 14 || &bytes[0..2] != b"II" {
-        return Err(PhotoError::Dng("missing TIFF II little-endian header".into()));
+        return Err(PhotoError::Dng(
+            "missing TIFF II little-endian header".into(),
+        ));
     }
     let magic = u16::from_le_bytes([bytes[2], bytes[3]]);
     if magic != 42 {
