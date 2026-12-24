@@ -214,6 +214,7 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
         };
 
         let mut ae = AeState::new(cam.analogue_gain.max_gain);
+        ae.configure_pipeline(false, 30);
         let cal = SensorCalibration::load_or_default(&cam.sensor_entity);
         let mut awb = AwbController::new(cal);
         let mut cdaf = cam.focus.clone().map(CdafController::new);
@@ -233,7 +234,7 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
             .start_stream(cam.default_width, cam.default_height)
             .map_err(|e| format!("start_stream {:?}: {e}", role))?;
 
-        let warmup_frames = 14usize;
+        let warmup_frames = 18usize;
         let mut last_raw: Option<RawFrame> = None;
         let mut last_out = None;
         let t0 = Instant::now();
@@ -324,8 +325,16 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
                 AspectRatio::Ratio4x3,
                 still_cfg.clone(),
             );
+            let mut burst = vec![raw];
+            if matches!(role, CameraRole::RearMain | CameraRole::Front) {
+                for _ in 0..3 {
+                    if let Ok(extra) = backend.next_frame() {
+                        burst.push(extra);
+                    }
+                }
+            }
             let t_cap = Instant::now();
-            let artifact = StillCapturePipeline::execute(&cam, std::slice::from_ref(&raw), &req)
+            let artifact = StillCapturePipeline::execute(&cam, &burst, &req)
                 .map_err(|e| format!("capture pipeline {:?}: {e}", role))?;
             if let Some(dng_bytes) = artifact.dng_bytes {
                 let dng_path = out_dir.join(format!("{}.dng", cam.id));
@@ -342,7 +351,8 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
                 fs::write(&jpg_path, &jpg_bytes)
                     .map_err(|e| format!("write {}: {e}", jpg_path.display()))?;
                 println!(
-                    "  Saved Computational JPEG: {} ({}x{}, {} B, {:.2}s)",
+                    "  Saved Computational JPEG ({}f): {} ({}x{}, {} B, {:.2}s)",
+                    artifact.frames_merged,
                     jpg_path.display(),
                     artifact.width,
                     artifact.height,
@@ -355,11 +365,14 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
             if role == CameraRole::RearUltrawide {
                 let raw150_cfg = IspConfig {
                     wb_gains: wb,
+                    ccm: awb.ccm,
+                    lsc: LensShadingGrid::from_nodes(lsc_nodes),
+                    digital_gain: ae.digital_gain,
                     rotation_cw: cam.upright_rotation_cw(),
                     undistort: None,
                     ..IspConfig::default()
                 };
-                if let Ok(u150) = isp.process_preview(&raw, &raw150_cfg, 1600) {
+                if let Ok(u150) = isp.process_preview(&burst[0], &raw150_cfg, 1600) {
                     if let Ok(jb) = encode_rgba8_to_jpeg(&u150.rgba8, u150.width, u150.height, 90) {
                         let p = out_dir.join("rear_ultrawide_150deg.jpg");
                         let _ = fs::write(&p, &jb);
@@ -372,12 +385,15 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
                 }
                 let fish_cfg = IspConfig {
                     wb_gains: wb,
+                    ccm: awb.ccm,
+                    lsc: LensShadingGrid::from_nodes(lsc_nodes),
+                    digital_gain: ae.digital_gain,
                     rotation_cw: cam.upright_rotation_cw(),
                     undistort: None,
                     circular_fisheye_mask: true,
                     ..IspConfig::default()
                 };
-                if let Ok(ufish) = isp.process_preview(&raw, &fish_cfg, 1200) {
+                if let Ok(ufish) = isp.process_preview(&burst[0], &fish_cfg, 1200) {
                     if let Ok(jb) =
                         encode_rgba8_to_jpeg(&ufish.rgba8, ufish.width, ufish.height, 90)
                     {

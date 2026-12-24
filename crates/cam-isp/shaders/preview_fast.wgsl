@@ -360,6 +360,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     );
     var out_rgb = apply_color_filter(apply_tone_lut(rgb), du_orig, dv_orig) * fisheye_mask;
 
+    // Subtle low-light shadow chroma damping suppresses high-ISO green/magenta speckles in preview.
+    if (digital > 1.35 && in_bounds) {
+        let out_luma = dot(out_rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        if (out_luma < 0.22) {
+            let damp = mix(0.62, 1.0, out_luma / 0.22);
+            out_rgb = mix(vec3<f32>(out_luma), out_rgb, damp);
+        }
+    }
+
     // Pro-mode Focus Peaking (Realme Yellow #FFC800 highlight on high local RAW gradient).
     if ((params.flags & 1u) != 0u && in_bounds) {
         let sx_p = min(sx + 2u, params.src_width - 1u);

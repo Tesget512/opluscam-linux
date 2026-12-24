@@ -287,8 +287,12 @@ impl CameraRuntime {
         self.active_role = role;
         self.active_hires = hires;
         self.ae = AeState::new(cam.analogue_gain.max_gain);
-        self.ae
-            .configure_pipeline(self.state.is_video_shutter(), self.state.video_profile.fps);
+        if self.state.mode == CameraMode::Night {
+            self.ae.configure_night_mode();
+        } else {
+            self.ae
+                .configure_pipeline(self.state.is_video_shutter(), self.state.video_profile.fps);
+        }
         let cal = SensorCalibration::load_or_default(&cam.sensor_entity);
         self.awb = AwbController::new(cal);
         self.cdaf = cam.focus.clone().map(CdafController::new);
@@ -471,9 +475,9 @@ impl CameraRuntime {
         ) && self.state.hdr_enabled
             && !is_manual
         {
-            // HDR+ Photo: 2x base frames (noise reduction) + 1x -2EV highlight-rescue bracket
-            // so bright screens/windows and shadowed rooms are both resolved simultaneously!
-            for _ in 0..2 {
+            // HDR+ Photo: 4x base frames in dim indoor light (2x in daylight) + 1x -2EV highlight-rescue bracket
+            let base_frames = if self.ae.analogue_gain >= 6.0 { 4 } else { 2 };
+            for _ in 0..base_frames {
                 if let Ok(f) = self.backend.next_frame() {
                     frames.push(f);
                 }
@@ -695,16 +699,22 @@ fn spawn_camera_worker(
                         let entered_macro =
                             new_st.mode == CameraMode::Macro && rt.state.mode != CameraMode::Macro;
                         let mode_changed = new_st.is_video_shutter() != rt.state.is_video_shutter()
-                            || new_st.video_profile.fps != rt.state.video_profile.fps;
+                            || new_st.video_profile.fps != rt.state.video_profile.fps
+                            || (new_st.mode == CameraMode::Night)
+                                != (rt.state.mode == CameraMode::Night);
                         rt.state = *new_st;
                         if need_reopen {
                             rt.open_active_camera(&event_tx);
                         } else {
                             if mode_changed {
-                                rt.ae.configure_pipeline(
-                                    rt.state.is_video_shutter(),
-                                    rt.state.video_profile.fps,
-                                );
+                                if rt.state.mode == CameraMode::Night {
+                                    rt.ae.configure_night_mode();
+                                } else {
+                                    rt.ae.configure_pipeline(
+                                        rt.state.is_video_shutter(),
+                                        rt.state.video_profile.fps,
+                                    );
+                                }
                             }
                             if entered_macro {
                                 if let Some(cdaf) = &mut rt.cdaf {
@@ -1481,8 +1491,8 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
         shutter_row.set_halign(gtk4::Align::Fill);
         shutter_row.set_margin_top(14);
         shutter_row.set_margin_bottom(6);
-        shutter_row.set_margin_start(44);
-        shutter_row.set_margin_end(44);
+        shutter_row.set_margin_start(32);
+        shutter_row.set_margin_end(32);
 
         // Left: Custom 66x66 Cairo Circular Thumbnail (physically CANNOT expand!)
         let thumb_area = gtk4::DrawingArea::new();
@@ -1583,7 +1593,7 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
             tile_box.set_vexpand(false);
             let icon_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
             icon_box.add_css_class("more-tile-icon-box");
-            icon_box.set_size_request(88, 88);
+            icon_box.set_size_request(82, 82);
             icon_box.set_hexpand(false);
             icon_box.set_vexpand(false);
             icon_box.set_halign(gtk4::Align::Center);
@@ -2867,6 +2877,7 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
             picture.set_paintable(Some(&tex_4x3));
 
             let step = Rc::new(Cell::new(0usize));
+            let wait_ticks = Rc::new(Cell::new(0usize));
             let ui_state = Rc::clone(&ui_state);
             let active_drawer = Rc::clone(&active_drawer);
             let hud_state = Rc::clone(&hud_state);
@@ -2875,8 +2886,12 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
             let picture_s = picture.clone();
             let window_s = window.clone();
 
-            glib::timeout_add_local(Duration::from_millis(380), move || {
+            glib::timeout_add_local(Duration::from_millis(420), move || {
                 let idx = step.get();
+                if idx == 0 && app_overlay_s.width() <= 0 && wait_ticks.get() < 12 {
+                    wait_ticks.set(wait_ticks.get() + 1);
+                    return glib::ControlFlow::Continue;
+                }
                 let dump = |name: &str| {
                     if let Err(e) = snapshot_widget_to_png(&app_overlay_s, &out_dir.join(name)) {
                         eprintln!("ui-snapshot {name} failed: {e}");

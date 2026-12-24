@@ -217,10 +217,13 @@ impl StillCapturePipeline {
         drop(g_plane);
         drop(b_plane);
 
-        // Stage 5: Edge-preserving Chroma denoise + Contrast Adaptive Sharpening (CAS).
+        // Stage 5: Noise-adaptive edge-preserving Luma + Chroma denoise & CAS sharpening.
         if req.enable_denoise_sharpen {
-            let denoise_radius = if reference.analogue_gain >= 6.0 || req.mode == CameraMode::Night
-            {
+            let eff_iso =
+                reference.analogue_gain.max(1.0) * req.isp_config.digital_gain.max(1.0) * 100.0;
+            let burst_snr = (hdr.frame_count.max(1) as f32).sqrt();
+            let equiv_iso = eff_iso / burst_snr;
+            let denoise_radius = if equiv_iso >= 400.0 || req.mode == CameraMode::Night {
                 2
             } else {
                 1
@@ -236,6 +239,7 @@ impl StillCapturePipeline {
                 hdr.width,
                 hdr.height,
                 denoise_radius,
+                equiv_iso,
                 sharpen_amount,
             );
         }
@@ -641,13 +645,14 @@ fn apply_ccm_and_tone_parallel(
     rgb_out
 }
 
-/// Edge-preserving YCbCr Chroma denoising (eliminates high-ISO color blotches) +
-/// Contrast Adaptive Sharpening (CAS-style unsharp mask in Y channel with halo clamping).
+/// Edge-preserving YCbCr Luma + Chroma bilateral denoising (eliminates high-ISO
+/// grain and shadow color blotches) + noise-adaptive Contrast Adaptive Sharpening.
 fn chroma_denoise_and_sharpen(
     rgb: &mut [u8],
     w: usize,
     h: usize,
     chroma_radius: usize,
+    equiv_iso: f32,
     sharpen: f32,
 ) {
     if w < 8 || h < 8 {
@@ -667,8 +672,17 @@ fn chroma_denoise_and_sharpen(
         cr_ch[i] = 0.5000 * r - 0.4542 * g - 0.0458 * b;
     }
 
-    // Separable chroma box-blur preserving sharp luminance edges.
     let rad = chroma_radius.clamp(1, 2) as isize;
+    let luma_sigma = ((equiv_iso - 220.0) / 140.0).clamp(0.0, 26.0);
+    let luma_blend = ((equiv_iso - 260.0) / 1100.0).clamp(0.0, 0.82);
+    let inv_luma_var = if luma_sigma > 0.5 {
+        1.0 / (luma_sigma * luma_sigma)
+    } else {
+        0.0
+    };
+    let inv_chroma_var = 1.0 / (320.0 + luma_sigma * luma_sigma * 1.4);
+
+    let mut y_den = vec![0.0_f32; n];
     let mut cb_den = vec![0.0_f32; n];
     let mut cr_den = vec![0.0_f32; n];
     let workers = std::thread::available_parallelism()
@@ -677,6 +691,7 @@ fn chroma_denoise_and_sharpen(
     let rows_per = h.div_ceil(workers);
 
     std::thread::scope(|scope| {
+        let mut y_chunks = y_den.chunks_mut(rows_per * w);
         let mut cb_chunks = cb_den.chunks_mut(rows_per * w);
         let mut cr_chunks = cr_den.chunks_mut(rows_per * w);
         let y_ref = &y_ch;
@@ -684,7 +699,9 @@ fn chroma_denoise_and_sharpen(
         let cr_ref = &cr_ch;
         let mut y0 = 0;
 
-        while let (Some(cbc), Some(crc)) = (cb_chunks.next(), cr_chunks.next()) {
+        while let (Some(yc_out), Some(cbc), Some(crc)) =
+            (y_chunks.next(), cb_chunks.next(), cr_chunks.next())
+        {
             let start_y = y0;
             let count = cbc.len() / w;
             y0 += count;
@@ -696,32 +713,60 @@ fn chroma_denoise_and_sharpen(
                         let mut sum_cb = 0.0_f32;
                         let mut sum_cr = 0.0_f32;
                         let mut w_sum = 0.0_f32;
+                        let mut sum_y = 0.0_f32;
+                        let mut wy_sum = 0.0_f32;
                         for dy in -rad..=rad {
                             let ny = (y as isize + dy).clamp(0, h as isize - 1) as usize;
                             for dx in -rad..=rad {
                                 let nx = (x as isize + dx).clamp(0, w as isize - 1) as usize;
                                 let idx = ny * w + nx;
-                                let yd = y_ref[idx] - center_y;
-                                // Edge-stopping weight: don't bleed chroma across luminance edges.
-                                let wt = 1.0 / (1.0 + (yd * yd) * (1.0 / 320.0));
+                                let ny_val = y_ref[idx];
+                                let yd = ny_val - center_y;
+                                let yd2 = yd * yd;
+                                let wt = 1.0 / (1.0 + yd2 * inv_chroma_var);
                                 sum_cb += cb_ref[idx] * wt;
                                 sum_cr += cr_ref[idx] * wt;
                                 w_sum += wt;
+                                if luma_blend > 0.01 && dy.abs() <= 1 && dx.abs() <= 1 {
+                                    let spatial = if dx == 0 && dy == 0 {
+                                        1.6
+                                    } else if dx == 0 || dy == 0 {
+                                        1.0
+                                    } else {
+                                        0.7
+                                    };
+                                    let wy = spatial / (1.0 + yd2 * inv_luma_var);
+                                    sum_y += ny_val * wy;
+                                    wy_sum += wy;
+                                }
                             }
                         }
                         let dst = ly * w + x;
-                        cbc[dst] = sum_cb / w_sum.max(1e-4);
-                        crc[dst] = sum_cr / w_sum.max(1e-4);
+                        let clean_y = if luma_blend > 0.01 && wy_sum > 1e-4 {
+                            center_y * (1.0 - luma_blend) + (sum_y / wy_sum) * luma_blend
+                        } else {
+                            center_y
+                        };
+                        yc_out[dst] = clean_y;
+                        // Gentle shadow chroma damping eliminates dark purple/green blotches.
+                        let shadow_damp = if equiv_iso > 500.0 && clean_y < 42.0 {
+                            (0.62 + 0.38 * (clean_y / 42.0)).clamp(0.62, 1.0)
+                        } else {
+                            1.0
+                        };
+                        cbc[dst] = (sum_cb / w_sum.max(1e-4)) * shadow_damp;
+                        crc[dst] = (sum_cr / w_sum.max(1e-4)) * shadow_damp;
                     }
                 }
             });
         }
     });
 
-    // Edge-aware CAS unsharp mask on Y + reconstruct crisp RGB.
-    let s = sharpen.clamp(0.0, 0.8);
+    // Edge-aware CAS unsharp mask on denoised Y + reconstruct crisp RGB.
+    let s = (sharpen * (1.0 - luma_blend * 0.35)).clamp(0.0, 0.8);
+    let coring = 2.2 + luma_sigma * 0.28;
     std::thread::scope(|scope| {
-        let y_ref = &y_ch;
+        let y_ref = &y_den;
         let cb_ref = &cb_den;
         let cr_ref = &cr_den;
         let mut y0 = 0;
@@ -746,12 +791,11 @@ fn chroma_denoise_and_sharpen(
                         let n_b = y_ref[yp + x];
                         let avg = 0.25 * (n_l + n_r + n_t + n_b);
                         let diff = c - avg;
-                        // Coring threshold suppresses sharpening flat shadow noise.
-                        let sharp_y = if diff.abs() > 2.2 {
+                        // Noise-adaptive coring suppresses sharpening flat shadow areas.
+                        let sharp_y = if diff.abs() > coring {
                             let local_min = c.min(n_l).min(n_r).min(n_t).min(n_b);
                             let local_max = c.max(n_l).max(n_r).max(n_t).max(n_b);
                             let boosted = c + diff * s;
-                            // Clamp overshoot to avoid white ringing halos around text.
                             boosted.clamp((local_min - 6.0).max(0.0), (local_max + 6.0).min(255.0))
                         } else {
                             c

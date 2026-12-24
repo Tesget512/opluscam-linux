@@ -27,6 +27,7 @@ const CTRL_WHICH_CUR_VAL: u32 = 0;
 
 const CID_EXPOSURE: u32 = 0x0098_0911;
 const CID_FOCUS_ABSOLUTE: u32 = 0x009a_090a;
+const CID_VBLANK: u32 = 0x009e_0901;
 const CID_HBLANK: u32 = 0x009e_0902;
 const CID_ANALOGUE_GAIN: u32 = 0x009e_0903;
 const CID_PIXEL_RATE: u32 = 0x009f_0902;
@@ -670,6 +671,10 @@ pub struct LiveCamssStream {
     stride: usize,
     line_time_us: f64,
     exp_range: (i32, i32),
+    base_exp_max: i32,
+    vblank_range: Option<(i32, i32)>,
+    default_vblank: i32,
+    current_vblank: i32,
     gain_range: (i32, i32),
     vcm_range: Option<(i32, i32)>,
     current_exposure_us: u64,
@@ -755,9 +760,21 @@ impl LiveCamssStream {
         let hblank = get_ext_ctrl(&sensor, CID_HBLANK).unwrap_or(500) as f64;
         let line_time_us = ((width as f64 + hblank) / pixel_rate.max(1.0)) * 1_000_000.0;
 
+        let vblank_range = query_ctrl_range(&sensor, CID_VBLANK)
+            .ok()
+            .map(|(min, max, _)| (min as i32, max as i32));
+        let default_vblank = vblank_range
+            .map(|(min, _)| min)
+            .or_else(|| get_ext_ctrl(&sensor, CID_VBLANK).ok().map(|v| v as i32))
+            .unwrap_or(0);
+        if let Some((vb_min, _)) = vblank_range {
+            let _ = set_ctrl(&sensor, CID_VBLANK, vb_min);
+        }
+
         let exp_range = query_ctrl_range(&sensor, CID_EXPOSURE)
             .map(|(min, max, _)| (min as i32, max as i32))
             .unwrap_or((8, 3000));
+        let base_exp_max = exp_range.1;
         let gain_range = query_ctrl_range(&sensor, CID_ANALOGUE_GAIN)
             .map(|(min, max, _)| (min as i32, max as i32))
             .unwrap_or((0, 1024));
@@ -866,6 +883,10 @@ impl LiveCamssStream {
             stride,
             line_time_us,
             exp_range,
+            base_exp_max,
+            vblank_range,
+            default_vblank,
+            current_vblank: default_vblank,
             gain_range,
             vcm_range,
             current_exposure_us: 10_000,
@@ -899,9 +920,45 @@ impl LiveCamssStream {
     pub fn apply_controls(&mut self, controls: &CaptureControls) -> Result<(), BackendError> {
         if let Some(exp_us) = controls.exposure_us {
             let lines = ((exp_us as f64) / self.line_time_us.max(0.1)).round() as i32;
-            let clamped = lines.clamp(self.exp_range.0, self.exp_range.1);
-            let _ = set_ctrl(&self.sensor, CID_EXPOSURE, clamped);
-            self.current_exposure_us = ((clamped as f64) * self.line_time_us).round() as u64;
+            if let Some((vb_min, vb_max)) = self.vblank_range {
+                let target_vb = if lines > self.base_exp_max {
+                    self.default_vblank
+                        .saturating_add(lines - self.base_exp_max + 24)
+                        .clamp(vb_min, vb_max)
+                } else {
+                    self.default_vblank.clamp(vb_min, vb_max)
+                };
+                if target_vb > self.current_vblank + 8 {
+                    if set_ctrl(&self.sensor, CID_VBLANK, target_vb).is_ok() {
+                        self.current_vblank = target_vb;
+                        if let Ok((min, max, _)) = query_ctrl_range(&self.sensor, CID_EXPOSURE) {
+                            self.exp_range = (min as i32, max as i32);
+                        }
+                    }
+                    let clamped = lines.clamp(self.exp_range.0, self.exp_range.1);
+                    let _ = set_ctrl(&self.sensor, CID_EXPOSURE, clamped);
+                    self.current_exposure_us = ((clamped as f64) * self.line_time_us).round() as u64;
+                } else if target_vb + 8 < self.current_vblank {
+                    let safe_max = self.base_exp_max.min(self.exp_range.1);
+                    let clamped = lines.clamp(self.exp_range.0, safe_max);
+                    let _ = set_ctrl(&self.sensor, CID_EXPOSURE, clamped);
+                    if set_ctrl(&self.sensor, CID_VBLANK, target_vb).is_ok() {
+                        self.current_vblank = target_vb;
+                        if let Ok((min, max, _)) = query_ctrl_range(&self.sensor, CID_EXPOSURE) {
+                            self.exp_range = (min as i32, max as i32);
+                        }
+                    }
+                    self.current_exposure_us = ((clamped as f64) * self.line_time_us).round() as u64;
+                } else {
+                    let clamped = lines.clamp(self.exp_range.0, self.exp_range.1);
+                    let _ = set_ctrl(&self.sensor, CID_EXPOSURE, clamped);
+                    self.current_exposure_us = ((clamped as f64) * self.line_time_us).round() as u64;
+                }
+            } else {
+                let clamped = lines.clamp(self.exp_range.0, self.exp_range.1);
+                let _ = set_ctrl(&self.sensor, CID_EXPOSURE, clamped);
+                self.current_exposure_us = ((clamped as f64) * self.line_time_us).round() as u64;
+            }
         }
         if let Some(gain) = controls.analogue_gain {
             let code = self

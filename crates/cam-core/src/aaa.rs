@@ -269,10 +269,19 @@ impl AeState {
             self.target_luma = 0.21;
             self.max_digital_gain = 6.0;
         } else {
-            self.max_exposure_us = 33_333;
+            // Allow up to 1/15s handheld OIS exposure in dim rooms so real photons replace high ISO.
+            self.max_exposure_us = 66_000;
             self.target_luma = 0.23;
             self.max_digital_gain = MAX_DIGITAL_GAIN;
         }
+    }
+
+    /// Configures extended optical exposure ceiling for handheld multi-frame Night mode.
+    pub fn configure_night_mode(&mut self) {
+        self.video_mode = false;
+        self.max_exposure_us = 125_000;
+        self.target_luma = 0.25;
+        self.max_digital_gain = MAX_DIGITAL_GAIN;
     }
 
     /// On-sensor exposure product (`exposure_us * analogue_gain`).
