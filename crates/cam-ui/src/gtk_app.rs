@@ -1260,6 +1260,7 @@ pub fn run_gtk_application(profile: DeviceProfile) -> glib::ExitCode {
         // Left: Circular live thumbnail button
         let btn_thumb = gtk4::Button::new();
         btn_thumb.add_css_class("thumb-btn");
+        btn_thumb.set_overflow(gtk4::Overflow::Hidden);
         btn_thumb.set_valign(gtk4::Align::Center);
         let thumb_pic = gtk4::Picture::new();
         thumb_pic.set_content_fit(gtk4::ContentFit::Cover);
