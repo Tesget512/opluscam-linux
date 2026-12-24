@@ -321,11 +321,7 @@ impl WorkerRuntime {
         }
     }
 
-    fn capture_still(
-        &mut self,
-        isp: &mut PreviewIspEngine,
-        event_tx: &mpsc::Sender<WorkerEvent>,
-    ) {
+    fn capture_still(&mut self, isp: &mut PreviewIspEngine, event_tx: &mpsc::Sender<WorkerEvent>) {
         let Some(cam) = self.backend.active_camera().cloned() else {
             return;
         };
@@ -433,7 +429,9 @@ fn spawn_camera_worker(
         let backend: Box<dyn CameraBackend> = if V4l2McBackend::is_hardware_available(&profile) {
             Box::new(V4l2McBackend::new(profile.clone()))
         } else {
-            let _ = event_tx.send(WorkerEvent::Toast("未检测到 CAMSS 硬件，运行模拟取景".into()));
+            let _ = event_tx.send(WorkerEvent::Toast(
+                "未检测到 CAMSS 硬件，运行模拟取景".into(),
+            ));
             Box::new(MockReplayBackend::from_profile(
                 &profile,
                 MockSceneConfig::default(),
@@ -729,9 +727,8 @@ fn spawn_camera_worker(
                                 let p = snap_dir.join(format!("{stem}.jpg"));
                                 if fs::write(&p, jpg).is_ok() {
                                     let _ = event_tx.send(WorkerEvent::MediaSaved(p));
-                                    let _ = event_tx.send(WorkerEvent::Toast(format!(
-                                        "录像抓拍 {stem}.jpg"
-                                    )));
+                                    let _ = event_tx
+                                        .send(WorkerEvent::Toast(format!("录像抓拍 {stem}.jpg")));
                                 }
                             }
                         }
@@ -825,7 +822,7 @@ pub fn run_gtk_application(profile: DeviceProfile) -> glib::ExitCode {
     app.connect_activate(move |app| {
         // Load 1:1 Realme UI OLED Dark CSS
         let provider = gtk4::CssProvider::new();
-        provider.load_from_data(UI_CSS);
+        provider.load_from_string(UI_CSS);
         if let Some(display) = gdk::Display::default() {
             gtk4::style_context_add_provider_for_display(
                 &display,
@@ -1465,7 +1462,8 @@ pub fn run_gtk_application(profile: DeviceProfile) -> glib::ExitCode {
                     VideoCodec::Hevc => "HEVC",
                     VideoCodec::H264 => "H264",
                 };
-                btn_video_spec.set_label(&format!("{} · {codec_tag}", st.video_profile.short_label()));
+                btn_video_spec
+                    .set_label(&format!("{} · {codec_tag}", st.video_profile.short_label()));
                 if drawer == ActiveDrawer::VideoSpec {
                     btn_video_spec.add_css_class("active");
                 } else {
@@ -1530,7 +1528,11 @@ pub fn run_gtk_application(profile: DeviceProfile) -> glib::ExitCode {
                     btn_codec_h264.add_css_class("active");
                     btn_codec_hevc.remove_css_class("active");
                 }
-                btn_video_eis.set_label(if st.eis_enabled { "防抖: 开" } else { "防抖: 关" });
+                btn_video_eis.set_label(if st.eis_enabled {
+                    "防抖: 开"
+                } else {
+                    "防抖: 关"
+                });
                 if st.eis_enabled {
                     btn_video_eis.add_css_class("active");
                 } else {
@@ -1601,16 +1603,21 @@ pub fn run_gtk_application(profile: DeviceProfile) -> glib::ExitCode {
                 let is_macro = st.mode == CameraMode::Macro;
                 let is_street = st.mode == CameraMode::Street;
                 let is_portrait = st.mode == CameraMode::Portrait;
-                let is_fisheye = matches!(
-                    st.mode,
-                    CameraMode::Fisheye150 | CameraMode::FisheyeCircle
-                );
+                let is_fisheye =
+                    matches!(st.mode, CameraMode::Fisheye150 | CameraMode::FisheyeCircle);
 
-                btn_f_06.set_visible(!is_front && !is_micro && !is_macro && !is_portrait && !is_fisheye);
+                btn_f_06.set_visible(
+                    !is_front && !is_micro && !is_macro && !is_portrait && !is_fisheye,
+                );
                 btn_f_1x.set_visible(!is_front && !is_micro && !is_macro && !is_fisheye);
                 btn_f_2x.set_visible(!is_front && !is_micro && !is_macro && !is_fisheye);
                 btn_f_5x.set_visible(
-                    !is_front && !is_micro && !is_macro && !is_portrait && !is_street && !is_fisheye,
+                    !is_front
+                        && !is_micro
+                        && !is_macro
+                        && !is_portrait
+                        && !is_street
+                        && !is_fisheye,
                 );
                 btn_f_20x.set_visible(is_micro);
                 btn_f_40x.set_visible(is_micro);
@@ -2292,7 +2299,9 @@ pub fn run_gtk_application(profile: DeviceProfile) -> glib::ExitCode {
                     CameraMode::HiRes => show_toast("50MP 高像素模式已开启".into()),
                     CameraMode::Fisheye150 => show_toast("150° 超广角模式".into()),
                     CameraMode::FisheyeCircle => show_toast("圆形鱼眼模式".into()),
-                    CameraMode::Timelapse => show_toast("延时摄影 · 每秒 1 帧合成 30fps 视频".into()),
+                    CameraMode::Timelapse => {
+                        show_toast("延时摄影 · 每秒 1 帧合成 30fps 视频".into())
+                    }
                     CameraMode::Movie => show_toast("电影 21:9 · 24fps 宽银幕录制".into()),
                     _ => {}
                 }
@@ -2572,7 +2581,7 @@ pub fn run_gtk_application(profile: DeviceProfile) -> glib::ExitCode {
         // =====================================================================
         // 7. 60Hz GTK UI PUMP (Viewfinder Texture + HUD + Events + Attitude)
         // =====================================================================
-        let transport = Rc::new(RefCell::new(ViewfinderTransport::CpuMemoryFallback));
+        let transport = Rc::new(RefCell::new(ViewfinderTransport::CpuMemoryTexture));
         {
             let picture = picture.clone();
             let hud_canvas = hud_canvas.clone();
@@ -2652,8 +2661,10 @@ pub fn run_gtk_application(profile: DeviceProfile) -> glib::ExitCode {
                             ));
                         }
                         if st.pro.exposure_us.is_none() {
-                            btn_p_shutter
-                                .set_label(&format!("S\n{}", format_shutter_speed(frame.exposure_us)));
+                            btn_p_shutter.set_label(&format!(
+                                "S\n{}",
+                                format_shutter_speed(frame.exposure_us)
+                            ));
                         }
                         if st.pro.manual_focus_pos.is_none() {
                             if let Some(fp) = frame.focus_pos {

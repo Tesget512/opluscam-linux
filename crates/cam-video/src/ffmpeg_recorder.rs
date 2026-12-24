@@ -135,18 +135,12 @@ fn rgba8_to_nv12_tight_fast(rgba8: &[u8], width: u32, height: u32, out: &mut Vec
             let p0 = x * 4;
             let p1 = x2 * 4;
             let r = (r0[p0] as i32 + r0[p1] as i32 + r1[p0] as i32 + r1[p1] as i32 + 2) >> 2;
-            let g = (r0[p0 + 1] as i32
-                + r0[p1 + 1] as i32
-                + r1[p0 + 1] as i32
-                + r1[p1 + 1] as i32
-                + 2)
-                >> 2;
-            let b = (r0[p0 + 2] as i32
-                + r0[p1 + 2] as i32
-                + r1[p0 + 2] as i32
-                + r1[p1 + 2] as i32
-                + 2)
-                >> 2;
+            let g =
+                (r0[p0 + 1] as i32 + r0[p1 + 1] as i32 + r1[p0 + 1] as i32 + r1[p1 + 1] as i32 + 2)
+                    >> 2;
+            let b =
+                (r0[p0 + 2] as i32 + r0[p1 + 2] as i32 + r1[p0 + 2] as i32 + r1[p1 + 2] as i32 + 2)
+                    >> 2;
             uv_dst[x] = (((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128).clamp(16, 240) as u8;
             uv_dst[x + 1] = (((112 * r - 102 * g - 10 * b + 128) >> 8) + 128).clamp(16, 240) as u8;
         }

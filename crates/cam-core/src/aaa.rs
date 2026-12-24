@@ -180,7 +180,12 @@ impl CdafController {
     /// (`560..=max_position` on AK7375/AK7377, ~5-12 cm focusing distance).
     pub fn trigger_macro(&mut self) -> u32 {
         let mid = self.profile.min_position
-            + ((self.profile.max_position.saturating_sub(self.profile.min_position)) * 55) / 100;
+            + ((self
+                .profile
+                .max_position
+                .saturating_sub(self.profile.min_position))
+                * 55)
+                / 100;
         self.trigger_range(mid, self.profile.max_position)
     }
 

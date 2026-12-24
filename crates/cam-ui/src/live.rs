@@ -4,11 +4,9 @@
 use cam_backend::{CameraBackend, CaptureControls, V4l2McBackend};
 use cam_core::{
     AeState, AwbGains, CameraMode, CameraRole, CdafController, ColorFilter, DeviceProfile,
-    FlashMode, FocusPhase, RawFrame, StillFormat, VideoCodec, VideoProfile,
+    FlashMode, RawFrame, StillFormat, VideoCodec, VideoProfile,
 };
-use cam_isp::{
-    process_preview_cpu, process_preview_exact, IspConfig, IspError, IspOutput,
-};
+use cam_isp::{process_preview_cpu, process_preview_exact, IspConfig, IspError, IspOutput};
 use cam_photo::capture::encode_rgba8_to_jpeg;
 use cam_photo::{BurstMergeConfig, CaptureRequest, StillCapturePipeline};
 use cam_video::{probe_ffmpeg_encoders, LiveVideoOptions, LiveVideoRecorder};
@@ -333,7 +331,8 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
                     ..IspConfig::default()
                 };
                 if let Ok(ufish) = isp.process_preview(&raw, &fish_cfg, 1200) {
-                    if let Ok(jb) = encode_rgba8_to_jpeg(&ufish.rgba8, ufish.width, ufish.height, 90)
+                    if let Ok(jb) =
+                        encode_rgba8_to_jpeg(&ufish.rgba8, ufish.width, ufish.height, 90)
                     {
                         let p = out_dir.join("rear_ultrawide_fisheye.jpg");
                         let _ = fs::write(&p, &jb);

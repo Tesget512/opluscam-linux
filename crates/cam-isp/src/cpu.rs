@@ -550,18 +550,12 @@ pub fn rgba8_to_nv12_bt709(
             let p0 = x * 4;
             let p1 = x2 * 4;
             let r = (r0[p0] as i32 + r0[p1] as i32 + r1[p0] as i32 + r1[p1] as i32 + 2) >> 2;
-            let g = (r0[p0 + 1] as i32
-                + r0[p1 + 1] as i32
-                + r1[p0 + 1] as i32
-                + r1[p1 + 1] as i32
-                + 2)
-                >> 2;
-            let b = (r0[p0 + 2] as i32
-                + r0[p1 + 2] as i32
-                + r1[p0 + 2] as i32
-                + r1[p1 + 2] as i32
-                + 2)
-                >> 2;
+            let g =
+                (r0[p0 + 1] as i32 + r0[p1 + 1] as i32 + r1[p0 + 1] as i32 + r1[p1 + 1] as i32 + 2)
+                    >> 2;
+            let b =
+                (r0[p0 + 2] as i32 + r0[p1 + 2] as i32 + r1[p0 + 2] as i32 + r1[p1 + 2] as i32 + 2)
+                    >> 2;
             let u = ((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128;
             let v = ((112 * r - 102 * g - 10 * b + 128) >> 8) + 128;
             uv_row[x] = u.clamp(16, 240) as u8;
