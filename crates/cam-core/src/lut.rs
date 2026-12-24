@@ -56,10 +56,7 @@ impl Lut3d {
                 continue;
             }
             if let Some(rest) = line.strip_prefix("LUT_3D_SIZE") {
-                let parsed: usize = rest
-                    .trim()
-                    .parse()
-                    .map_err(|_| LutError::InvalidSize(0))?;
+                let parsed: usize = rest.trim().parse().map_err(|_| LutError::InvalidSize(0))?;
                 if !(2..=65).contains(&parsed) {
                     return Err(LutError::InvalidSize(parsed));
                 }
@@ -133,10 +130,7 @@ impl Lut3d {
 
     /// Exports RGBA32F texels for uploading to a Vulkan 3D texture.
     pub fn to_rgba32f(&self) -> Vec<[f32; 4]> {
-        self.data
-            .iter()
-            .map(|&[r, g, b]| [r, g, b, 1.0])
-            .collect()
+        self.data.iter().map(|&[r, g, b]| [r, g, b, 1.0]).collect()
     }
 }
 

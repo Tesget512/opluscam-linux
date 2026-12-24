@@ -1,8 +1,15 @@
-//! Camera hardware abstraction (`CameraBackend`) with offline deterministic
-//! synthetic RAW10 replay (`MockReplayBackend`), plus upcoming `v4l2-mc` and
-//! `libcamera` backends.
+//! Camera hardware abstraction (`CameraBackend`) with three implementations:
+//! 1. `MockReplayBackend` — deterministic offline synthetic RAW10 replay.
+//! 2. `V4l2McBackend` — direct Linux V4L2 + Media Controller (`qcom-camss`)
+//!    fast-path with full-graph mutable link reset, persistent VCM subdev fd
+//!    (AK7377), and sysfs/V4L2 flash & microscope torch control (PM8350C).
+//! 3. `LibcameraBackend` — distro-independent `libcamera` Raw/Viewfinder
+//!    adapter with declarative capability selection.
 
+pub mod flash;
+pub mod libcamera;
 pub mod mock;
+pub mod v4l2_mc;
 
 use cam_core::{CameraProfile, CameraRole, FlashMode, RawFrame};
 use thiserror::Error;
@@ -44,4 +51,9 @@ pub trait CameraBackend: Send {
     fn next_frame(&mut self) -> Result<RawFrame, BackendError>;
 }
 
+pub use flash::{FlashController, SysfsFlashController};
+pub use libcamera::{LibcameraBackend, LibcameraStreamPolicy};
 pub use mock::{MockReplayBackend, MockSceneConfig};
+pub use v4l2_mc::{
+    MediaGraph, MediaLink, MediaPad, MediaRoutePlan, V4l2McBackend, V4l2PipelinePlan,
+};

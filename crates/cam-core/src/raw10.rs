@@ -72,8 +72,7 @@ pub fn pack_raw10_line(pixels: &[u16], out: &mut [u8]) -> Result<(), Raw10Error>
         out[base + 1] = (p1 >> 2) as u8;
         out[base + 2] = (p2 >> 2) as u8;
         out[base + 3] = (p3 >> 2) as u8;
-        out[base + 4] =
-            ((p0 & 3) | ((p1 & 3) << 2) | ((p2 & 3) << 4) | ((p3 & 3) << 6)) as u8;
+        out[base + 4] = ((p0 & 3) | ((p1 & 3) << 2) | ((p2 & 3) << 4) | ((p3 & 3) << 6)) as u8;
     }
     Ok(())
 }
@@ -184,7 +183,9 @@ mod tests {
         let mut buf = vec![0xA5u8; stride * height as usize];
         let mut expected = Vec::new();
         for y in 0..height {
-            let line: Vec<u16> = (0..width).map(|x| ((y * 100 + x * 17) % 1024) as u16).collect();
+            let line: Vec<u16> = (0..width)
+                .map(|x| ((y * 100 + x * 17) % 1024) as u16)
+                .collect();
             pack_raw10_line(&line, &mut buf[y as usize * stride..]).unwrap();
             expected.extend_from_slice(&line);
         }

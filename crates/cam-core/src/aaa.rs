@@ -116,9 +116,8 @@ impl AeState {
             self.analogue_gain = 1.0;
         } else {
             self.exposure_us = self.max_exposure_us;
-            self.analogue_gain =
-                (next_total / (self.max_exposure_us as f64)).clamp(1.0, self.max_analogue_gain as f64)
-                    as f32;
+            self.analogue_gain = (next_total / (self.max_exposure_us as f64))
+                .clamp(1.0, self.max_analogue_gain as f64) as f32;
         }
         (self.exposure_us, self.analogue_gain)
     }
@@ -148,7 +147,9 @@ pub struct CdafController {
 
 impl CdafController {
     pub fn new(profile: FocusProfile) -> Self {
-        let start = profile.default_position.clamp(profile.min_position, profile.max_position);
+        let start = profile
+            .default_position
+            .clamp(profile.min_position, profile.max_position);
         Self {
             profile,
             phase: FocusPhase::Idle,

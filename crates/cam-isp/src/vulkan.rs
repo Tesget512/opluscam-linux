@@ -36,7 +36,8 @@ pub fn probe_vulkan_isp() -> Result<VulkanIspCapabilities, IspError> {
             .to_string_lossy()
             .into_owned();
 
-        let exts = unsafe { instance.enumerate_device_extension_properties(pdev) }.unwrap_or_default();
+        let exts =
+            unsafe { instance.enumerate_device_extension_properties(pdev) }.unwrap_or_default();
         let has_ext = |target: &CStr| {
             exts.iter().any(|e| {
                 let c = unsafe { CStr::from_ptr(e.extension_name.as_ptr()) };

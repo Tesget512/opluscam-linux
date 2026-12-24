@@ -81,7 +81,11 @@ mod tests {
         assert_eq!(t, ViewfinderTransport::CpuMemoryTexture);
 
         assert_eq!(
-            ViewfinderTransport::negotiate(false, &[DRM_FORMAT_MOD_LINEAR], &[DRM_FORMAT_MOD_LINEAR]),
+            ViewfinderTransport::negotiate(
+                false,
+                &[DRM_FORMAT_MOD_LINEAR],
+                &[DRM_FORMAT_MOD_LINEAR]
+            ),
             ViewfinderTransport::CpuMemoryTexture
         );
         assert_eq!(

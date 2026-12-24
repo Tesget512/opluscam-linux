@@ -42,10 +42,7 @@ pub fn process_frame(raw: &RawFrame, cfg: &IspConfig) -> Result<IspOutput, IspEr
             let v_avg = 0.5 * (read_norm(x, ym) + read_norm(x, yp));
             let cross = 0.5 * (h_avg + v_avg);
             let diag = 0.25
-                * (read_norm(xm, ym)
-                    + read_norm(xp, ym)
-                    + read_norm(xm, yp)
-                    + read_norm(xp, yp));
+                * (read_norm(xm, ym) + read_norm(xp, ym) + read_norm(xm, yp) + read_norm(xp, yp));
 
             let px = x & 1;
             let py = y & 1;
