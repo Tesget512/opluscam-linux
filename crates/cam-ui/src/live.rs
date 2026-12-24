@@ -73,6 +73,28 @@ impl PreviewIspEngine {
             Self::Cpu => process_preview_exact(raw, cfg, dst_w, dst_h),
         }
     }
+
+    /// Direct GPU RAW10 -> tight BT.709 NV12 pass (zero CPU conversion when Vulkan is active).
+    pub fn process_nv12_exact(
+        &mut self,
+        raw: &RawFrame,
+        cfg: &IspConfig,
+        dst_w: u32,
+        dst_h: u32,
+    ) -> Result<Vec<u8>, IspError> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(v) => v.process_nv12_exact(raw, cfg, dst_w, dst_h),
+            Self::Cpu => {
+                let mut c = cfg.clone();
+                c.emit_nv12 = true;
+                c.nv12_width_align = 2;
+                c.nv12_height_align = 2;
+                let out = process_preview_exact(raw, &c, dst_w, dst_h)?;
+                Ok(out.nv12.map(|n| n.data).unwrap_or_default())
+            }
+        }
+    }
 }
 
 /// Prints a full hardware diagnostic report for the connected mainline Linux
@@ -360,6 +382,7 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
             if !probe_ffmpeg_encoders().is_empty() {
                 let video_tiers = [
                     ("vid_720p30.mp4", VideoProfile::hd_720_30(VideoCodec::Hevc)),
+                    ("vid_720p60.mp4", VideoProfile::hd_720_60(VideoCodec::Hevc)),
                     (
                         "vid_1080p30.mp4",
                         VideoProfile::fhd_1080_30(VideoCodec::Hevc),
@@ -369,6 +392,7 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
                         VideoProfile::fhd_1080_60(VideoCodec::Hevc),
                     ),
                     ("vid_4k30.mp4", VideoProfile::uhd_4k_30(VideoCodec::Hevc)),
+                    ("vid_4k60.mp4", VideoProfile::uhd_4k_60(VideoCodec::Hevc)),
                     (
                         "vid_cinema21x9_24.mp4",
                         VideoProfile::cinema_21x9_24(VideoCodec::Hevc),
@@ -399,10 +423,10 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
                         let raw = backend
                             .next_frame()
                             .map_err(|e| format!("{fname} frame {i}: {e}"))?;
-                        let out = isp
-                            .process_preview_exact(&raw, &vcfg, vp.width, vp.height)
-                            .map_err(|e| format!("{fname} isp {i}: {e}"))?;
-                        rec.push_rgba8(out.rgba8)
+                        let nv12 = isp
+                            .process_nv12_exact(&raw, &vcfg, vp.width, vp.height)
+                            .map_err(|e| format!("{fname} nv12 {i}: {e}"))?;
+                        rec.push_nv12(nv12)
                             .map_err(|e| format!("{fname} push {i}: {e}"))?;
                     }
                     let vid_sec = t_vid.elapsed().as_secs_f64();

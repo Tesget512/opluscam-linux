@@ -1,10 +1,11 @@
 [Desktop Entry]
 Type=Application
-Name=OplusCam Linux
+Name=相机
+Name[en]=OplusCam
 GenericName=Camera
-Comment=Distro-independent mainline Linux mobile native camera (libcamera / V4L2-MC / Vulkan GPU-ISP)
+Comment=Realme GT2 Pro native Linux camera (V4L2-MC / Vulkan GPU-ISP / Iris VPU20)
 Exec=opluscam-linux
-Icon=camera-photo-symbolic
+Icon=com.opluscam.linux
 Terminal=false
 Categories=AudioVideo;Photography;Utility;
 Keywords=Camera;Photo;Video;RAW;DNG;Microscope;Wayland;

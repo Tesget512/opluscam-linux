@@ -352,6 +352,16 @@ pub struct VideoProfile {
 }
 
 impl VideoProfile {
+    pub const fn uhd_4k_60(codec: VideoCodec) -> Self {
+        Self {
+            width: 3840,
+            height: 2160,
+            fps: 60,
+            bitrate_bps: 68_000_000,
+            codec,
+        }
+    }
+
     pub const fn uhd_4k_30(codec: VideoCodec) -> Self {
         Self {
             width: 3840,
@@ -412,15 +422,52 @@ impl VideoProfile {
         }
     }
 
+    pub const fn cinema_4k_21x9_24(codec: VideoCodec) -> Self {
+        Self {
+            width: 3840,
+            height: 1632,
+            fps: 24,
+            bitrate_bps: 42_000_000,
+            codec,
+        }
+    }
+
+    pub const fn from_res_fps(height: u32, fps: u32, codec: VideoCodec) -> Self {
+        match (height, fps) {
+            (2160, 60) => Self::uhd_4k_60(codec),
+            (2160, _) => Self::uhd_4k_30(codec),
+            (1632, _) => Self::cinema_4k_21x9_24(codec),
+            (1088, _) => Self::cinema_21x9_24(codec),
+            (1080, 60) => Self::fhd_1080_60(codec),
+            (1080, _) => Self::fhd_1080_30(codec),
+            (720, 60) => Self::hd_720_60(codec),
+            _ => Self::hd_720_30(codec),
+        }
+    }
+
     pub fn short_label(self) -> String {
-        let res = match self.width {
-            3840 => "4K",
-            2560 => "21:9",
-            1920 => "1080P",
-            1280 => "720P",
+        let res = match (self.width, self.height) {
+            (3840, 1632) => "4K 21:9",
+            (3840, _) => "4K",
+            (2560, _) => "1080P 21:9",
+            (1920, _) => "1080P",
+            (1280, _) => "720P",
             _ => "HD",
         };
         format!("{res} {}fps", self.fps)
+    }
+
+    /// Compact Realme UI top-bar spec badge (e.g. `4K 60`, `1080P 30`, `720P 60`).
+    pub fn compact_badge(self) -> String {
+        let res = match (self.width, self.height) {
+            (3840, 1632) => "4K 21:9",
+            (3840, _) => "4K",
+            (2560, _) => "21:9",
+            (1920, _) => "1080P",
+            (1280, _) => "720P",
+            _ => "HD",
+        };
+        format!("{res} {}", self.fps)
     }
 }
 

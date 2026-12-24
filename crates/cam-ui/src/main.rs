@@ -33,6 +33,18 @@ fn main() -> ExitCode {
 
     #[cfg(feature = "gtk-ui")]
     {
+        if let Some(pos) = args.iter().position(|a| a == "--ui-snapshot") {
+            let out_dir = args
+                .get(pos + 1)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/tmp/opluscam-ui-snapshots"));
+            let code = cam_ui::gtk_app::run_ui_snapshot_audit(profile, out_dir);
+            return if code == gtk4::glib::ExitCode::SUCCESS {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
         if !args.iter().any(|a| a == "--headless-selftest") {
             let code = cam_ui::gtk_app::run_gtk_application(profile);
             return if code == gtk4::glib::ExitCode::SUCCESS {

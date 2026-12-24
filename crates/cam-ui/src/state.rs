@@ -21,6 +21,7 @@ pub struct CameraUiState {
     pub hdr_enabled: bool,
     pub ai_scene: bool,
     pub eis_enabled: bool,
+    pub audio_enabled: bool,
     pub aspect: AspectRatio,
     pub filter: ColorFilter,
     pub grid: GridStyle,
@@ -88,6 +89,7 @@ impl CameraUiState {
             hdr_enabled: true,
             ai_scene: false,
             eis_enabled: true,
+            audio_enabled: true,
             aspect: AspectRatio::Ratio4x3,
             filter: ColorFilter::Original,
             grid: GridStyle::Off,
@@ -128,6 +130,21 @@ impl CameraUiState {
     /// Whether the shutter button currently triggers video recording.
     pub fn is_video_shutter(&self) -> bool {
         self.mode.is_video_mode() || (self.mode == CameraMode::Microscope && self.microscope_video)
+    }
+
+    /// Effective viewfinder & capture framing aspect ratio for the active mode.
+    /// Photo-family modes honor user-selected `aspect` (4:3 default), whereas
+    /// Video / Timelapse lock to 16:9 and Movie locks to 21:9 — matching stock OplusCamera.
+    pub fn effective_aspect(&self) -> AspectRatio {
+        match self.mode {
+            CameraMode::Video | CameraMode::Timelapse => AspectRatio::Ratio16x9,
+            CameraMode::Movie => AspectRatio::Ratio21x9,
+            CameraMode::Microscope if self.microscope_video => AspectRatio::Ratio16x9,
+            CameraMode::Microscope | CameraMode::HiRes | CameraMode::FisheyeCircle => {
+                AspectRatio::Ratio4x3
+            }
+            _ => self.aspect,
+        }
     }
 
     /// Switches camera mode and synchronizes default focal preset, aspect ratio,
