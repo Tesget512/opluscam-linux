@@ -1,5 +1,5 @@
 use crate::PhotoError;
-use cam_core::{pack_raw10_line, rdi_bytes_per_line, BayerOrder, RawFrame};
+use cam_core::{pack_raw10_line, rdi_bytes_per_line, RawFrame};
 
 /// Configuration for tile-based Bayer-domain HDR+ / Night burst alignment and merge.
 #[derive(Clone, Debug)]
@@ -60,12 +60,12 @@ pub fn merge_bayer_burst(
         unpacked_frames.push(f.unpack_u16()?);
     }
 
-    let ref_luma = build_bayer_luma(&unpacked_frames[0], w, h, bayer);
+    let ref_luma = build_bayer_luma(&unpacked_frames[0], w, h);
     let mut shifts = Vec::with_capacity(frames.len());
     shifts.push((0, 0));
 
     for alt in unpacked_frames.iter().skip(1) {
-        let alt_luma = build_bayer_luma(alt, w, h, bayer);
+        let alt_luma = build_bayer_luma(alt, w, h);
         let shift = estimate_global_shift(&ref_luma, &alt_luma, w, h, cfg.search_radius);
         shifts.push(shift);
     }
@@ -157,27 +157,20 @@ fn cfa_color(x: usize, y: usize, rx: usize, ry: usize, bx: usize, by: usize) -> 
     }
 }
 
-/// Computes a smooth green-dominant luminance proxy at full resolution for shift estimation.
-fn build_bayer_luma(raw: &[u16], w: usize, h: usize, bayer: BayerOrder) -> Vec<f32> {
-    let (rx, ry) = bayer.red_offset();
-    let (bx, by) = bayer.blue_offset();
+/// Computes a phase-invariant 2x2 Bayer quad luminance `(R + 2G + B) / 4` at every
+/// pixel, giving identical noise variance across all 4 CFA phases for unbiased
+/// integer `(dx, dy)` alignment.
+fn build_bayer_luma(raw: &[u16], w: usize, h: usize) -> Vec<f32> {
     let mut luma = vec![0.0_f32; w * h];
     for y in 0..h {
-        let ym = y.saturating_sub(1);
         let yp = (y + 1).min(h - 1);
         for x in 0..w {
-            let xm = x.saturating_sub(1);
             let xp = (x + 1).min(w - 1);
-            let col = cfa_color(x, y, rx, ry, bx, by);
-            luma[y * w + x] = match col {
-                CfaColor::Green => raw[y * w + x] as f32,
-                CfaColor::Red | CfaColor::Blue => {
-                    0.25 * (raw[y * w + xm] as f32
-                        + raw[y * w + xp] as f32
-                        + raw[ym * w + x] as f32
-                        + raw[yp * w + x] as f32)
-                }
-            };
+            luma[y * w + x] = 0.25
+                * (raw[y * w + x] as f32
+                    + raw[y * w + xp] as f32
+                    + raw[yp * w + x] as f32
+                    + raw[yp * w + xp] as f32);
         }
     }
     luma
