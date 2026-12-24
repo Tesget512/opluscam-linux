@@ -180,11 +180,14 @@ impl LiveVideoRecorder {
         if with_audio {
             cmd.args(["-c:a", "aac", "-b:a", "128k", "-shortest"]);
         }
-        cmd.args([
-            "-movflags",
-            "+frag_keyframe+empty_moov+default_base_moof",
-            path.to_string_lossy().as_ref(),
-        ]);
+        // Avoid `+empty_moov` with V4L2 M2M encoders: their initial extradata packet
+        // breaks AVCC/HVCC sample conversion when the moov box is written empty.
+        let movflags = if encoder.is_hardware() {
+            "+faststart"
+        } else {
+            "+frag_keyframe+empty_moov+default_base_moof"
+        };
+        cmd.args(["-movflags", movflags, path.to_string_lossy().as_ref()]);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());

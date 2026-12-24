@@ -330,7 +330,7 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
                 32,
             );
             println!(
-                "  --- Testing Iris VPU20 Live Video Recording (30 frames, {vw}x{vh}, H.264) ---"
+                "  --- Testing Iris VPU20 Live Video Recording (30 frames, {vw}x{vh}, HEVC) ---"
             );
             let mp4_path = out_dir.join("ferrari_iris_test.mp4");
             let first_raw = backend
@@ -344,16 +344,9 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
             let first_out = isp
                 .process_preview_exact(&first_raw, &cfg, vw, vh)
                 .map_err(|e| format!("video first isp: {e}"))?;
-            let mut rec = LiveVideoRecorder::start(
-                &mp4_path,
-                vw,
-                vh,
-                24,
-                8_000_000,
-                VideoCodec::H264,
-                false,
-            )
-            .map_err(|e| format!("start video recorder: {e}"))?;
+            let mut rec =
+                LiveVideoRecorder::start(&mp4_path, vw, vh, 24, 8_000_000, VideoCodec::Hevc, false)
+                    .map_err(|e| format!("start video recorder: {e}"))?;
             let nv12 = rgba8_to_nv12_bt709(&first_out.rgba8, vw, vh, 1, 1);
             rec.push_nv12(&nv12.data)
                 .map_err(|e| format!("push frame 0: {e}"))?;

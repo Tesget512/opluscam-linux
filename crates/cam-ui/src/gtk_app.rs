@@ -387,7 +387,7 @@ fn spawn_camera_worker(
                                 vh,
                                 24,
                                 10_000_000,
-                                VideoCodec::H264,
+                                VideoCodec::Hevc,
                                 true,
                             )
                             .or_else(|_| {
@@ -397,7 +397,7 @@ fn spawn_camera_worker(
                                     vh,
                                     24,
                                     10_000_000,
-                                    VideoCodec::H264,
+                                    VideoCodec::Hevc,
                                     false,
                                 )
                             });
