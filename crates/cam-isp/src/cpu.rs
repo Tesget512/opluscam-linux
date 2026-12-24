@@ -118,8 +118,6 @@ pub fn process_preview_exact(
         ToneCurveLut::photo()
     };
     let digital = cfg.digital_gain.clamp(1.0, 8.0);
-    let white_lvl = raw.white_level as f32;
-    let knee_norm = ((white_lvl - 120.0 - black) * inv_span).max(0.5);
 
     for dy in 0..dst_h {
         let dv_orig = (dy as f32 + 0.5) / dst_h as f32;
@@ -439,8 +437,6 @@ pub fn process_frame(raw: &RawFrame, cfg: &IspConfig) -> Result<IspOutput, IspEr
         ToneCurveLut::photo()
     };
     let digital = cfg.digital_gain.clamp(1.0, 8.0);
-    let white_lvl = raw.white_level as f32;
-    let knee_norm = ((white_lvl - 120.0 - black) * inv_span).max(0.5);
 
     for dy in 0..dst_h {
         let dv_orig = (dy as f32 + 0.5) / dst_h as f32;
@@ -490,19 +486,20 @@ pub fn process_frame(raw: &RawFrame, cfg: &IspConfig) -> Result<IspOutput, IspEr
                 [0.0, 0.0, 0.0]
             };
             let wb = [
-                sampled[0] * cfg.wb_gains.r,
-                sampled[1] * cfg.wb_gains.g,
-                sampled[2] * cfg.wb_gains.b,
+                lift_digital(sampled[0] * cfg.wb_gains.r, digital),
+                lift_digital(sampled[1] * cfg.wb_gains.g, digital),
+                lift_digital(sampled[2] * cfg.wb_gains.b, digital),
             ];
             let mut ccm_rgb = [0.0_f32; 3];
             for row in 0..3 {
                 ccm_rgb[row] =
                     wb[0] * cfg.ccm[row][0] + wb[1] * cfg.ccm[row][1] + wb[2] * cfg.ccm[row][2];
             }
+            let mapped = tone_lut.map_rgb(ccm_rgb);
             let mut srgb = [
-                filmic_channel(ccm_rgb[0]) * fisheye_mask,
-                filmic_channel(ccm_rgb[1]) * fisheye_mask,
-                filmic_channel(ccm_rgb[2]) * fisheye_mask,
+                (mapped[0] as f32 / 255.0) * fisheye_mask,
+                (mapped[1] as f32 / 255.0) * fisheye_mask,
+                (mapped[2] as f32 / 255.0) * fisheye_mask,
             ];
             if let Some(lut) = &cfg.lut_3d {
                 srgb = lut.sample(srgb);
@@ -544,12 +541,6 @@ pub fn process_frame(raw: &RawFrame, cfg: &IspConfig) -> Result<IspOutput, IspEr
         stats,
         nv12,
     })
-}
-
-fn filmic_channel(v: f32) -> f32 {
-    let x = v.max(0.0);
-    let mapped = (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14);
-    mapped.clamp(0.0, 1.0).powf(1.0 / 2.2)
 }
 
 fn apply_focus_peaking(rgba8: &mut [u8], w: usize, h: usize) {
