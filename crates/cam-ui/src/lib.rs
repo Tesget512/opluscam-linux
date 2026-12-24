@@ -1,11 +1,15 @@
 //! Wayland mobile UI (`com.opluscam.linux`, GTK4 >= 4.14 + libadwaita) with
-//! Vulkan -> GTK4 DMA-BUF modifier negotiation, automatic CPU texture fallback,
-//! live SM8450 hardware runner, and a unified `CameraSessionController`.
+//! 1:1 Realme UI / OplusCamera layout, Vulkan Compute GPU-ISP, DMA-BUF modifier
+//! negotiation, automatic CPU fallback, live SM8450 hardware runner, and
+//! `org.steinerd` horizon-level orientation tracking.
 
 pub mod controller;
 #[cfg(feature = "gtk-ui")]
 pub mod gtk_app;
 pub mod live;
+#[cfg(feature = "gtk-ui")]
+pub mod overlay_draw;
+pub mod sensor_level;
 pub mod state;
 pub mod viewfinder;
 

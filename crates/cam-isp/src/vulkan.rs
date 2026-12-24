@@ -124,14 +124,17 @@ struct PreviewUniformsGpu {
     dst_height: u32,
     rotation_cw: u32,
     mirror_x: u32,
-    undistort_enable: u32,
+    undistort_mode: u32,
     flags: u32,
+    color_filter: u32,
+    _pad0: u32,
     black_level: f32,
     inv_white_span: f32,
     digital_zoom: f32,
-    k1: f32,
-    k2: f32,
     lsc_attenuation: f32,
+    dist_fx_fy_cx_cy: [f32; 4],
+    dist_cal_frect_k1: [f32; 4],
+    dist_k2_af_roi: [f32; 4],
     wb_gains: [f32; 4],
     ccm_row0: [f32; 4],
     ccm_row1: [f32; 4],
@@ -150,7 +153,7 @@ struct PreviewStatsGpu {
     sharpness_accum: u32,
 }
 
-const _: () = assert!(std::mem::size_of::<PreviewUniformsGpu>() == 128);
+const _: () = assert!(std::mem::size_of::<PreviewUniformsGpu>() == 176);
 const _: () = assert!(std::mem::size_of::<PreviewStatsGpu>() == 262 * 4);
 
 struct MappedGpuBuffer {
@@ -560,9 +563,17 @@ impl VulkanPreviewIsp {
             BayerOrder::Gbrg => 2u32,
             BayerOrder::Bggr => 3u32,
         };
-        let (undistort_enable, k1, k2) = match &cfg.undistort {
-            Some(d) => (1u32, d.k1, d.k2),
-            None => (0u32, 0.0, 0.0),
+        let (undistort_mode, dist_fx_fy_cx_cy, dist_cal_frect_k1, k2) = match &cfg.undistort {
+            Some(d) => (
+                1u32,
+                [d.fx, d.fy, d.cx, d.cy],
+                [d.calib_width, d.calib_height, d.rectilinear_focal_px, d.k1],
+                d.k2,
+            ),
+            None if cfg.circular_fisheye_mask => {
+                (2u32, [0.0; 4], [4080.0, 3060.0, 1420.0, 0.0], 0.0)
+            }
+            None => (0u32, [0.0; 4], [4080.0, 3060.0, 1420.0, 0.0], 0.0),
         };
         let mut flags = 0u32;
         if cfg.focus_peaking {
@@ -581,14 +592,22 @@ impl VulkanPreviewIsp {
             dst_height: dst_h,
             rotation_cw: cfg.rotation_cw % 360,
             mirror_x: u32::from(cfg.mirror_x),
-            undistort_enable,
+            undistort_mode,
             flags,
+            color_filter: cfg.color_filter.shader_index(),
+            _pad0: 0,
             black_level: raw.black_level as f32,
             inv_white_span: inv_span,
             digital_zoom: cfg.digital_zoom.max(1.0),
-            k1,
-            k2,
             lsc_attenuation: cfg.lsc_attenuation.clamp(0.0, 1.0),
+            dist_fx_fy_cx_cy,
+            dist_cal_frect_k1,
+            dist_k2_af_roi: [
+                k2,
+                cfg.focus_roi.0.clamp(0.05, 0.95),
+                cfg.focus_roi.1.clamp(0.05, 0.95),
+                0.0,
+            ],
             wb_gains: [cfg.wb_gains.r, cfg.wb_gains.g, cfg.wb_gains.b, 1.0],
             ccm_row0: [cfg.ccm[0][0], cfg.ccm[0][1], cfg.ccm[0][2], 0.0],
             ccm_row1: [cfg.ccm[1][0], cfg.ccm[1][1], cfg.ccm[1][2], 0.0],

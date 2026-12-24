@@ -87,26 +87,153 @@ pub enum CameraMode {
     Pro,
     HiRes,
     Microscope,
+    Macro,
     Fisheye150,
+    FisheyeCircle,
+    Timelapse,
+    Movie,
 }
 
 impl CameraMode {
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Night => "Night",
-            Self::Street => "Street",
-            Self::Video => "Video",
-            Self::Photo => "Photo",
-            Self::Portrait => "Portrait",
-            Self::Pro => "Pro",
+            Self::Night => "夜景",
+            Self::Street => "街拍",
+            Self::Video => "录像",
+            Self::Photo => "拍照",
+            Self::Portrait => "人像",
+            Self::Pro => "专业",
             Self::HiRes => "50MP",
-            Self::Microscope => "Micro",
+            Self::Microscope => "显微镜",
+            Self::Macro => "微距",
             Self::Fisheye150 => "150°",
+            Self::FisheyeCircle => "鱼眼",
+            Self::Timelapse => "延时",
+            Self::Movie => "电影",
         }
     }
 
     pub const fn is_multi_frame_still(self) -> bool {
         matches!(self, Self::Photo | Self::Night | Self::Street)
+    }
+
+    pub const fn is_video_mode(self) -> bool {
+        matches!(self, Self::Video | Self::Timelapse | Self::Movie)
+    }
+}
+
+/// Output / viewfinder framing aspect ratio.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AspectRatio {
+    #[default]
+    Ratio4x3,
+    Ratio1x1,
+    Ratio16x9,
+    Ratio21x9,
+    Full,
+}
+
+impl AspectRatio {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Ratio4x3 => "4:3",
+            Self::Ratio1x1 => "1:1",
+            Self::Ratio16x9 => "16:9",
+            Self::Ratio21x9 => "21:9",
+            Self::Full => "全屏",
+        }
+    }
+
+    /// Upright `(width / height)` ratio when holding the phone in portrait.
+    pub const fn portrait_ratio(self) -> f32 {
+        match self {
+            Self::Ratio4x3 => 3.0 / 4.0,
+            Self::Ratio1x1 => 1.0,
+            Self::Ratio16x9 => 9.0 / 16.0,
+            Self::Ratio21x9 => 9.0 / 21.0,
+            Self::Full => 9.0 / 20.0,
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Ratio4x3 => Self::Ratio1x1,
+            Self::Ratio1x1 => Self::Ratio16x9,
+            Self::Ratio16x9 => Self::Full,
+            Self::Full | Self::Ratio21x9 => Self::Ratio4x3,
+        }
+    }
+}
+
+/// Built-in GPU-ISP color looks & Realme UI Microscope/Street filters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorFilter {
+    #[default]
+    Original,
+    AiVivid,
+    StreetFilm,
+    StreetMono,
+    MicroBlue,
+    MicroGold,
+    MicroContrast,
+    PortraitSoft,
+}
+
+impl ColorFilter {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Original => "原色",
+            Self::AiVivid => "AI 鲜明",
+            Self::StreetFilm => "街拍胶片",
+            Self::StreetMono => "高反差黑白",
+            Self::MicroBlue => "蓝调显微",
+            Self::MicroGold => "暖金显微",
+            Self::MicroContrast => "高对比",
+            Self::PortraitSoft => "人像柔光",
+        }
+    }
+
+    pub const fn shader_index(self) -> u32 {
+        match self {
+            Self::Original => 0,
+            Self::AiVivid => 1,
+            Self::StreetFilm => 2,
+            Self::StreetMono => 3,
+            Self::MicroBlue => 4,
+            Self::MicroGold => 5,
+            Self::MicroContrast => 6,
+            Self::PortraitSoft => 7,
+        }
+    }
+}
+
+/// Composition grid guide overlay style.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GridStyle {
+    #[default]
+    Off,
+    RuleOfThirds,
+    GoldenRatio,
+}
+
+impl GridStyle {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "关闭",
+            Self::RuleOfThirds => "九宫格",
+            Self::GoldenRatio => "黄金分割",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Off => Self::RuleOfThirds,
+            Self::RuleOfThirds => Self::GoldenRatio,
+            Self::GoldenRatio => Self::Off,
+        }
     }
 }
 
@@ -116,9 +243,12 @@ pub enum FocalPreset {
     Ultrawide06x,
     Wide1x,
     Crop2x,
+    Zoom5x,
     Fisheye150,
     Microscope20x,
     Microscope40x,
+    Macro1x,
+    Macro2x,
     Front1x,
 }
 
@@ -128,16 +258,32 @@ impl FocalPreset {
             Self::Ultrawide06x => "0.6x",
             Self::Wide1x => "1x",
             Self::Crop2x => "2x",
+            Self::Zoom5x => "5x",
             Self::Fisheye150 => "150°",
             Self::Microscope20x => "20x",
             Self::Microscope40x => "40x",
-            Self::Front1x => "Front",
+            Self::Macro1x => "1x",
+            Self::Macro2x => "2x",
+            Self::Front1x => "前置",
+        }
+    }
+
+    pub const fn street_mm_label(self) -> &'static str {
+        match self {
+            Self::Ultrawide06x | Self::Fisheye150 => "16mm",
+            Self::Wide1x | Self::Macro1x => "24mm",
+            Self::Crop2x | Self::Macro2x => "50mm",
+            Self::Zoom5x => "120mm",
+            Self::Microscope20x => "20x",
+            Self::Microscope40x => "40x",
+            Self::Front1x => "26mm",
         }
     }
 
     pub const fn digital_zoom(self) -> f32 {
         match self {
-            Self::Crop2x | Self::Microscope40x => 2.0,
+            Self::Crop2x | Self::Microscope40x | Self::Macro2x => 2.0,
+            Self::Zoom5x => 5.0,
             _ => 1.0,
         }
     }
@@ -145,7 +291,9 @@ impl FocalPreset {
     pub const fn target_role(self) -> CameraRole {
         match self {
             Self::Ultrawide06x | Self::Fisheye150 => CameraRole::RearUltrawide,
-            Self::Wide1x | Self::Crop2x => CameraRole::RearMain,
+            Self::Wide1x | Self::Crop2x | Self::Zoom5x | Self::Macro1x | Self::Macro2x => {
+                CameraRole::RearMain
+            }
             Self::Microscope20x | Self::Microscope40x => CameraRole::RearMicroscope,
             Self::Front1x => CameraRole::Front,
         }
@@ -153,6 +301,10 @@ impl FocalPreset {
 
     pub const fn rectilinear_undistort(self) -> bool {
         matches!(self, Self::Ultrawide06x)
+    }
+
+    pub const fn is_macro_vcm(self) -> bool {
+        matches!(self, Self::Macro1x | Self::Macro2x)
     }
 }
 
@@ -235,9 +387,40 @@ impl VideoProfile {
             width: 1280,
             height: 720,
             fps: 30,
-            bitrate_bps: 12_000_000,
+            bitrate_bps: 8_000_000,
             codec,
         }
+    }
+
+    pub const fn hd_720_60(codec: VideoCodec) -> Self {
+        Self {
+            width: 1280,
+            height: 720,
+            fps: 60,
+            bitrate_bps: 14_000_000,
+            codec,
+        }
+    }
+
+    pub const fn cinema_21x9_24(codec: VideoCodec) -> Self {
+        Self {
+            width: 2560,
+            height: 1088,
+            fps: 24,
+            bitrate_bps: 24_000_000,
+            codec,
+        }
+    }
+
+    pub fn short_label(self) -> String {
+        let res = match self.width {
+            3840 => "4K",
+            2560 => "21:9",
+            1920 => "1080P",
+            1280 => "720P",
+            _ => "HD",
+        };
+        format!("{res} {}fps", self.fps)
     }
 }
 

@@ -173,11 +173,26 @@ impl CdafController {
     /// Triggers a full coarse-then-fine autofocus sweep and returns the initial
     /// VCM position to command.
     pub fn trigger(&mut self) -> u32 {
+        self.trigger_range(self.profile.min_position, self.profile.max_position)
+    }
+
+    /// Triggers a close-focus macro sweep in the upper half of VCM travel
+    /// (`560..=max_position` on AK7375/AK7377, ~5-12 cm focusing distance).
+    pub fn trigger_macro(&mut self) -> u32 {
+        let mid = self.profile.min_position
+            + ((self.profile.max_position.saturating_sub(self.profile.min_position)) * 55) / 100;
+        self.trigger_range(mid, self.profile.max_position)
+    }
+
+    /// Triggers a coarse-then-fine autofocus sweep bounded to `[start, end]`.
+    pub fn trigger_range(&mut self, start: u32, end: u32) -> u32 {
+        let lo = start.clamp(self.profile.min_position, self.profile.max_position);
+        let hi = end.clamp(lo, self.profile.max_position);
         self.phase = FocusPhase::CoarseSweep;
-        self.current_pos = self.profile.min_position;
-        self.best_pos = self.current_pos;
+        self.current_pos = lo;
+        self.best_pos = lo;
         self.best_sharpness = -1.0;
-        self.sweep_end = self.profile.max_position;
+        self.sweep_end = hi;
         self.step = self.profile.coarse_step.max(1);
         self.settle_remaining = self.profile.settle_frames;
         self.current_pos

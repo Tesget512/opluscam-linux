@@ -24,8 +24,8 @@ pub enum VideoError {
 }
 
 pub use ffmpeg_recorder::{
-    probe_ffmpeg_encoders, select_ffmpeg_encoder, FfmpegEncoder, LiveVideoRecorder,
-    RecordingSummary,
+    probe_ffmpeg_encoders, select_ffmpeg_encoder, FfmpegEncoder, LiveVideoOptions,
+    LiveVideoRecorder, RecordingSummary,
 };
 #[cfg(feature = "gstreamer")]
 pub use gst_runtime::probe_gstreamer_capabilities;

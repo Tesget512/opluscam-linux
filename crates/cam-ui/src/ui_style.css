@@ -1,0 +1,345 @@
+/* OplusCam Linux — 1:1 Realme UI / ColorOS OplusCamera OLED Dark Theme */
+
+window,
+.camera-root {
+    background-color: #000000;
+    color: #ffffff;
+}
+
+.viewfinder-frame {
+    background-color: #000000;
+}
+
+/* Top bar: minimal transparent icons over pure black */
+.top-bar {
+    background-color: rgba(0, 0, 0, 0.82);
+    padding: 6px 10px 4px 10px;
+}
+
+.top-icon-btn {
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    color: rgba(255, 255, 255, 0.92);
+    font-size: 12px;
+    font-weight: 600;
+    min-width: 38px;
+    min-height: 36px;
+    padding: 4px 8px;
+    border-radius: 18px;
+}
+
+.top-icon-btn:hover,
+.top-icon-btn:active {
+    background-color: rgba(255, 255, 255, 0.12);
+}
+
+.top-icon-btn.active {
+    color: #ffc800;
+    background-color: rgba(255, 200, 0, 0.14);
+}
+
+.video-spec-pill {
+    background-color: rgba(255, 255, 255, 0.14);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    color: #ffffff;
+    font-size: 12px;
+    font-weight: 700;
+    padding: 4px 12px;
+    min-height: 30px;
+    border-radius: 15px;
+    box-shadow: none;
+}
+
+.video-spec-pill.active {
+    color: #ffc800;
+    border-color: rgba(255, 200, 0, 0.55);
+}
+
+/* Floating status / toast / recording timer pills */
+.toast-pill {
+    background-color: rgba(16, 16, 20, 0.78);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    color: #ffffff;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 5px 14px;
+    border-radius: 16px;
+}
+
+.rec-timer-pill {
+    background-color: rgba(20, 12, 12, 0.82);
+    border: 1px solid rgba(255, 59, 48, 0.65);
+    color: #ff453a;
+    font-size: 13px;
+    font-weight: 800;
+    padding: 4px 14px;
+    border-radius: 16px;
+}
+
+.hud-debug-pill {
+    background-color: rgba(0, 0, 0, 0.55);
+    color: rgba(255, 255, 255, 0.82);
+    font-family: monospace;
+    font-size: 10px;
+    padding: 2px 8px;
+    border-radius: 8px;
+}
+
+/* Floating translucent sheets (Video resolution, Filter strip, More grid, Settings) */
+.floating-sheet {
+    background-color: rgba(18, 18, 22, 0.92);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 18px;
+    padding: 12px 14px;
+    margin: 6px 12px;
+}
+
+.sheet-title {
+    color: rgba(255, 255, 255, 0.62);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.5px;
+}
+
+.chip-btn {
+    background-color: rgba(255, 255, 255, 0.10);
+    border: 1px solid transparent;
+    color: rgba(255, 255, 255, 0.88);
+    font-size: 12px;
+    font-weight: 600;
+    padding: 6px 12px;
+    min-height: 30px;
+    border-radius: 15px;
+    box-shadow: none;
+}
+
+.chip-btn.active {
+    background-color: rgba(255, 200, 0, 0.22);
+    border-color: #ffc800;
+    color: #ffc800;
+}
+
+.more-tile-btn {
+    background-color: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    color: #ffffff;
+    border-radius: 16px;
+    padding: 12px 8px;
+    min-width: 88px;
+    min-height: 64px;
+    font-size: 12px;
+    font-weight: 600;
+    box-shadow: none;
+}
+
+.more-tile-btn:active,
+.more-tile-btn.active {
+    background-color: rgba(255, 200, 0, 0.20);
+    border-color: #ffc800;
+    color: #ffc800;
+}
+
+/* Floating Focal-Length Pill directly over viewfinder bottom */
+.focal-capsule {
+    background-color: rgba(14, 14, 16, 0.68);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 22px;
+    padding: 3px 5px;
+}
+
+.focal-dot-btn {
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    color: rgba(255, 255, 255, 0.86);
+    font-size: 11px;
+    font-weight: 700;
+    min-width: 34px;
+    min-height: 34px;
+    padding: 0px 6px;
+    border-radius: 17px;
+}
+
+.focal-dot-btn.active {
+    background-color: rgba(255, 255, 255, 0.18);
+    color: #ffc800;
+    font-size: 12px;
+}
+
+.sub-pill-btn {
+    background-color: rgba(14, 14, 16, 0.72);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    color: rgba(255, 255, 255, 0.90);
+    font-size: 11px;
+    font-weight: 700;
+    padding: 4px 10px;
+    min-height: 28px;
+    border-radius: 14px;
+    box-shadow: none;
+}
+
+.sub-pill-btn.active {
+    border-color: #ffc800;
+    color: #ffc800;
+    background-color: rgba(255, 200, 0, 0.16);
+}
+
+/* Bottom control deck */
+.bottom-deck {
+    background-color: #000000;
+    padding: 6px 8px 14px 8px;
+}
+
+/* Pro-mode 5-knob manual strip */
+.pro-bar {
+    background-color: rgba(16, 16, 18, 0.86);
+    border-radius: 14px;
+    padding: 4px 6px;
+    margin: 0px 8px 4px 8px;
+}
+
+.pro-param-btn {
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    color: rgba(255, 255, 255, 0.84);
+    font-size: 11px;
+    font-weight: 700;
+    padding: 4px 6px;
+    min-width: 52px;
+    border-radius: 10px;
+}
+
+.pro-param-btn.active {
+    color: #ffc800;
+    background-color: rgba(255, 200, 0, 0.14);
+}
+
+.pro-scale trough {
+    background-color: rgba(255, 255, 255, 0.22);
+    min-height: 3px;
+    border-radius: 2px;
+}
+
+.pro-scale highlight {
+    background-color: #ffc800;
+    min-height: 3px;
+    border-radius: 2px;
+}
+
+.pro-scale slider {
+    background-color: #ffc800;
+    min-width: 18px;
+    min-height: 18px;
+    border-radius: 9px;
+    border: 2px solid #ffffff;
+}
+
+/* Mode carousel */
+.mode-carousel {
+    padding: 2px 4px 6px 4px;
+}
+
+.mode-tab-btn {
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    color: rgba(255, 255, 255, 0.62);
+    font-size: 13px;
+    font-weight: 600;
+    padding: 4px 10px;
+    min-height: 30px;
+    border-radius: 12px;
+}
+
+.mode-tab-btn.active {
+    color: #ffc800;
+    font-weight: 800;
+    font-size: 14px;
+}
+
+/* Iconic Realme UI Double-Ring Shutter Button */
+.shutter-outer {
+    background-color: transparent;
+    border: 3.5px solid #ffffff;
+    border-radius: 38px;
+    min-width: 74px;
+    min-height: 74px;
+    padding: 5px;
+    box-shadow: none;
+}
+
+.shutter-outer:active {
+    border-color: rgba(255, 255, 255, 0.72);
+}
+
+.shutter-core {
+    background-color: #ffffff;
+    border-radius: 30px;
+    min-width: 58px;
+    min-height: 58px;
+}
+
+.shutter-outer.mode-night {
+    border-color: #ffc800;
+}
+
+.shutter-outer.mode-night .shutter-core {
+    background-color: #ffc800;
+}
+
+.shutter-outer.mode-video .shutter-core {
+    background-color: #ff3b30;
+}
+
+.shutter-outer.recording {
+    border-color: rgba(255, 255, 255, 0.85);
+}
+
+.shutter-outer.recording .shutter-core {
+    background-color: #ff3b30;
+    border-radius: 8px;
+    min-width: 28px;
+    min-height: 28px;
+    margin: 14px;
+}
+
+/* Circular Thumbnail & Flip buttons */
+.circle-action-btn {
+    background-color: rgba(255, 255, 255, 0.14);
+    border: 1.5px solid rgba(255, 255, 255, 0.22);
+    color: #ffffff;
+    border-radius: 26px;
+    min-width: 50px;
+    min-height: 50px;
+    padding: 0px;
+    box-shadow: none;
+}
+
+.circle-action-btn:active {
+    background-color: rgba(255, 255, 255, 0.28);
+}
+
+.thumb-btn {
+    background-color: #16161a;
+    border: 2px solid rgba(255, 255, 255, 0.45);
+    border-radius: 26px;
+    min-width: 50px;
+    min-height: 50px;
+    padding: 0px;
+    overflow: hidden;
+    box-shadow: none;
+}
+
+/* Built-in Quick Gallery Lightbox */
+.gallery-overlay {
+    background-color: rgba(0, 0, 0, 0.96);
+    padding: 12px;
+}
+
+.gallery-meta {
+    color: rgba(255, 255, 255, 0.78);
+    font-size: 12px;
+    font-weight: 600;
+}

@@ -18,6 +18,6 @@ pub use raw10::{
     pack_raw10_line, rdi_bytes_per_line, unpack_raw10_frame, unpack_raw10_line, RawFrame,
 };
 pub use types::{
-    BayerOrder, CameraMode, CameraRole, FlashMode, FocalPreset, ProControls, StillFormat,
-    VideoCodec, VideoProfile, APP_ID,
+    AspectRatio, BayerOrder, CameraMode, CameraRole, ColorFilter, FlashMode, FocalPreset,
+    GridStyle, ProControls, StillFormat, VideoCodec, VideoProfile, APP_ID,
 };

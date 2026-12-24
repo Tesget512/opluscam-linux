@@ -1,6 +1,6 @@
 use cam_core::{
-    CameraMode, CameraRole, DeviceProfile, FlashMode, FocalPreset, ProControls, VideoCodec,
-    VideoProfile,
+    AspectRatio, CameraMode, CameraRole, ColorFilter, DeviceProfile, FlashMode, FocalPreset,
+    GridStyle, ProControls, VideoCodec, VideoProfile,
 };
 
 /// Normalized `(x, y)` tap-to-focus coordinate in `[0.0, 1.0]^2`.
@@ -16,8 +16,24 @@ pub struct FocusPoint {
 pub struct CameraUiState {
     pub mode: CameraMode,
     pub focal: FocalPreset,
+    pub continuous_zoom: f32,
     pub flash: FlashMode,
     pub hdr_enabled: bool,
+    pub ai_scene: bool,
+    pub eis_enabled: bool,
+    pub aspect: AspectRatio,
+    pub filter: ColorFilter,
+    pub grid: GridStyle,
+    pub timer_sec: u32,
+    pub mirror_front: bool,
+    pub show_debug_hud: bool,
+    pub ae_af_locked: bool,
+    /// Microscope sub-mode: when true in `Microscope`, shutter records 720p30 video.
+    pub microscope_video: bool,
+    /// Microscope LED torch brightness ratio (`0.0`, `0.20`, `0.45`, `0.80`).
+    pub microscope_torch_ratio: f32,
+    /// Time-lapse capture interval in milliseconds (`500`, `1000`, `2000`).
+    pub timelapse_interval_ms: u64,
     pub active_lut: Option<String>,
     pub pro: ProControls,
     pub video_profile: VideoProfile,
@@ -39,6 +55,11 @@ impl CameraUiState {
             focals.push(FocalPreset::Wide1x);
             if main.supports_2x_crop {
                 focals.push(FocalPreset::Crop2x);
+                focals.push(FocalPreset::Zoom5x);
+            }
+            if main.focus.is_some() {
+                focals.push(FocalPreset::Macro1x);
+                focals.push(FocalPreset::Macro2x);
             }
         }
         if profile.camera_by_role(CameraRole::RearMicroscope).is_some() {
@@ -54,47 +75,136 @@ impl CameraUiState {
         } else {
             focals.first().copied().unwrap_or(FocalPreset::Wide1x)
         };
+        let micro_ratio = profile
+            .flash
+            .as_ref()
+            .map_or(0.45, |f| f.microscope_torch_ratio);
 
         Self {
             mode: CameraMode::Photo,
             focal: default_focal,
+            continuous_zoom: 1.0,
             flash: FlashMode::Off,
             hdr_enabled: true,
+            ai_scene: false,
+            eis_enabled: true,
+            aspect: AspectRatio::Ratio4x3,
+            filter: ColorFilter::Original,
+            grid: GridStyle::Off,
+            timer_sec: 0,
+            mirror_front: true,
+            show_debug_hud: false,
+            ae_af_locked: false,
+            microscope_video: false,
+            microscope_torch_ratio: micro_ratio,
+            timelapse_interval_ms: 1000,
             active_lut: None,
             pro: ProControls::default(),
-            video_profile: VideoProfile::fhd_1080_30(VideoCodec::H264),
+            video_profile: VideoProfile::fhd_1080_30(VideoCodec::Hevc),
             recording: false,
             focus_point: None,
             available_focals: focals,
         }
     }
 
-    /// Switches camera mode and synchronizes default focal preset & torch state
-    /// (e.g. entering Microscope selects `20x` and enables close-range torch).
+    /// Active digital zoom factor applied in the GPU-ISP shader.
+    pub fn effective_digital_zoom(&self) -> f32 {
+        self.continuous_zoom.max(1.0)
+    }
+
+    /// Active color filter combining explicit filter selection and AI/mode defaults.
+    pub fn effective_color_filter(&self) -> ColorFilter {
+        if self.filter != ColorFilter::Original {
+            return self.filter;
+        }
+        match self.mode {
+            CameraMode::Street => ColorFilter::StreetFilm,
+            CameraMode::Portrait => ColorFilter::PortraitSoft,
+            _ if self.ai_scene => ColorFilter::AiVivid,
+            _ => ColorFilter::Original,
+        }
+    }
+
+    /// Whether the shutter button currently triggers video recording.
+    pub fn is_video_shutter(&self) -> bool {
+        self.mode.is_video_mode() || (self.mode == CameraMode::Microscope && self.microscope_video)
+    }
+
+    /// Switches camera mode and synchronizes default focal preset, aspect ratio,
+    /// and torch state to match RMX3301 stock Realme UI Camera behavior.
     pub fn set_mode(&mut self, mode: CameraMode) {
         self.mode = mode;
+        self.ae_af_locked = false;
         match mode {
             CameraMode::Microscope => {
                 if self.available_focals.contains(&FocalPreset::Microscope20x) {
                     self.focal = FocalPreset::Microscope20x;
+                    self.continuous_zoom = 1.0;
+                    if self.microscope_torch_ratio <= 0.01 {
+                        self.microscope_torch_ratio = 0.45;
+                    }
                     self.flash = FlashMode::Torch;
                 }
             }
-            CameraMode::Fisheye150 => {
+            CameraMode::Macro => {
+                if self.available_focals.contains(&FocalPreset::Macro1x) {
+                    self.focal = FocalPreset::Macro1x;
+                    self.continuous_zoom = 1.0;
+                }
+                if self.flash == FlashMode::Torch {
+                    self.flash = FlashMode::Off;
+                }
+            }
+            CameraMode::Fisheye150 | CameraMode::FisheyeCircle => {
                 if self.available_focals.contains(&FocalPreset::Fisheye150) {
                     self.focal = FocalPreset::Fisheye150;
+                    self.continuous_zoom = 1.0;
+                }
+                if self.flash == FlashMode::Torch {
+                    self.flash = FlashMode::Off;
+                }
+            }
+            CameraMode::Movie => {
+                self.video_profile = VideoProfile::cinema_21x9_24(self.video_profile.codec);
+                self.leave_specialized_lens();
+            }
+            CameraMode::Video | CameraMode::Timelapse => {
+                if self.video_profile.width == 2560 {
+                    self.video_profile = VideoProfile::fhd_1080_30(self.video_profile.codec);
+                }
+                self.leave_specialized_lens();
+            }
+            CameraMode::Portrait => {
+                if !matches!(
+                    self.focal,
+                    FocalPreset::Wide1x | FocalPreset::Crop2x | FocalPreset::Front1x
+                ) {
+                    self.focal = FocalPreset::Wide1x;
+                    self.continuous_zoom = 1.0;
+                }
+                if self.flash == FlashMode::Torch {
+                    self.flash = FlashMode::Off;
                 }
             }
             _ => {
-                if matches!(
-                    self.focal,
-                    FocalPreset::Microscope20x | FocalPreset::Microscope40x
-                ) {
-                    self.focal = FocalPreset::Wide1x;
-                    if self.flash == FlashMode::Torch {
-                        self.flash = FlashMode::Off;
-                    }
-                }
+                self.leave_specialized_lens();
+            }
+        }
+    }
+
+    fn leave_specialized_lens(&mut self) {
+        if matches!(
+            self.focal,
+            FocalPreset::Microscope20x
+                | FocalPreset::Microscope40x
+                | FocalPreset::Macro1x
+                | FocalPreset::Macro2x
+                | FocalPreset::Fisheye150
+        ) {
+            self.focal = FocalPreset::Wide1x;
+            self.continuous_zoom = 1.0;
+            if self.flash == FlashMode::Torch {
+                self.flash = FlashMode::Off;
             }
         }
     }
@@ -104,13 +214,50 @@ impl CameraUiState {
             return false;
         }
         self.focal = focal;
+        self.continuous_zoom = focal.digital_zoom();
         if matches!(
             focal,
             FocalPreset::Microscope20x | FocalPreset::Microscope40x
         ) {
             self.flash = FlashMode::Torch;
+        } else if self.flash == FlashMode::Torch && !self.is_video_shutter() {
+            self.flash = FlashMode::Off;
         }
         true
+    }
+
+    /// Continuous pinch-to-zoom (`0.6x ..= 10.0x`) with automatic ultrawide <-> main handoff.
+    pub fn set_pinch_zoom(&mut self, display_zoom: f32) {
+        let z = display_zoom.clamp(0.6, 10.0);
+        if matches!(
+            self.focal,
+            FocalPreset::Microscope20x | FocalPreset::Microscope40x
+        ) {
+            self.continuous_zoom = (z / 0.6).clamp(1.0, 2.5);
+            self.focal = if self.continuous_zoom >= 1.7 {
+                FocalPreset::Microscope40x
+            } else {
+                FocalPreset::Microscope20x
+            };
+            return;
+        }
+        if self.focal == FocalPreset::Front1x {
+            self.continuous_zoom = z.clamp(1.0, 2.0);
+            return;
+        }
+        if z < 0.98 && self.available_focals.contains(&FocalPreset::Ultrawide06x) {
+            self.focal = FocalPreset::Ultrawide06x;
+            self.continuous_zoom = (z / 0.6).clamp(1.0, 1.65);
+        } else if z >= 4.5 && self.available_focals.contains(&FocalPreset::Zoom5x) {
+            self.focal = FocalPreset::Zoom5x;
+            self.continuous_zoom = z;
+        } else if z >= 1.9 && self.available_focals.contains(&FocalPreset::Crop2x) {
+            self.focal = FocalPreset::Crop2x;
+            self.continuous_zoom = z;
+        } else {
+            self.focal = FocalPreset::Wide1x;
+            self.continuous_zoom = z.max(1.0);
+        }
     }
 
     pub fn toggle_front_rear(&mut self) {
@@ -123,10 +270,34 @@ impl CameraUiState {
 
     pub fn set_tap_focus(&mut self, x: f32, y: f32) {
         self.focus_point = Some(FocusPoint {
-            x: x.clamp(0.0, 1.0),
-            y: y.clamp(0.0, 1.0),
+            x: x.clamp(0.05, 0.95),
+            y: y.clamp(0.05, 0.95),
         });
         self.pro.manual_focus_pos = None;
+    }
+
+    pub fn cycle_timer(&mut self) {
+        self.timer_sec = match self.timer_sec {
+            0 => 3,
+            3 => 10,
+            _ => 0,
+        };
+    }
+
+    pub fn cycle_microscope_torch(&mut self) {
+        if self.flash != FlashMode::Torch || self.microscope_torch_ratio <= 0.01 {
+            self.microscope_torch_ratio = 0.20;
+            self.flash = FlashMode::Torch;
+        } else if self.microscope_torch_ratio < 0.35 {
+            self.microscope_torch_ratio = 0.45;
+            self.flash = FlashMode::Torch;
+        } else if self.microscope_torch_ratio < 0.65 {
+            self.microscope_torch_ratio = 0.80;
+            self.flash = FlashMode::Torch;
+        } else {
+            self.microscope_torch_ratio = 0.0;
+            self.flash = FlashMode::Off;
+        }
     }
 }
 
@@ -144,12 +315,18 @@ mod tests {
         assert!(ui.available_focals.contains(&FocalPreset::Ultrawide06x));
         assert!(ui.available_focals.contains(&FocalPreset::Fisheye150));
         assert!(ui.available_focals.contains(&FocalPreset::Crop2x));
+        assert!(ui.available_focals.contains(&FocalPreset::Zoom5x));
+        assert!(ui.available_focals.contains(&FocalPreset::Macro1x));
         assert!(ui.available_focals.contains(&FocalPreset::Microscope20x));
         assert!(ui.available_focals.contains(&FocalPreset::Front1x));
 
         ui.set_mode(CameraMode::Microscope);
         assert_eq!(ui.focal, FocalPreset::Microscope20x);
         assert_eq!(ui.flash, FlashMode::Torch);
+
+        ui.set_mode(CameraMode::Macro);
+        assert_eq!(ui.focal, FocalPreset::Macro1x);
+        assert_eq!(ui.flash, FlashMode::Off);
 
         ui.set_mode(CameraMode::Photo);
         assert_eq!(ui.focal, FocalPreset::Wide1x);

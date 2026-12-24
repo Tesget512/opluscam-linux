@@ -57,10 +57,46 @@ pub struct FocusProfile {
     pub settle_frames: u32,
 }
 
+fn default_calib_w() -> f32 {
+    4080.0
+}
+fn default_calib_h() -> f32 {
+    3060.0
+}
+fn default_fx() -> f32 {
+    1781.4187
+}
+fn default_fy() -> f32 {
+    1784.5037
+}
+fn default_cx() -> f32 {
+    2050.3755
+}
+fn default_cy() -> f32 {
+    1529.3635
+}
+fn default_rect_focal() -> f32 {
+    1420.0
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DistortionModel {
     pub model: String,
     pub fov_deg: f32,
+    #[serde(default = "default_calib_w")]
+    pub calib_width: f32,
+    #[serde(default = "default_calib_h")]
+    pub calib_height: f32,
+    #[serde(default = "default_fx")]
+    pub fx: f32,
+    #[serde(default = "default_fy")]
+    pub fy: f32,
+    #[serde(default = "default_cx")]
+    pub cx: f32,
+    #[serde(default = "default_cy")]
+    pub cy: f32,
+    #[serde(default = "default_rect_focal")]
+    pub rectilinear_focal_px: f32,
     pub k1: f32,
     pub k2: f32,
     pub k3: f32,
