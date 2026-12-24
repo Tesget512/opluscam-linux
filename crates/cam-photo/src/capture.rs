@@ -135,7 +135,7 @@ pub fn encode_rgba8_to_jpeg(
     }
 
     let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
-    for px in rgba8[..expected].chunks_exact(4) {
+    for px in rgba8[..expected].as_chunks::<4>().0 {
         rgb.push(px[0]);
         rgb.push(px[1]);
         rgb.push(px[2]);

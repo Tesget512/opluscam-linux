@@ -209,7 +209,7 @@ impl CameraBackend for MockReplayBackend {
     }
 
     fn start_stream(&mut self, width: u32, height: u32) -> Result<(), BackendError> {
-        if width == 0 || width % 4 != 0 || height == 0 {
+        if width == 0 || !width.is_multiple_of(4) || height == 0 {
             return Err(BackendError::Protocol(format!(
                 "invalid RAW10 dimensions {width}x{height}"
             )));

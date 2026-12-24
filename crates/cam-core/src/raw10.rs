@@ -52,7 +52,7 @@ impl RawFrame {
 /// `[p0>>2, p1>>2, p2>>2, p3>>2, (p0&3) | ((p1&3)<<2) | ((p2&3)<<4) | ((p3&3)<<6)]`.
 pub fn pack_raw10_line(pixels: &[u16], out: &mut [u8]) -> Result<(), Raw10Error> {
     let width = pixels.len();
-    if width == 0 || width % 4 != 0 {
+    if width == 0 || !width.is_multiple_of(4) {
         return Err(Raw10Error::InvalidWidth(width as u32));
     }
     let min_bytes = (width * 5) / 4;
@@ -62,7 +62,7 @@ pub fn pack_raw10_line(pixels: &[u16], out: &mut [u8]) -> Result<(), Raw10Error>
             expected: min_bytes,
         });
     }
-    for (group_idx, quad) in pixels.chunks_exact(4).enumerate() {
+    for (group_idx, quad) in pixels.as_chunks::<4>().0.iter().enumerate() {
         let base = group_idx * 5;
         let p0 = quad[0].min(1023);
         let p1 = quad[1].min(1023);
@@ -79,7 +79,7 @@ pub fn pack_raw10_line(pixels: &[u16], out: &mut [u8]) -> Result<(), Raw10Error>
 
 /// Unpacks one line of MIPI CSI-2 RAW10 bytes into `width` 10-bit `u16` samples.
 pub fn unpack_raw10_line(packed: &[u8], width: u32, out: &mut [u16]) -> Result<(), Raw10Error> {
-    if width == 0 || width % 4 != 0 {
+    if width == 0 || !width.is_multiple_of(4) {
         return Err(Raw10Error::InvalidWidth(width));
     }
     let w = width as usize;
@@ -115,7 +115,7 @@ pub fn unpack_raw10_frame(
     height: u32,
     stride: usize,
 ) -> Result<Vec<u16>, Raw10Error> {
-    if width == 0 || width % 4 != 0 {
+    if width == 0 || !width.is_multiple_of(4) {
         return Err(Raw10Error::InvalidWidth(width));
     }
     if height == 0 {

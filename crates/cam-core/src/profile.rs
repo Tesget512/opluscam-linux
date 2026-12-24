@@ -170,7 +170,10 @@ impl DeviceProfile {
             ));
         }
         for cam in &self.cameras {
-            if cam.default_width == 0 || cam.default_width % 4 != 0 || cam.default_height == 0 {
+            if cam.default_width == 0
+                || !cam.default_width.is_multiple_of(4)
+                || cam.default_height == 0
+            {
                 return Err(ProfileError::Validation(format!(
                     "camera '{}' has invalid dimensions {}x{}",
                     cam.id, cam.default_width, cam.default_height
@@ -182,7 +185,7 @@ impl DeviceProfile {
                     cam.id, cam.white_level, cam.black_level
                 )));
             }
-            if cam.rotation_ccw % 90 != 0 {
+            if !cam.rotation_ccw.is_multiple_of(90) {
                 return Err(ProfileError::Validation(format!(
                     "camera '{}' rotation_ccw ({}) must be a multiple of 90",
                     cam.id, cam.rotation_ccw

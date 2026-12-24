@@ -213,8 +213,9 @@ fn filmic_channel(v: f32) -> f32 {
 }
 
 fn apply_focus_peaking(rgba8: &mut [u8], w: usize, h: usize) {
-    let luma: Vec<f32> = rgba8
-        .chunks_exact(4)
+    let (chunks, _) = rgba8.as_chunks::<4>();
+    let luma: Vec<f32> = chunks
+        .iter()
         .map(|px| (0.2126 * px[0] as f32 + 0.7152 * px[1] as f32 + 0.0722 * px[2] as f32) / 255.0)
         .collect();
     for y in 1..(h - 1) {

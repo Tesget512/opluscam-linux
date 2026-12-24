@@ -239,7 +239,7 @@ pub fn write_dng(raw: &RawFrame, meta: &DngMetadata) -> Result<Vec<u8>, PhotoErr
 
     for entry in &mut entries {
         if let Some(data) = &entry.extra {
-            if cursor % 2 != 0 {
+            if !cursor.is_multiple_of(2) {
                 extra_blob.push(0);
                 cursor += 1;
             }
@@ -250,7 +250,7 @@ pub fn write_dng(raw: &RawFrame, meta: &DngMetadata) -> Result<Vec<u8>, PhotoErr
     }
 
     // Align pixel strip on a 4-byte boundary.
-    while cursor % 4 != 0 {
+    while !cursor.is_multiple_of(4) {
         extra_blob.push(0);
         cursor += 1;
     }
