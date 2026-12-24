@@ -6,8 +6,14 @@ license.workspace = true
 
 [features]
 default = []
-vulkan = []
+vulkan = ["dep:ash"]
 
 [dependencies]
+ash = { version = "0.38", optional = true }
 cam-core = { path = "../cam-core" }
+naga = { version = "24", features = ["wgsl-in", "spv-out"] }
 thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+cam-backend = { path = "../cam-backend" }

@@ -1,0 +1,359 @@
+use crate::{align_up, IspConfig, IspError, IspOutput, Nv12Frame};
+use cam_core::{FrameStats, RawFrame};
+
+/// Bit-accurate CPU reference implementation of the dual-pass GPU-ISP pipeline.
+/// Serves both as a fallback on compositors/GPUs without Vulkan DMA-BUF support
+/// and as the offline regression oracle for host unit tests.
+pub fn process_frame(raw: &RawFrame, cfg: &IspConfig) -> Result<IspOutput, IspError> {
+    let unpacked = raw.unpack_u16()?;
+    let w = raw.width as usize;
+    let h = raw.height as usize;
+    let black = raw.black_level as f32;
+    let inv_span = 1.0 / (raw.white_level.saturating_sub(raw.black_level).max(1) as f32);
+
+    let read_norm = |x: usize, y: usize| -> f32 {
+        let dn = unpacked[y * w + x] as f32;
+        ((dn - black) * inv_span).max(0.0)
+    };
+
+    // Pass 1: Bilinear demosaic + 17x13 LSC + 3A/CDAF stats.
+    let mut linear = vec![[0.0_f32; 3]; w * h];
+    let (rx, ry) = raw.bayer.red_offset();
+    let mut stats = FrameStats::default();
+    let mut sum_r = 0.0_f64;
+    let mut sum_g = 0.0_f64;
+    let mut sum_b = 0.0_f64;
+    let mut clipped = 0u64;
+    let mut samples = 0u64;
+    let mut sharpness_sum = 0.0_f64;
+    let mut sharpness_count = 0u64;
+
+    for y in 0..h {
+        let ym = y.saturating_sub(1);
+        let yp = (y + 1).min(h - 1);
+        let v = y as f32 / (h.saturating_sub(1).max(1)) as f32;
+        for x in 0..w {
+            let xm = x.saturating_sub(1);
+            let xp = (x + 1).min(w - 1);
+            let u = x as f32 / (w.saturating_sub(1).max(1)) as f32;
+
+            let c = read_norm(x, y);
+            let h_avg = 0.5 * (read_norm(xm, y) + read_norm(xp, y));
+            let v_avg = 0.5 * (read_norm(x, ym) + read_norm(x, yp));
+            let cross = 0.5 * (h_avg + v_avg);
+            let diag = 0.25
+                * (read_norm(xm, ym)
+                    + read_norm(xp, ym)
+                    + read_norm(xm, yp)
+                    + read_norm(xp, yp));
+
+            let px = x & 1;
+            let py = y & 1;
+            let mut rgb = if px == rx && py == ry {
+                [c, cross, diag]
+            } else if px != rx && py != ry {
+                [diag, cross, c]
+            } else if py == ry {
+                [h_avg, c, v_avg]
+            } else {
+                [v_avg, c, h_avg]
+            };
+
+            let lsc = cfg.lsc.sample(u, v, cfg.lsc_attenuation);
+            rgb[0] *= lsc[0];
+            rgb[1] *= lsc[1];
+            rgb[2] *= lsc[2];
+            linear[y * w + x] = rgb;
+
+            let luma = (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]).clamp(0.0, 1.0);
+            let bin = ((luma * 255.0).round() as usize).min(255);
+            stats.histogram[bin] = stats.histogram[bin].saturating_add(1);
+            sum_r += rgb[0] as f64;
+            sum_g += rgb[1] as f64;
+            sum_b += rgb[2] as f64;
+            if unpacked[y * w + x] >= raw.white_level.saturating_sub(4) {
+                clipped += 1;
+            }
+            samples += 1;
+
+            if u > 0.3 && u < 0.7 && v > 0.3 && v < 0.7 {
+                let gx = (read_norm(xp, y) - read_norm(xm, y)).abs() as f64;
+                let gy = (read_norm(x, yp) - read_norm(x, ym)).abs() as f64;
+                sharpness_sum += gx * gx + gy * gy;
+                sharpness_count += 1;
+            }
+        }
+    }
+
+    if samples > 0 {
+        let inv_n = 1.0 / samples as f64;
+        stats.mean_r = (sum_r * inv_n) as f32;
+        stats.mean_g = (sum_g * inv_n) as f32;
+        stats.mean_b = (sum_b * inv_n) as f32;
+        stats.mean_luma = 0.2126 * stats.mean_r + 0.7152 * stats.mean_g + 0.0722 * stats.mean_b;
+        stats.clipped_fraction = (clipped as f64 * inv_n) as f32;
+    }
+    if sharpness_count > 0 {
+        stats.sharpness = (sharpness_sum / sharpness_count as f64) * 1000.0;
+    }
+
+    // Pass 2: Geometry warp, WB, CCM, filmic tone, 3D LUT, overlays, rotation.
+    let rot = cfg.rotation_cw % 360;
+    let (dst_w, dst_h) = if rot == 90 || rot == 270 {
+        (h, w)
+    } else {
+        (w, h)
+    };
+    let mut rgba8 = vec![0u8; dst_w * dst_h * 4];
+    let zoom = cfg.digital_zoom.max(1.0);
+
+    let sample_linear = |u: f32, v: f32| -> [f32; 3] {
+        let fx = u.clamp(0.0, 1.0) * (w.saturating_sub(1)) as f32;
+        let fy = v.clamp(0.0, 1.0) * (h.saturating_sub(1)) as f32;
+        let x0 = fx.floor() as usize;
+        let y0 = fy.floor() as usize;
+        let x1 = (x0 + 1).min(w - 1);
+        let y1 = (y0 + 1).min(h - 1);
+        let tx = fx - x0 as f32;
+        let ty = fy - y0 as f32;
+
+        let c00 = linear[y0 * w + x0];
+        let c10 = linear[y0 * w + x1];
+        let c01 = linear[y1 * w + x0];
+        let c11 = linear[y1 * w + x1];
+        let mut out = [0.0; 3];
+        for i in 0..3 {
+            let top = c00[i] + (c10[i] - c00[i]) * tx;
+            let bot = c01[i] + (c11[i] - c01[i]) * tx;
+            out[i] = top + (bot - top) * ty;
+        }
+        out
+    };
+
+    for dy in 0..dst_h {
+        let dv = (dy as f32 + 0.5) / dst_h as f32;
+        for dx in 0..dst_w {
+            let mut du = (dx as f32 + 0.5) / dst_w as f32;
+            if cfg.mirror_x {
+                du = 1.0 - du;
+            }
+            let (su, sv) = match rot {
+                90 => (dv, 1.0 - du),
+                180 => (1.0 - du, 1.0 - dv),
+                270 => (1.0 - dv, du),
+                _ => (du, dv),
+            };
+            let mut cx = (su - 0.5) / zoom;
+            let mut cy = (sv - 0.5) / zoom;
+            if let Some(dist) = &cfg.undistort {
+                let r2 = cx * cx + cy * cy;
+                let factor = 1.0 + dist.k1 * r2 + dist.k2 * r2 * r2;
+                cx *= factor;
+                cy *= factor;
+            }
+            let sampled = sample_linear(cx + 0.5, cy + 0.5);
+            let wb = [
+                sampled[0] * cfg.wb_gains.r,
+                sampled[1] * cfg.wb_gains.g,
+                sampled[2] * cfg.wb_gains.b,
+            ];
+            let mut ccm_rgb = [0.0_f32; 3];
+            for row in 0..3 {
+                ccm_rgb[row] =
+                    wb[0] * cfg.ccm[row][0] + wb[1] * cfg.ccm[row][1] + wb[2] * cfg.ccm[row][2];
+            }
+            let mut srgb = [
+                filmic_channel(ccm_rgb[0]),
+                filmic_channel(ccm_rgb[1]),
+                filmic_channel(ccm_rgb[2]),
+            ];
+            if let Some(lut) = &cfg.lut_3d {
+                srgb = lut.sample(srgb);
+            }
+            if cfg.zebra_highlights {
+                let luma = 0.2126 * srgb[0] + 0.7152 * srgb[1] + 0.0722 * srgb[2];
+                if luma > 0.96 && (((dx + dy) >> 2) & 1) == 0 {
+                    srgb = [1.0, 0.2, 0.2];
+                }
+            }
+            let base = (dy * dst_w + dx) * 4;
+            rgba8[base] = (srgb[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba8[base + 1] = (srgb[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba8[base + 2] = (srgb[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba8[base + 3] = 255;
+        }
+    }
+
+    if cfg.focus_peaking && dst_w >= 3 && dst_h >= 3 {
+        apply_focus_peaking(&mut rgba8, dst_w, dst_h);
+    }
+
+    let nv12 = if cfg.emit_nv12 {
+        Some(rgba8_to_nv12_bt709(
+            &rgba8,
+            dst_w as u32,
+            dst_h as u32,
+            cfg.nv12_width_align,
+            cfg.nv12_height_align,
+        ))
+    } else {
+        None
+    };
+
+    Ok(IspOutput {
+        width: dst_w as u32,
+        height: dst_h as u32,
+        rgba8,
+        stats,
+        nv12,
+    })
+}
+
+fn filmic_channel(v: f32) -> f32 {
+    let x = v.max(0.0);
+    let mapped = (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14);
+    mapped.clamp(0.0, 1.0).powf(1.0 / 2.2)
+}
+
+fn apply_focus_peaking(rgba8: &mut [u8], w: usize, h: usize) {
+    let luma: Vec<f32> = rgba8
+        .chunks_exact(4)
+        .map(|px| (0.2126 * px[0] as f32 + 0.7152 * px[1] as f32 + 0.0722 * px[2] as f32) / 255.0)
+        .collect();
+    for y in 1..(h - 1) {
+        for x in 1..(w - 1) {
+            let gx = (luma[y * w + (x + 1)] - luma[y * w + (x - 1)]).abs();
+            let gy = (luma[(y + 1) * w + x] - luma[(y - 1) * w + x]).abs();
+            if gx + gy > 0.42 {
+                let base = (y * w + x) * 4;
+                rgba8[base] = 255;
+                rgba8[base + 1] = 210;
+                rgba8[base + 2] = 0;
+            }
+        }
+    }
+}
+
+/// Converts RGBA8 to 128x32-aligned BT.709 NV12 for Qualcomm Iris VPU20.
+pub fn rgba8_to_nv12_bt709(
+    rgba8: &[u8],
+    width: u32,
+    height: u32,
+    width_align: u32,
+    height_align: u32,
+) -> Nv12Frame {
+    let aligned_w = align_up(width, width_align);
+    let aligned_h = align_up(height, height_align);
+    let aw = aligned_w as usize;
+    let ah = aligned_h as usize;
+    let w = width as usize;
+    let h = height as usize;
+
+    let y_size = aw * ah;
+    let uv_size = aw * (ah / 2);
+    let mut data = vec![0u8; y_size + uv_size];
+    data[y_size..].fill(128);
+
+    for y in 0..h {
+        for x in 0..w {
+            let p = (y * w + x) * 4;
+            let r = rgba8[p] as f32;
+            let g = rgba8[p + 1] as f32;
+            let b = rgba8[p + 2] as f32;
+            let luma = (16.0 + 0.182586 * r + 0.614231 * g + 0.062007 * b)
+                .round()
+                .clamp(16.0, 235.0) as u8;
+            data[y * aw + x] = luma;
+        }
+    }
+
+    for y in (0..h).step_by(2) {
+        let y2 = (y + 1).min(h - 1);
+        for x in (0..w).step_by(2) {
+            let x2 = (x + 1).min(w - 1);
+            let mut r = 0.0_f32;
+            let mut g = 0.0_f32;
+            let mut b = 0.0_f32;
+            for (sx, sy) in [(x, y), (x2, y), (x, y2), (x2, y2)] {
+                let p = (sy * w + sx) * 4;
+                r += rgba8[p] as f32 * 0.25;
+                g += rgba8[p + 1] as f32 * 0.25;
+                b += rgba8[p + 2] as f32 * 0.25;
+            }
+            let u = (128.0 - 0.100644 * r - 0.338572 * g + 0.439216 * b)
+                .round()
+                .clamp(16.0, 240.0) as u8;
+            let v = (128.0 + 0.439216 * r - 0.398942 * g - 0.040274 * b)
+                .round()
+                .clamp(16.0, 240.0) as u8;
+            let uv_idx = y_size + (y / 2) * aw + x;
+            data[uv_idx] = u;
+            data[uv_idx + 1] = v;
+        }
+    }
+
+    Nv12Frame {
+        visible_width: width,
+        visible_height: height,
+        aligned_width: aligned_w,
+        aligned_height: aligned_h,
+        data,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cam_backend::{CameraBackend, CaptureControls, MockReplayBackend, MockSceneConfig};
+    use cam_core::{CameraRole, DeviceProfile, Lut3d};
+
+    #[test]
+    fn cpu_isp_renders_rotated_preview_nv12_and_detects_focus_peak() {
+        let toml_text = include_str!("../../../configs/profiles/realme-gt2-pro-ferrari.toml");
+        let profile = DeviceProfile::from_toml_str(toml_text).unwrap();
+        let mut backend = MockReplayBackend::from_profile(
+            &profile,
+            MockSceneConfig {
+                true_focus_position: 500,
+                burst_shifts: vec![(0, 0)],
+                noise_amplitude: 0,
+            },
+        );
+        let cam = backend.select_camera(CameraRole::RearMain).unwrap().clone();
+        backend.start_stream(64, 48).unwrap();
+
+        let cfg = IspConfig {
+            rotation_cw: cam.upright_rotation_cw(),
+            emit_nv12: true,
+            lut_3d: Some(Lut3d::identity(4)),
+            ..Default::default()
+        };
+
+        // Out-of-focus frame vs in-focus frame
+        backend
+            .apply_controls(&CaptureControls {
+                focus_position: Some(100),
+                ..Default::default()
+            })
+            .unwrap();
+        let blurry = process_frame(&backend.next_frame().unwrap(), &cfg).unwrap();
+
+        backend
+            .apply_controls(&CaptureControls {
+                focus_position: Some(500),
+                ..Default::default()
+            })
+            .unwrap();
+        let sharp = process_frame(&backend.next_frame().unwrap(), &cfg).unwrap();
+
+        assert_eq!(sharp.width, 48);
+        assert_eq!(sharp.height, 64);
+        assert_eq!(sharp.rgba8.len(), 48 * 64 * 4);
+        assert!(sharp.stats.sharpness > blurry.stats.sharpness * 3.0);
+
+        let nv12 = sharp.nv12.expect("NV12 requested");
+        assert_eq!(nv12.aligned_width, 128);
+        assert_eq!(nv12.aligned_height, 64);
+        assert_eq!(nv12.data.len(), 128 * 64 * 3 / 2);
+    }
+}
