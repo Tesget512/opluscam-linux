@@ -64,9 +64,7 @@ fn main() -> ExitCode {
         bitrate_bps: 8_000_000,
         codec: VideoCodec::H264,
     };
-    session
-        .start_preview(64, 48)
-        .expect("video preview starts");
+    session.start_preview(64, 48).expect("video preview starts");
     let plan = session
         .toggle_recording("/tmp/VID_selftest.mp4")
         .expect("video session plan succeeds")

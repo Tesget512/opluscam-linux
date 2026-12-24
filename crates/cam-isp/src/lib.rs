@@ -160,7 +160,9 @@ pub const fn align_up(value: u32, align: u32) -> u32 {
     }
 }
 
-pub use cpu::{preview_dimensions, rgba8_to_nv12_bt709};
+pub use cpu::{
+    preview_dimensions, preview_dimensions_aligned, process_preview_exact, rgba8_to_nv12_bt709,
+};
 
 pub fn process_frame_cpu(raw: &RawFrame, cfg: &IspConfig) -> Result<IspOutput, IspError> {
     cpu::process_frame(raw, cfg)

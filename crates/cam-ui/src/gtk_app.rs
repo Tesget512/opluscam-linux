@@ -276,7 +276,11 @@ fn spawn_camera_worker(
                     }
                     WorkerCommand::CapturePhoto => {
                         if let Some(cam) = rt.backend.active_camera().cloned() {
-                            let burst_n = if rt.ui.mode == CameraMode::Night { 4 } else { 1 };
+                            let burst_n = if rt.ui.mode == CameraMode::Night {
+                                4
+                            } else {
+                                1
+                            };
                             let mut frames = Vec::with_capacity(burst_n);
                             for _ in 0..burst_n {
                                 if let Ok(f) = rt.backend.next_frame() {
@@ -369,11 +373,13 @@ fn spawn_camera_worker(
                             let out_dir = user_media_dir("Videos");
                             let _ = fs::create_dir_all(&out_dir);
                             let mp4 = out_dir.join(format!("{}.mp4", timestamp_stem("VID")));
-                            let (vw, vh) = cam_isp::preview_dimensions(
+                            let (vw, vh) = cam_isp::preview_dimensions_aligned(
                                 cam.default_width,
                                 cam.default_height,
                                 cam.upright_rotation_cw(),
-                                1080,
+                                1024,
+                                128,
+                                32,
                             );
                             let started = LiveVideoRecorder::start(
                                 &mp4,
@@ -436,7 +442,6 @@ fn spawn_camera_worker(
                 }
             };
 
-            let max_edge = if recorder.is_some() { 1080 } else { 960 };
             let cfg = IspConfig {
                 wb_gains: rt.wb,
                 rotation_cw: cam.upright_rotation_cw(),
@@ -452,7 +457,13 @@ fn spawn_camera_worker(
                 ..IspConfig::default()
             };
 
-            let Ok(out) = isp.process_preview(&raw, &cfg, max_edge) else {
+            let out = if let Some(rec) = recorder.as_ref() {
+                let (rw, rh) = rec.dimensions();
+                isp.process_preview_exact(&raw, &cfg, rw, rh)
+            } else {
+                isp.process_preview(&raw, &cfg, 960)
+            };
+            let Ok(out) = out else {
                 continue;
             };
 

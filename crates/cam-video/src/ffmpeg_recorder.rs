@@ -107,7 +107,15 @@ impl LiveVideoRecorder {
         codec: VideoCodec,
         with_audio: bool,
     ) -> Result<Self, VideoError> {
-        let encoder = select_ffmpeg_encoder(codec)?;
+        let mut encoder = select_ffmpeg_encoder(codec)?;
+        // Qualcomm Iris VPU20 V4L2 M2M requires 128-byte width & 32-row height alignment
+        // for tight NV12 pipe input; fall back cleanly to libx264 for unaligned geometries.
+        if encoder.is_hardware()
+            && (!width.is_multiple_of(128) || !height.is_multiple_of(32))
+            && probe_ffmpeg_encoders().contains(&FfmpegEncoder::LibX264)
+        {
+            encoder = FfmpegEncoder::LibX264;
+        }
         Self::start_with_encoder(
             output_path,
             width,
@@ -221,7 +229,9 @@ impl LiveVideoRecorder {
             )));
         }
         let Some(stdin) = self.stdin.as_mut() else {
-            return Err(VideoError::GStreamer("recorder stdin already closed".into()));
+            return Err(VideoError::GStreamer(
+                "recorder stdin already closed".into(),
+            ));
         };
         stdin
             .write_all(nv12_tight)

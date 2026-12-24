@@ -159,7 +159,10 @@ pub struct V4l2McBackend {
 
 impl V4l2McBackend {
     pub fn new(profile: DeviceProfile) -> Self {
-        let flash = profile.flash.as_ref().map(SysfsFlashController::from_profile);
+        let flash = profile
+            .flash
+            .as_ref()
+            .map(SysfsFlashController::from_profile);
         Self {
             profile,
             active_index: 0,

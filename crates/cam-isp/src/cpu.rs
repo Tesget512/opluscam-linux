@@ -1,8 +1,18 @@
 use crate::{align_up, IspConfig, IspError, IspOutput, Nv12Frame};
 use cam_core::{BayerOrder, FrameStats, RawFrame};
 
-/// Computes upright even preview dimensions scaled to fit within `max_edge`.
-pub fn preview_dimensions(src_w: u32, src_h: u32, rotation_cw: u32, max_edge: u32) -> (u32, u32) {
+/// Computes upright preview dimensions scaled to fit within `max_edge`, aligned
+/// to `(width_align, height_align)` (e.g. `(128, 32)` for Qualcomm Iris VPU20).
+pub fn preview_dimensions_aligned(
+    src_w: u32,
+    src_h: u32,
+    rotation_cw: u32,
+    max_edge: u32,
+    width_align: u32,
+    height_align: u32,
+) -> (u32, u32) {
+    let wa = width_align.max(2);
+    let ha = height_align.max(2);
     let rot = rotation_cw % 360;
     let (up_w, up_h) = if rot == 90 || rot == 270 {
         (src_h, src_w)
@@ -10,17 +20,24 @@ pub fn preview_dimensions(src_w: u32, src_h: u32, rotation_cw: u32, max_edge: u3
         (src_w, src_h)
     };
     let max_dim = up_w.max(up_h).max(1);
-    let cap = max_edge.max(16);
+    let cap = max_edge.max(wa.max(ha));
     let (dw, dh) = if max_dim <= cap {
         (up_w, up_h)
     } else {
         let scale = cap as f64 / max_dim as f64;
         (
-            ((up_w as f64 * scale).round() as u32).max(16),
-            ((up_h as f64 * scale).round() as u32).max(16),
+            ((up_w as f64 * scale).round() as u32).max(wa),
+            ((up_h as f64 * scale).round() as u32).max(ha),
         )
     };
-    ((dw & !1).max(2), (dh & !1).max(2))
+    let aw = ((dw / wa) * wa).max(wa);
+    let ah = ((dh / ha) * ha).max(ha);
+    (aw, ah)
+}
+
+/// Computes upright even preview dimensions scaled to fit within `max_edge`.
+pub fn preview_dimensions(src_w: u32, src_h: u32, rotation_cw: u32, max_edge: u32) -> (u32, u32) {
+    preview_dimensions_aligned(src_w, src_h, rotation_cw, max_edge, 2, 2)
 }
 
 #[inline]
@@ -49,6 +66,16 @@ pub fn process_preview(
 ) -> Result<IspOutput, IspError> {
     let (dst_w_u32, dst_h_u32) =
         preview_dimensions(raw.width, raw.height, cfg.rotation_cw, max_edge);
+    process_preview_exact(raw, cfg, dst_w_u32, dst_h_u32)
+}
+
+/// Fast single-pass CPU preview at explicit `(dst_w_u32, dst_h_u32)` dimensions.
+pub fn process_preview_exact(
+    raw: &RawFrame,
+    cfg: &IspConfig,
+    dst_w_u32: u32,
+    dst_h_u32: u32,
+) -> Result<IspOutput, IspError> {
     let dst_w = dst_w_u32 as usize;
     let dst_h = dst_h_u32 as usize;
     let src_w = raw.width as usize;
@@ -91,12 +118,10 @@ pub fn process_preview(
             }
             let u = (cx + 0.5).clamp(0.0, 1.0);
             let v = (cy + 0.5).clamp(0.0, 1.0);
-            let sx = ((u * src_w.saturating_sub(1) as f32) as usize)
-                .min(src_w.saturating_sub(2))
-                & !1;
-            let sy = ((v * src_h.saturating_sub(1) as f32) as usize)
-                .min(src_h.saturating_sub(2))
-                & !1;
+            let sx =
+                ((u * src_w.saturating_sub(1) as f32) as usize).min(src_w.saturating_sub(2)) & !1;
+            let sy =
+                ((v * src_h.saturating_sub(1) as f32) as usize).min(src_h.saturating_sub(2)) & !1;
 
             let p00 = read_raw10_packed(raw, sx, sy, black, inv_span);
             let p10 = read_raw10_packed(raw, sx + 1, sy, black, inv_span);
@@ -114,8 +139,9 @@ pub fn process_preview(
             linear_rgb[2] *= lsc[2];
 
             if (dx & 3) == 0 && (dy & 3) == 0 {
-                let luma = (0.2126 * linear_rgb[0] + 0.7152 * linear_rgb[1] + 0.0722 * linear_rgb[2])
-                    .clamp(0.0, 1.0);
+                let luma =
+                    (0.2126 * linear_rgb[0] + 0.7152 * linear_rgb[1] + 0.0722 * linear_rgb[2])
+                        .clamp(0.0, 1.0);
                 let bin = ((luma * 255.0).round() as usize).min(255);
                 stats.histogram[bin] = stats.histogram[bin].saturating_add(1);
                 sum_r += linear_rgb[0] as f64;
@@ -126,8 +152,10 @@ pub fn process_preview(
                 }
                 samples += 1;
                 if du > 0.3 && du < 0.7 && dv > 0.3 && dv < 0.7 {
-                    let gx = (read_raw10_packed(raw, sx + 2, sy, black, inv_span) - p00).abs() as f64;
-                    let gy = (read_raw10_packed(raw, sx, sy + 2, black, inv_span) - p00).abs() as f64;
+                    let gx =
+                        (read_raw10_packed(raw, sx + 2, sy, black, inv_span) - p00).abs() as f64;
+                    let gy =
+                        (read_raw10_packed(raw, sx, sy + 2, black, inv_span) - p00).abs() as f64;
                     sharpness_sum += gx + gy;
                     sharpness_count += 1;
                 }

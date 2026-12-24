@@ -76,10 +76,8 @@ pub fn probe_vulkan_isp() -> Result<VulkanIspCapabilities, IspError> {
             device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&spv2), None)
         };
         let m3 = unsafe {
-            device.create_shader_module(
-                &vk::ShaderModuleCreateInfo::default().code(&spv_fast),
-                None,
-            )
+            device
+                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&spv_fast), None)
         };
 
         if let Ok(module) = m1 {
@@ -207,12 +205,12 @@ impl MappedGpuBuffer {
         }
         let ptr = unsafe { device.map_memory(memory, 0, alloc_size, vk::MemoryMapFlags::empty()) }
             .map_err(|e| {
-                unsafe {
-                    device.free_memory(memory, None);
-                    device.destroy_buffer(buffer, None);
-                }
-                IspError::VulkanUnavailable(format!("vkMapMemory: {e}"))
-            })? as *mut u8;
+            unsafe {
+                device.free_memory(memory, None);
+                device.destroy_buffer(buffer, None);
+            }
+            IspError::VulkanUnavailable(format!("vkMapMemory: {e}"))
+        })? as *mut u8;
         Ok(Self {
             buffer,
             memory,
@@ -321,7 +319,9 @@ impl VulkanPreviewIsp {
         ];
         let dsl_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
         let desc_set_layout = unsafe { device.create_descriptor_set_layout(&dsl_info, None) }
-            .map_err(|e| IspError::VulkanUnavailable(format!("create_descriptor_set_layout: {e}")))?;
+            .map_err(|e| {
+                IspError::VulkanUnavailable(format!("create_descriptor_set_layout: {e}"))
+            })?;
 
         let layouts = [desc_set_layout];
         let pl_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts);
@@ -344,9 +344,9 @@ impl VulkanPreviewIsp {
         let pipeline =
             unsafe { device.create_compute_pipelines(vk::PipelineCache::null(), &cp_info, None) }
                 .map_err(|(_, e)| {
-                    unsafe { device.destroy_shader_module(shader_module, None) };
-                    IspError::VulkanUnavailable(format!("create_compute_pipelines: {e}"))
-                })?[0];
+                unsafe { device.destroy_shader_module(shader_module, None) };
+                IspError::VulkanUnavailable(format!("create_compute_pipelines: {e}"))
+            })?[0];
         unsafe { device.destroy_shader_module(shader_module, None) };
 
         let pool_sizes = [
@@ -513,6 +513,17 @@ impl VulkanPreviewIsp {
         max_edge: u32,
     ) -> Result<IspOutput, IspError> {
         let (dst_w, dst_h) = preview_dimensions(raw.width, raw.height, cfg.rotation_cw, max_edge);
+        self.process_preview_exact(raw, cfg, dst_w, dst_h)
+    }
+
+    /// Executes the single-pass GPU-ISP compute pipeline at explicit `(dst_w, dst_h)`.
+    pub fn process_preview_exact(
+        &mut self,
+        raw: &RawFrame,
+        cfg: &IspConfig,
+        dst_w: u32,
+        dst_h: u32,
+    ) -> Result<IspOutput, IspError> {
         let raw_bytes_aligned = ((raw.data.len() + 3) & !3) as u64;
         let out_bytes = (dst_w as u64) * (dst_h as u64) * 4;
 
@@ -667,8 +678,7 @@ impl VulkanPreviewIsp {
             stats.mean_r = (gpu_stats.sum_r as f64 / (n * 1024.0)) as f32;
             stats.mean_g = (gpu_stats.sum_g as f64 / (n * 1024.0)) as f32;
             stats.mean_b = (gpu_stats.sum_b as f64 / (n * 1024.0)) as f32;
-            stats.mean_luma =
-                0.2126 * stats.mean_r + 0.7152 * stats.mean_g + 0.0722 * stats.mean_b;
+            stats.mean_luma = 0.2126 * stats.mean_r + 0.7152 * stats.mean_g + 0.0722 * stats.mean_b;
             stats.clipped_fraction = (gpu_stats.clipped_count as f64 / n) as f32;
             stats.sharpness = (gpu_stats.sharpness_accum as f64 / (n * 1024.0)) * 1000.0;
         }

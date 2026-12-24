@@ -6,7 +6,10 @@ use cam_core::{
     AeState, AwbGains, CameraMode, CameraRole, CdafController, DeviceProfile, FlashMode,
     FocusPhase, RawFrame, StillFormat, VideoCodec,
 };
-use cam_isp::{process_preview_cpu, rgba8_to_nv12_bt709, IspConfig, IspError, IspOutput};
+use cam_isp::{
+    preview_dimensions_aligned, process_preview_cpu, process_preview_exact, rgba8_to_nv12_bt709,
+    IspConfig, IspError, IspOutput,
+};
 use cam_photo::capture::encode_rgba8_to_jpeg;
 use cam_photo::{BurstMergeConfig, CaptureRequest, StillCapturePipeline};
 use cam_video::{probe_ffmpeg_encoders, LiveVideoRecorder};
@@ -30,7 +33,9 @@ impl PreviewIspEngine {
             match cam_isp::vulkan::VulkanPreviewIsp::new() {
                 Ok(engine) => return Self::Vulkan(engine),
                 Err(e) => {
-                    eprintln!("opluscam: Vulkan ISP unavailable ({e}), falling back to CPU preview");
+                    eprintln!(
+                        "opluscam: Vulkan ISP unavailable ({e}), falling back to CPU preview"
+                    );
                 }
             }
         }
@@ -55,6 +60,20 @@ impl PreviewIspEngine {
             #[cfg(feature = "vulkan")]
             Self::Vulkan(v) => v.process_preview(raw, cfg, max_edge),
             Self::Cpu => process_preview_cpu(raw, cfg, max_edge),
+        }
+    }
+
+    pub fn process_preview_exact(
+        &mut self,
+        raw: &RawFrame,
+        cfg: &IspConfig,
+        dst_w: u32,
+        dst_h: u32,
+    ) -> Result<IspOutput, IspError> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(v) => v.process_preview_exact(raw, cfg, dst_w, dst_h),
+            Self::Cpu => process_preview_exact(raw, cfg, dst_w, dst_h),
         }
     }
 }
@@ -265,7 +284,11 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
                 let dng_path = out_dir.join(format!("{}.dng", cam.id));
                 fs::write(&dng_path, &dng_bytes)
                     .map_err(|e| format!("write {}: {e}", dng_path.display()))?;
-                println!("  Saved DNG: {} ({} B)", dng_path.display(), dng_bytes.len());
+                println!(
+                    "  Saved DNG: {} ({} B)",
+                    dng_path.display(),
+                    dng_bytes.len()
+                );
             }
 
             // Render high-resolution GPU/CPU preview JPEG (up to 2048px long edge).
@@ -298,7 +321,17 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
         }
 
         if role == CameraRole::RearMain && !probe_ffmpeg_encoders().is_empty() {
-            println!("  --- Testing Iris VPU20 Live Video Recording (30 frames, H.264) ---");
+            let (vw, vh) = preview_dimensions_aligned(
+                cam.default_width,
+                cam.default_height,
+                cam.upright_rotation_cw(),
+                1024,
+                128,
+                32,
+            );
+            println!(
+                "  --- Testing Iris VPU20 Live Video Recording (30 frames, {vw}x{vh}, H.264) ---"
+            );
             let mp4_path = out_dir.join("ferrari_iris_test.mp4");
             let first_raw = backend
                 .next_frame()
@@ -309,20 +342,19 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
                 ..IspConfig::default()
             };
             let first_out = isp
-                .process_preview(&first_raw, &cfg, 1080)
+                .process_preview_exact(&first_raw, &cfg, vw, vh)
                 .map_err(|e| format!("video first isp: {e}"))?;
             let mut rec = LiveVideoRecorder::start(
                 &mp4_path,
-                first_out.width,
-                first_out.height,
+                vw,
+                vh,
                 24,
                 8_000_000,
                 VideoCodec::H264,
                 false,
             )
             .map_err(|e| format!("start video recorder: {e}"))?;
-            let nv12 =
-                rgba8_to_nv12_bt709(&first_out.rgba8, first_out.width, first_out.height, 1, 1);
+            let nv12 = rgba8_to_nv12_bt709(&first_out.rgba8, vw, vh, 1, 1);
             rec.push_nv12(&nv12.data)
                 .map_err(|e| format!("push frame 0: {e}"))?;
             let t_vid = Instant::now();
@@ -331,9 +363,9 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
                     .next_frame()
                     .map_err(|e| format!("video frame {i}: {e}"))?;
                 let out = isp
-                    .process_preview(&raw, &cfg, 1080)
+                    .process_preview_exact(&raw, &cfg, vw, vh)
                     .map_err(|e| format!("video isp {i}: {e}"))?;
-                let nv12 = rgba8_to_nv12_bt709(&out.rgba8, out.width, out.height, 1, 1);
+                let nv12 = rgba8_to_nv12_bt709(&out.rgba8, vw, vh, 1, 1);
                 rec.push_nv12(&nv12.data)
                     .map_err(|e| format!("push frame {i}: {e}"))?;
             }

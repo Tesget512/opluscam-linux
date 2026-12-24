@@ -35,11 +35,17 @@ const CAPTURE_BUFFERS: u32 = 4;
 const POLL_TIMEOUT_MS: i32 = 2000;
 
 const fn iowr(kind: u8, nr: u8, size: usize) -> libc::c_ulong {
-    (3 << 30) | ((size as libc::c_ulong) << 16) | ((kind as libc::c_ulong) << 8) | nr as libc::c_ulong
+    (3 << 30)
+        | ((size as libc::c_ulong) << 16)
+        | ((kind as libc::c_ulong) << 8)
+        | nr as libc::c_ulong
 }
 
 const fn iow(kind: u8, nr: u8, size: usize) -> libc::c_ulong {
-    (1 << 30) | ((size as libc::c_ulong) << 16) | ((kind as libc::c_ulong) << 8) | nr as libc::c_ulong
+    (1 << 30)
+        | ((size as libc::c_ulong) << 16)
+        | ((kind as libc::c_ulong) << 8)
+        | nr as libc::c_ulong
 }
 
 fn ioctl_call<T>(file: &File, request: libc::c_ulong, arg: &mut T) -> io::Result<()> {
@@ -290,7 +296,8 @@ struct V4l2Buffer {
     request_fd: i32,
 }
 
-const MEDIA_IOC_DEVICE_INFO: libc::c_ulong = iowr(b'|', 0x00, std::mem::size_of::<MediaDeviceInfo>());
+const MEDIA_IOC_DEVICE_INFO: libc::c_ulong =
+    iowr(b'|', 0x00, std::mem::size_of::<MediaDeviceInfo>());
 const MEDIA_IOC_SETUP_LINK: libc::c_ulong = iowr(b'|', 0x03, std::mem::size_of::<MediaLinkDesc>());
 const MEDIA_IOC_G_TOPOLOGY: libc::c_ulong = iowr(b'|', 0x04, std::mem::size_of::<MediaTopology>());
 
@@ -305,7 +312,8 @@ const VIDIOC_STREAMON: libc::c_ulong = iow(b'V', 18, std::mem::size_of::<i32>())
 const VIDIOC_STREAMOFF: libc::c_ulong = iow(b'V', 19, std::mem::size_of::<i32>());
 const VIDIOC_S_CTRL: libc::c_ulong = iowr(b'V', 28, std::mem::size_of::<V4l2Control>());
 const VIDIOC_G_EXT_CTRLS: libc::c_ulong = iowr(b'V', 71, std::mem::size_of::<V4l2ExtControls>());
-const VIDIOC_QUERY_EXT_CTRL: libc::c_ulong = iowr(b'V', 103, std::mem::size_of::<V4l2QueryExtCtrl>());
+const VIDIOC_QUERY_EXT_CTRL: libc::c_ulong =
+    iowr(b'V', 103, std::mem::size_of::<V4l2QueryExtCtrl>());
 
 const _: () = assert!(std::mem::size_of::<MediaDeviceInfo>() == 256);
 const _: () = assert!(std::mem::size_of::<MediaTopology>() == 72);
