@@ -1910,13 +1910,14 @@ pub fn run_gtk_application(profile: DeviceProfile) -> glib::ExitCode {
         }
 
         // Video resolution/FPS sheet buttons
-        for (b, mut vp) in video_tier_btns_rc.iter().cloned() {
+        for (b, base_vp) in video_tier_btns_rc.iter().cloned() {
             let tx = cmd_tx.clone();
             let ui_state = Rc::clone(&ui_state);
             let active_drawer = Rc::clone(&active_drawer);
             let refresh_ui = Rc::clone(&refresh_ui);
             let show_toast = Rc::clone(&show_toast);
             b.connect_clicked(move |_| {
+                let mut vp = base_vp;
                 vp.codec = ui_state.borrow().video_profile.codec;
                 ui_state.borrow_mut().video_profile = vp;
                 *active_drawer.borrow_mut() = ActiveDrawer::None;

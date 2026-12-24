@@ -401,27 +401,52 @@ pub fn process_frame(raw: &RawFrame, cfg: &IspConfig) -> Result<IspOutput, IspEr
     };
 
     for dy in 0..dst_h {
-        let dv = (dy as f32 + 0.5) / dst_h as f32;
+        let dv_orig = (dy as f32 + 0.5) / dst_h as f32;
         for dx in 0..dst_w {
-            let mut du = (dx as f32 + 0.5) / dst_w as f32;
-            if cfg.mirror_x {
-                du = 1.0 - du;
-            }
+            let du_orig = (dx as f32 + 0.5) / dst_w as f32;
+            let du = if cfg.mirror_x { 1.0 - du_orig } else { du_orig };
             let (su, sv) = match rot {
-                90 => (dv, 1.0 - du),
-                180 => (1.0 - du, 1.0 - dv),
-                270 => (1.0 - dv, du),
-                _ => (du, dv),
+                90 => (dv_orig, 1.0 - du),
+                180 => (1.0 - du, 1.0 - dv_orig),
+                270 => (1.0 - dv_orig, du),
+                _ => (du, dv_orig),
             };
-            let mut cx = (su - 0.5) / zoom;
-            let mut cy = (sv - 0.5) / zoom;
-            if let Some(dist) = &cfg.undistort {
-                let r2 = cx * cx + cy * cy;
-                let factor = 1.0 + dist.k1 * r2 + dist.k2 * r2 * r2;
-                cx *= factor;
-                cy *= factor;
-            }
-            let sampled = sample_linear(cx + 0.5, cy + 0.5);
+            let mut fisheye_mask = 1.0_f32;
+            let (u_raw, v_raw) = if let Some(dist) = &cfg.undistort {
+                let cal_w = dist.calib_width.max(1.0);
+                let cal_h = dist.calib_height.max(1.0);
+                let f_rect = dist.rectilinear_focal_px.max(100.0);
+                let x_rect = ((su - 0.5) / zoom) * cal_w;
+                let y_rect = ((sv - 0.5) / zoom) * cal_h;
+                let r_rect = x_rect.hypot(y_rect);
+                let theta = r_rect.atan2(f_rect);
+                let t2 = theta * theta;
+                let theta_d = theta * (1.0 + dist.k1 * t2 + dist.k2 * t2 * t2);
+                let scale = if r_rect > 1e-4 {
+                    theta_d / r_rect
+                } else {
+                    1.0 / f_rect
+                };
+                (
+                    (dist.cx + x_rect * scale * dist.fx) / cal_w,
+                    (dist.cy + y_rect * scale * dist.fy) / cal_h,
+                )
+            } else {
+                if cfg.circular_fisheye_mask {
+                    let aspect_v = dst_h as f32 / (dst_w.max(1) as f32);
+                    let radial = (du_orig - 0.5).hypot((dv_orig - 0.5) * aspect_v);
+                    let limit = (0.47_f32).min(0.47 * aspect_v);
+                    let t = ((radial - (limit - 0.012)) / 0.018).clamp(0.0, 1.0);
+                    fisheye_mask = 1.0 - t * t * (3.0 - 2.0 * t);
+                }
+                ((su - 0.5) / zoom + 0.5, (sv - 0.5) / zoom + 0.5)
+            };
+            let in_bounds = (0.0..=1.0).contains(&u_raw) && (0.0..=1.0).contains(&v_raw);
+            let sampled = if in_bounds {
+                sample_linear(u_raw, v_raw)
+            } else {
+                [0.0, 0.0, 0.0]
+            };
             let wb = [
                 sampled[0] * cfg.wb_gains.r,
                 sampled[1] * cfg.wb_gains.g,
@@ -433,9 +458,9 @@ pub fn process_frame(raw: &RawFrame, cfg: &IspConfig) -> Result<IspOutput, IspEr
                     wb[0] * cfg.ccm[row][0] + wb[1] * cfg.ccm[row][1] + wb[2] * cfg.ccm[row][2];
             }
             let mut srgb = [
-                filmic_channel(ccm_rgb[0]),
-                filmic_channel(ccm_rgb[1]),
-                filmic_channel(ccm_rgb[2]),
+                filmic_channel(ccm_rgb[0]) * fisheye_mask,
+                filmic_channel(ccm_rgb[1]) * fisheye_mask,
+                filmic_channel(ccm_rgb[2]) * fisheye_mask,
             ];
             if let Some(lut) = &cfg.lut_3d {
                 srgb = lut.sample(srgb);
@@ -530,13 +555,12 @@ pub fn rgba8_to_nv12_bt709(
     for y in 0..h {
         let row_src = &rgba8[y * w * 4..(y + 1) * w * 4];
         let row_dst = &mut data[y * aw..y * aw + w];
-        for x in 0..w {
-            let p = x * 4;
-            let r = row_src[p] as i32;
-            let g = row_src[p + 1] as i32;
-            let b = row_src[p + 2] as i32;
+        for (dst_px, px) in row_dst.iter_mut().zip(row_src.chunks_exact(4)) {
+            let r = px[0] as i32;
+            let g = px[1] as i32;
+            let b = px[2] as i32;
             let luma = ((47 * r + 157 * g + 16 * b + 128) >> 8) + 16;
-            row_dst[x] = luma.clamp(16, 235) as u8;
+            *dst_px = luma.clamp(16, 235) as u8;
         }
     }
 
