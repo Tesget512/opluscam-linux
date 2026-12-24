@@ -366,7 +366,7 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
                 let raw150_cfg = IspConfig {
                     wb_gains: wb,
                     ccm: awb.ccm,
-                    lsc: LensShadingGrid::from_nodes(lsc_nodes),
+                    lsc: still_cfg.lsc.clone(),
                     digital_gain: ae.digital_gain,
                     rotation_cw: cam.upright_rotation_cw(),
                     undistort: None,
@@ -386,7 +386,7 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
                 let fish_cfg = IspConfig {
                     wb_gains: wb,
                     ccm: awb.ccm,
-                    lsc: LensShadingGrid::from_nodes(lsc_nodes),
+                    lsc: still_cfg.lsc.clone(),
                     digital_gain: ae.digital_gain,
                     rotation_cw: cam.upright_rotation_cw(),
                     undistort: None,

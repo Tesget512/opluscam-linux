@@ -937,7 +937,8 @@ impl LiveCamssStream {
                     }
                     let clamped = lines.clamp(self.exp_range.0, self.exp_range.1);
                     let _ = set_ctrl(&self.sensor, CID_EXPOSURE, clamped);
-                    self.current_exposure_us = ((clamped as f64) * self.line_time_us).round() as u64;
+                    self.current_exposure_us =
+                        ((clamped as f64) * self.line_time_us).round() as u64;
                 } else if target_vb + 8 < self.current_vblank {
                     let safe_max = self.base_exp_max.min(self.exp_range.1);
                     let clamped = lines.clamp(self.exp_range.0, safe_max);
@@ -948,11 +949,13 @@ impl LiveCamssStream {
                             self.exp_range = (min as i32, max as i32);
                         }
                     }
-                    self.current_exposure_us = ((clamped as f64) * self.line_time_us).round() as u64;
+                    self.current_exposure_us =
+                        ((clamped as f64) * self.line_time_us).round() as u64;
                 } else {
                     let clamped = lines.clamp(self.exp_range.0, self.exp_range.1);
                     let _ = set_ctrl(&self.sensor, CID_EXPOSURE, clamped);
-                    self.current_exposure_us = ((clamped as f64) * self.line_time_us).round() as u64;
+                    self.current_exposure_us =
+                        ((clamped as f64) * self.line_time_us).round() as u64;
                 }
             } else {
                 let clamped = lines.clamp(self.exp_range.0, self.exp_range.1);
