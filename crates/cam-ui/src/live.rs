@@ -426,7 +426,7 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
                         let nv12 = isp
                             .process_nv12_exact(&raw, &vcfg, vp.width, vp.height)
                             .map_err(|e| format!("{fname} nv12 {i}: {e}"))?;
-                        rec.push_nv12(nv12)
+                        rec.push_nv12(&nv12)
                             .map_err(|e| format!("{fname} push {i}: {e}"))?;
                     }
                     let vid_sec = t_vid.elapsed().as_secs_f64();

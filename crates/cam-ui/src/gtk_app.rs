@@ -31,7 +31,7 @@ use cam_core::{
 };
 use cam_isp::IspConfig;
 use cam_photo::capture::encode_rgba8_to_jpeg;
-use cam_photo::{BurstMergeConfig, CaptureRequest, StillCapturePipeline};
+use cam_photo::{write_dng, BurstMergeConfig, CaptureRequest, DngMetadata, StillCapturePipeline};
 use cam_video::{LiveVideoOptions, LiveVideoRecorder};
 use gtk4::gdk;
 use gtk4::glib;
@@ -39,6 +39,7 @@ use gtk4::graphene;
 use gtk4::gsk;
 use gtk4::prelude::*;
 use libadwaita as adw;
+use libadwaita::prelude::AdwApplicationWindowExt;
 use std::cell::{Cell, RefCell};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -245,7 +246,7 @@ struct CameraRuntime {
 
 impl CameraRuntime {
     fn open_active_camera(&mut self, event_tx: &mpsc::Sender<WorkerEvent>) {
-        let role = self.state.focal.camera_role();
+        let role = self.state.focal.target_role();
         let hires = self.state.mode == CameraMode::HiRes;
         let _ = self.backend.stop_stream();
         if let Err(e) = self.backend.select_camera(role) {
@@ -275,7 +276,7 @@ impl CameraRuntime {
         }
         self.active_role = role;
         self.active_hires = hires;
-        self.ae = AeState::default();
+        self.ae = AeState::new(cam.analogue_gain.max_gain);
         self.wb = AwbGains::default();
         self.cdaf = cam.focus.clone().map(CdafController::new);
         self.focus_pos = cam.focus.as_ref().map(|f| f.default_position);
@@ -286,22 +287,7 @@ impl CameraRuntime {
         } else if let Some(cdaf) = &mut self.cdaf {
             self.focus_pos = Some(cdaf.trigger());
         }
-        self.apply_torch_state();
         self.apply_controls();
-    }
-
-    fn apply_torch_state(&mut self) {
-        let wants_torch = self.state.flash == FlashMode::Torch
-            || (self.state.mode == CameraMode::Microscope
-                && self.state.microscope_torch_ratio > 0.01);
-        let ratio = if self.state.mode == CameraMode::Microscope {
-            self.state.microscope_torch_ratio
-        } else if wants_torch {
-            0.55
-        } else {
-            0.0
-        };
-        let _ = self.backend.set_torch(wants_torch, ratio);
     }
 
     fn apply_controls(&mut self) {
@@ -314,13 +300,29 @@ impl CameraRuntime {
         let gain = if let Some(iso) = self.state.pro.iso {
             (iso as f32 / 100.0).clamp(1.0, 16.0)
         } else {
-            self.ae.analog_gain.clamp(1.0, 16.0)
+            self.ae.analogue_gain.clamp(1.0, 16.0)
         };
         let focus = self.state.pro.manual_focus_pos.or(self.focus_pos);
-        let _ = self.backend.set_controls(CaptureControls {
-            exposure_us,
-            analog_gain: gain,
+        let micro_torch =
+            self.state.mode == CameraMode::Microscope && self.state.microscope_torch_ratio > 0.01;
+        let flash_mode = if micro_torch {
+            FlashMode::Torch
+        } else {
+            self.state.flash
+        };
+        let torch_ratio = if micro_torch {
+            self.state.microscope_torch_ratio
+        } else if self.state.flash == FlashMode::Torch {
+            0.55
+        } else {
+            0.0
+        };
+        let _ = self.backend.apply_controls(&CaptureControls {
+            exposure_us: Some(exposure_us),
+            analogue_gain: Some(gain),
             focus_position: focus,
+            flash_mode,
+            torch_ratio,
         });
     }
 
@@ -366,7 +368,7 @@ impl CameraRuntime {
         let Some(cam) = self.backend.active_camera().cloned() else {
             return;
         };
-        let rot = (360 - (cam.rotation_degrees % 360)) % 360;
+        let rot = cam.upright_rotation_cw();
         let cfg = self.build_isp_config(rot, false);
         let out_dir = media_dir();
         let stem = timestamp_stem("IMG");
@@ -397,23 +399,19 @@ impl CameraRuntime {
         let mut saved_thumb: Option<SquareThumb> = None;
 
         if self.state.mode == CameraMode::Night && frames.len() >= 2 {
-            let mut pipe = StillCapturePipeline::new(BurstMergeConfig {
-                burst_count: frames.len(),
-                ..Default::default()
-            });
             let req = CaptureRequest {
-                camera: cam.clone(),
+                device_name: self.profile.device.name.clone(),
+                mode: self.state.mode,
                 format: if want_dng {
                     StillFormat::RawPlusJpeg
                 } else {
                     StillFormat::Jpeg
                 },
+                jpeg_quality: 93,
                 isp_config: cfg.clone(),
-                iso: (self.ae.analog_gain * 100.0).round() as u32,
-                exposure_us: self.ae.exposure_us,
-                focal_length_mm: cam.focal_length_mm,
+                burst_config: BurstMergeConfig::default(),
             };
-            if let Ok(art) = pipe.process_burst(&frames, &req) {
+            if let Ok(art) = StillCapturePipeline::execute(&cam, &frames, &req) {
                 if let Some(dng) = &art.dng_bytes {
                     let _ = fs::write(out_dir.join(format!("{stem}.dng")), dng);
                 }
@@ -423,20 +421,17 @@ impl CameraRuntime {
                         saved_jpg = Some(p);
                     }
                 }
+                if let Ok(preview) = isp.process_preview_exact(first, &cfg, 160, 120) {
+                    saved_thumb =
+                        SquareThumb::from_rgba(&preview.rgba8, preview.width, preview.height, 96);
+                }
             }
         } else {
             if want_dng {
-                let dng_bytes = cam_photo::dng::encode_raw10_to_dng(
-                    first,
-                    &self.profile.device.name,
-                    &cam.id,
-                    (self.ae.analog_gain * 100.0).round() as u32,
-                    self.ae.exposure_us,
-                    cam.focal_length_mm,
-                    cfg.wb_gains,
-                    cfg.ccm,
-                );
-                let _ = fs::write(out_dir.join(format!("{stem}.dng")), dng_bytes);
+                let meta = DngMetadata::from_profile(&self.profile.device.name, &cam, cfg.wb_gains);
+                if let Ok(dng_bytes) = write_dng(first, &meta) {
+                    let _ = fs::write(out_dir.join(format!("{stem}.dng")), dng_bytes);
+                }
             }
             let (sw, sh) = if self.state.mode == CameraMode::HiRes {
                 let (uw, uh) = if rot % 180 == 90 {
@@ -527,10 +522,7 @@ impl CameraRuntime {
                 self.rec_started_at = Some(Instant::now());
                 self.last_timelapse_push = None;
                 let _ = event_tx.send(WorkerEvent::RecordingState(true));
-                let _ = event_tx.send(WorkerEvent::Toast(format!(
-                    "开始录制 {}",
-                    vp.short_label()
-                )));
+                let _ = event_tx.send(WorkerEvent::Toast(format!("开始录制 {}", vp.short_label())));
             }
             Err(e) => {
                 let _ = event_tx.send(WorkerEvent::Toast(format!("录像启动失败: {e}")));
@@ -560,7 +552,7 @@ fn spawn_camera_worker(
         };
         let mut isp = PreviewIspEngine::auto();
         let backend_label = isp.backend_label();
-        let initial_role = initial_state.focal.camera_role();
+        let initial_role = initial_state.focal.target_role();
 
         let mut rt = CameraRuntime {
             profile,
@@ -568,7 +560,7 @@ fn spawn_camera_worker(
             state: initial_state,
             active_role: initial_role,
             active_hires: false,
-            ae: AeState::default(),
+            ae: AeState::new(16.0),
             wb: AwbGains::default(),
             cdaf: None,
             focus_pos: None,
@@ -586,7 +578,7 @@ fn spawn_camera_worker(
             while let Ok(cmd) = cmd_rx.try_recv() {
                 match cmd {
                     WorkerCommand::SyncState(new_st) => {
-                        let need_reopen = new_st.focal.camera_role() != rt.active_role
+                        let need_reopen = new_st.focal.target_role() != rt.active_role
                             || (new_st.mode == CameraMode::HiRes) != rt.active_hires;
                         let entered_macro =
                             new_st.mode == CameraMode::Macro && rt.state.mode != CameraMode::Macro;
@@ -599,7 +591,6 @@ fn spawn_camera_worker(
                                     rt.focus_pos = Some(cdaf.trigger_macro());
                                 }
                             }
-                            rt.apply_torch_state();
                             rt.apply_controls();
                         }
                     }
@@ -627,7 +618,11 @@ fn spawn_camera_worker(
                         if let Some(rec) = rt.recorder.take() {
                             let _ = rec.finish();
                         }
-                        let _ = rt.backend.set_torch(false, 0.0);
+                        let _ = rt.backend.apply_controls(&CaptureControls {
+                            flash_mode: FlashMode::Off,
+                            torch_ratio: 0.0,
+                            ..Default::default()
+                        });
                         let _ = rt.backend.stop_stream();
                         return;
                     }
@@ -645,7 +640,7 @@ fn spawn_camera_worker(
             let cam_rot = rt
                 .backend
                 .active_camera()
-                .map_or(90, |c| (360 - (c.rotation_degrees % 360)) % 360);
+                .map_or(90, |c| c.upright_rotation_cw());
             let aspect = rt.state.effective_aspect();
             let (pw, ph) = preview_dims_for_aspect(aspect);
             let cfg = rt.build_isp_config(cam_rot, false);
@@ -658,17 +653,13 @@ fn spawn_camera_worker(
             let isp_ms = t0.elapsed().as_secs_f32() * 1000.0;
 
             if !rt.state.ae_af_locked {
-                let target_luma = (0.42 * 2.0_f32.powf(rt.state.pro.ev_bias)).clamp(0.10, 0.78);
-                rt.ae.update(out.stats.mean_luma, target_luma);
-                rt.wb.update_gray_world(
-                    out.stats.mean_r,
-                    out.stats.mean_g,
-                    out.stats.mean_b,
-                    0.18,
-                );
+                rt.ae.update(&out.stats, rt.state.pro.ev_bias);
+                let est_wb = AwbGains::from_stats(&out.stats);
+                rt.wb.r += (est_wb.r - rt.wb.r) * 0.18;
+                rt.wb.b += (est_wb.b - rt.wb.b) * 0.18;
                 if rt.state.pro.manual_focus_pos.is_none() {
                     if let Some(cdaf) = &mut rt.cdaf {
-                        if let Some(next_pos) = cdaf.step(out.stats.sharpness) {
+                        if let Some(next_pos) = cdaf.step_frame(out.stats.sharpness) {
                             rt.focus_pos = Some(next_pos);
                         }
                     }
@@ -691,11 +682,11 @@ fn spawn_camera_worker(
                     let (vw, vh) = rt
                         .recorder
                         .as_ref()
-                        .map_or((1920, 1080), |r| (r.width(), r.height()));
+                        .map_or((1920, 1080), LiveVideoRecorder::dimensions);
                     let vcfg = rt.build_isp_config(0, true);
                     if let Ok(nv12) = isp.process_nv12_exact(&raw, &vcfg, vw, vh) {
                         if let Some(rec) = &mut rt.recorder {
-                            let _ = rec.push_nv12(nv12);
+                            let _ = rec.push_nv12(&nv12);
                         }
                         if rt.state.mode == CameraMode::Timelapse {
                             rt.last_timelapse_push = Some(Instant::now());
@@ -723,7 +714,7 @@ fn spawn_camera_worker(
                 rt.fps_tick = Instant::now();
             }
 
-            let iso = (rt.ae.analog_gain * 100.0).round() as u32;
+            let iso = (rt.ae.analogue_gain * 100.0).round() as u32;
             let hud = format!(
                 "{} | {} | {}x{} {:.1}fps ({:.1}ms) | ISO {} {} | {:?}",
                 backend_label,
@@ -743,9 +734,7 @@ fn spawn_camera_worker(
                 histogram: out.stats.histogram,
                 hud,
                 recording: rt.recorder.is_some(),
-                rec_elapsed_secs: rt
-                    .rec_started_at
-                    .map_or(0, |t| t.elapsed().as_secs()),
+                rec_elapsed_secs: rt.rec_started_at.map_or(0, |t| t.elapsed().as_secs()),
                 iso,
                 exposure_us: rt.ae.exposure_us,
                 focus_pos: rt.focus_pos,
@@ -1282,8 +1271,7 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
         pro_slider_row.set_visible(false);
         let pro_slider_lbl = gtk4::Label::new(Some("ISO"));
         pro_slider_lbl.set_width_chars(7);
-        let pro_slider =
-            gtk4::Scale::with_range(gtk4::Orientation::Horizontal, 0.0, 100.0, 1.0);
+        let pro_slider = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, 0.0, 100.0, 1.0);
         pro_slider.add_css_class("pro-slider");
         pro_slider.set_hexpand(true);
         pro_slider.set_draw_value(false);
@@ -2357,7 +2345,10 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
                 refresh_ui();
             });
         }
-        for (btn, is_vid) in [(btn_micro_photo.clone(), false), (btn_micro_video.clone(), true)] {
+        for (btn, is_vid) in [
+            (btn_micro_photo.clone(), false),
+            (btn_micro_video.clone(), true),
+        ] {
             let ui_state = Rc::clone(&ui_state);
             let sync_worker = Rc::clone(&sync_worker);
             let refresh_ui = Rc::clone(&refresh_ui);

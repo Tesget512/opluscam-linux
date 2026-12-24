@@ -350,17 +350,15 @@ impl VulkanPreviewIsp {
         let pipeline =
             unsafe { device.create_compute_pipelines(vk::PipelineCache::null(), &cp_info, None) }
                 .map_err(|(_, e)| {
-                    unsafe { device.destroy_shader_module(shader_module, None) };
-                    IspError::VulkanUnavailable(format!("create_compute_pipelines: {e}"))
-                })?[0];
+                unsafe { device.destroy_shader_module(shader_module, None) };
+                IspError::VulkanUnavailable(format!("create_compute_pipelines: {e}"))
+            })?[0];
         unsafe { device.destroy_shader_module(shader_module, None) };
 
         let spv_nv12 = compile_wgsl_to_spirv(PREVIEW_NV12_WGSL)?;
         let nv12_module = unsafe {
-            device.create_shader_module(
-                &vk::ShaderModuleCreateInfo::default().code(&spv_nv12),
-                None,
-            )
+            device
+                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&spv_nv12), None)
         }
         .map_err(|e| IspError::Shader(format!("preview_nv12 vkCreateShaderModule: {e}")))?;
         let nv12_stage = vk::PipelineShaderStageCreateInfo::default()
@@ -880,8 +878,12 @@ impl VulkanPreviewIsp {
                 &[self.desc_set],
                 &[],
             );
-            self.device
-                .cmd_dispatch(self.command_buffer, tiles_x.div_ceil(16), tiles_y.div_ceil(16), 1);
+            self.device.cmd_dispatch(
+                self.command_buffer,
+                tiles_x.div_ceil(16),
+                tiles_y.div_ceil(16),
+                1,
+            );
             self.device
                 .end_command_buffer(self.command_buffer)
                 .map_err(|e| IspError::VulkanUnavailable(format!("end_command_buffer: {e}")))?;
