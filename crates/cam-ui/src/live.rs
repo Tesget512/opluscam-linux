@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 /// transparently to single-pass downscaled CPU preview.
 pub enum PreviewIspEngine {
     #[cfg(feature = "vulkan")]
-    Vulkan(cam_isp::vulkan::VulkanPreviewIsp),
+    Vulkan(Box<cam_isp::vulkan::VulkanPreviewIsp>),
     Cpu,
 }
 
@@ -31,7 +31,7 @@ impl PreviewIspEngine {
         #[cfg(feature = "vulkan")]
         {
             match cam_isp::vulkan::VulkanPreviewIsp::new() {
-                Ok(engine) => return Self::Vulkan(engine),
+                Ok(engine) => return Self::Vulkan(Box::new(engine)),
                 Err(e) => {
                     eprintln!(
                         "opluscam: Vulkan ISP unavailable ({e}), falling back to CPU preview"
