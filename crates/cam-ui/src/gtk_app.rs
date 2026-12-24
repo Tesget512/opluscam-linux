@@ -802,8 +802,8 @@ fn spawn_camera_worker(
 fn format_shutter_speed(us: u64) -> String {
     if us >= 500_000 {
         format!("{:.1}s", us as f64 / 1_000_000.0)
-    } else if us > 0 {
-        format!("1/{}", (1_000_000 / us).max(1))
+    } else if let Some(denom) = 1_000_000_u64.checked_div(us) {
+        format!("1/{}", denom.max(1))
     } else {
         "AUTO".into()
     }
