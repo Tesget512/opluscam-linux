@@ -1048,8 +1048,8 @@ fn spawn_camera_worker(
             let t0 = Instant::now();
             let mut rec_push_err: Option<cam_video::VideoError> = None;
             let mut rec_pushed = false;
-            let need_cpu_rgba = rt.recorder.is_some()
-                && (rt.pending_video_snap || rt.rec_first_thumb.is_none());
+            let need_cpu_rgba =
+                rt.recorder.is_some() && (rt.pending_video_snap || rt.rec_first_thumb.is_none());
             #[cfg(unix)]
             let mut dmabuf_out: Option<OwnedDmabufFrame> = None;
 

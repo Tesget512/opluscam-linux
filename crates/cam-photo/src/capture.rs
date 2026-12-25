@@ -307,12 +307,7 @@ fn fold_bayer(index: isize, length: usize) -> usize {
 /// Preserves native pixel values wherever the 4-cell CFA already matches the target
 /// 1-cell Bayer site and transfers high-frequency single-pixel luma detail onto
 /// interpolated sites, eliminating the ~35% green/magenta color cast on S5KJN1 50MP.
-fn remosaic_quad_bayer_parallel(
-    mosaic: &[f32],
-    w: usize,
-    h: usize,
-    bayer: BayerOrder,
-) -> Vec<f32> {
+fn remosaic_quad_bayer_parallel(mosaic: &[f32], w: usize, h: usize, bayer: BayerOrder) -> Vec<f32> {
     let (rx, ry) = bayer.red_offset();
     let (bx, by) = bayer.blue_offset();
     let mut colour_of = [[1_u8; 2]; 2];
