@@ -45,7 +45,7 @@ default_width = 4096
 default_height = 3072
 hires_width = 8192
 hires_height = 6144
-max_fps = 60
+max_fps = 240
 focal_length_mm = 5.59
 equiv_35mm_mm = 24.0
 aperture_f = 1.8
@@ -56,26 +56,26 @@ width = 4096
 height = 3072
 fps = 30
 is_video = false
-supports_pdaf = true
+supports_pdaf = false
 
 [[cameras.modes]]
 width = 4096
 height = 2304
 fps = 60
 is_video = true
-supports_pdaf = true
+supports_pdaf = false
 
 [[cameras.modes]]
-width = 2048
-height = 1152
-fps = 60
+width = 1920
+height = 1088
+fps = 240
 is_video = true
-supports_pdaf = true
+supports_pdaf = false
 
 [[cameras.modes]]
 width = 8192
 height = 6144
-fps = 15
+fps = 24
 is_video = false
 supports_pdaf = false
 
@@ -89,7 +89,7 @@ max_gain = 16.0
 [cameras.focus]
 min_position = 0
 max_position = 1023
-default_position = 320
+default_position = 260
 coarse_step = 48
 fine_step = 12
 settle_frames = 2
@@ -111,11 +111,29 @@ default_width = 4080
 default_height = 3072
 hires_width = 8160
 hires_height = 6144
-max_fps = 30
+max_fps = 60
 focal_length_mm = 1.85
 equiv_35mm_mm = 15.0
 aperture_f = 2.2
 supports_fisheye_150 = true
+
+[[cameras.modes]]
+width = 4080
+height = 3072
+fps = 30
+is_video = false
+
+[[cameras.modes]]
+width = 3840
+height = 2160
+fps = 60
+is_video = true
+
+[[cameras.modes]]
+width = 8160
+height = 6144
+fps = 10
+is_video = false
 
 [cameras.analogue_gain]
 m0 = 1

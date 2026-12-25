@@ -173,6 +173,9 @@ impl CameraProfile {
         match intent {
             StreamIntent::HiRes => {
                 if let (Some(w), Some(h)) = (self.hires_width, self.hires_height) {
+                    if let Some(m) = self.modes.iter().find(|m| m.width == w && m.height == h) {
+                        return (m.width, m.height, m.fps);
+                    }
                     return (w, h, 15.min(self.max_fps.max(10)));
                 }
                 if let Some(m) = self
@@ -364,16 +367,46 @@ mod tests {
         assert_eq!(front.upright_rotation_cw(), 270);
         assert!(front.mirror_preview);
 
-        // Distinct Photo vs. Video mode selection.
+        // Distinct Photo vs. Video vs. HiRes mode selection (Stage 5 kernel modes).
         assert_eq!(
             main.preferred_mode_for_intent(StreamIntent::Photo),
             (4096, 3072, 30)
         );
-        let (vw, vh, vfps) = main.preferred_mode_for_intent(StreamIntent::Video {
-            target_width: 1920,
-            target_height: 1080,
-            target_fps: 60,
-        });
-        assert!(vw >= 1920 && vh >= 1080 && vfps >= 30);
+        assert_eq!(
+            main.preferred_mode_for_intent(StreamIntent::Video {
+                target_width: 1920,
+                target_height: 1080,
+                target_fps: 60,
+            }),
+            (1920, 1088, 60)
+        );
+        assert_eq!(
+            main.preferred_mode_for_intent(StreamIntent::Video {
+                target_width: 3840,
+                target_height: 2160,
+                target_fps: 60,
+            }),
+            (4096, 2304, 60)
+        );
+        assert_eq!(
+            main.preferred_mode_for_intent(StreamIntent::HiRes),
+            (8192, 6144, 24)
+        );
+        assert_eq!(
+            uw.preferred_mode_for_intent(StreamIntent::Photo),
+            (4080, 3072, 30)
+        );
+        assert_eq!(
+            uw.preferred_mode_for_intent(StreamIntent::Video {
+                target_width: 3840,
+                target_height: 2160,
+                target_fps: 60,
+            }),
+            (3840, 2160, 60)
+        );
+        assert_eq!(
+            uw.preferred_mode_for_intent(StreamIntent::HiRes),
+            (8160, 6144, 10)
+        );
     }
 }

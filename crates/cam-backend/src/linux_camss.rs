@@ -947,11 +947,8 @@ impl LiveCamssStream {
                         .unwrap_or(320);
                     let default_pos = match range {
                         Some((min, max)) => {
-                            let prof_max = cam
-                                .focus
-                                .as_ref()
-                                .map(|f| f.max_position)
-                                .unwrap_or(1023);
+                            let prof_max =
+                                cam.focus.as_ref().map(|f| f.max_position).unwrap_or(1023);
                             let scaled = if max > 1500 && prof_max <= 1024 {
                                 base_default.saturating_mul(4)
                             } else {

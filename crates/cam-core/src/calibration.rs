@@ -207,11 +207,7 @@ pub fn parse_oplus_eeprom_bytes(raw: &[u8]) -> Option<EepromCalibrationData> {
         None
     };
 
-    Some(EepromCalibrationData {
-        module_id,
-        awb,
-        af,
-    })
+    Some(EepromCalibrationData { module_id, awb, af })
 }
 
 /// Complete color & optical calibration for one physical camera sensor.
