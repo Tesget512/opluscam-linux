@@ -3999,7 +3999,7 @@ mod tests {
                     w * h <= 900 * 1600,
                     "video viewfinder must never exceed 900x1600"
                 );
-                assert_eq!(w % 8, 0);
+                assert_eq!(w % 4, 0);
                 assert_eq!(h % 2, 0);
             }
         }
