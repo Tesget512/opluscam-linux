@@ -1107,7 +1107,9 @@ impl CameraRuntime {
             // Night Mode: seed up to 2 exposure-matched sharp ZSL frames, then capture
             // fresh OIS-stabilized frames to reach 6 base frames + 2 short -2 EV highlight
             // rescue brackets (8 frames total -> 6x variance reduction on Adreno 730 GPU).
-            let _ = event_tx.send(WorkerEvent::Toast("夜景 8帧HDR+ 融合中，请拿稳手机…".into()));
+            let _ = event_tx.send(WorkerEvent::Toast(
+                "夜景 8帧HDR+ 融合中，请拿稳手机…".into(),
+            ));
             for f in self.zsl_ring.take_fresh_best(2, exp_w, exp_h) {
                 let prod = (f.exposure_us.max(1) as f64) * (f.analogue_gain.max(1.0) as f64);
                 let ratio = prod / base_exp_prod.max(1.0);

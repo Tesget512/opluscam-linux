@@ -1164,9 +1164,27 @@ impl GpuBurstHdrEngine {
 
             // 3-pass À-Trous edge-preserving Anscombe YCoCg wavelet denoise (step = 1, 2, 4).
             let dn_passes = [
-                (1u32, 1.00f32, 1.00f32, hdr_rgb_buf.buffer, hdr_tmp_buf.buffer),
-                (2u32, 0.72f32, 1.15f32, hdr_tmp_buf.buffer, hdr_rgb_buf.buffer),
-                (4u32, 0.42f32, 1.30f32, hdr_rgb_buf.buffer, hdr_tmp_buf.buffer),
+                (
+                    1u32,
+                    1.00f32,
+                    1.00f32,
+                    hdr_rgb_buf.buffer,
+                    hdr_tmp_buf.buffer,
+                ),
+                (
+                    2u32,
+                    0.72f32,
+                    1.15f32,
+                    hdr_tmp_buf.buffer,
+                    hdr_rgb_buf.buffer,
+                ),
+                (
+                    4u32,
+                    0.42f32,
+                    1.30f32,
+                    hdr_rgb_buf.buffer,
+                    hdr_tmp_buf.buffer,
+                ),
             ];
             for (pi, &(step_px, luma_ps, chroma_ps, src_b, dst_b)) in dn_passes.iter().enumerate() {
                 let dn_u = DenoiseUniformsGpu {
