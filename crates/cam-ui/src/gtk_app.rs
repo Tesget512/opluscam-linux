@@ -125,7 +125,9 @@ fn build_dmabuf_texture_from_owned_fd(
     match unsafe { builder.build_with_release_func(move || drop(owned_fd)) } {
         Ok(tex) => Some(tex),
         Err(e) => {
-            eprintln!("opluscam: GdkDmabufTextureBuilder failed ({e}), falling back to CPU texture");
+            eprintln!(
+                "opluscam: GdkDmabufTextureBuilder failed ({e}), falling back to CPU texture"
+            );
             transport.fallback_to_cpu();
             None
         }
@@ -2020,8 +2022,8 @@ pub fn run_ui_snapshot_audit(profile: DeviceProfile, out_dir: PathBuf) -> glib::
 #[cfg(all(unix, feature = "vulkan"))]
 pub fn run_verify_preview(profile: DeviceProfile) -> Result<(), String> {
     gtk4::init().map_err(|e| format!("gtk4::init failed: {e}"))?;
-    let display = gdk::Display::default()
-        .ok_or_else(|| "no Wayland/X11 GdkDisplay available".to_string())?;
+    let display =
+        gdk::Display::default().ok_or_else(|| "no Wayland/X11 GdkDisplay available".to_string())?;
     println!(
         "=== OplusCam Live Zero-Copy Viewfinder Verification (display={}) ===",
         display.name()
@@ -2115,78 +2117,89 @@ pub fn run_verify_preview(profile: DeviceProfile) -> Result<(), String> {
             last_cfg = cfg;
         }
 
-        // Capture one final live frame and verify GdkDmabufTexture download via GDK.
-        let raw = if !is_video {
-            isp.capture_raw_into_isp_with_zsl(&mut backend, Some(&mut zsl_buf))
-        } else {
-            isp.capture_raw_into_isp(&mut backend)
-        }
-        .map_err(|e| format!("{label} final capture: {e}"))?;
-
-        let zc = isp
-            .process_preview_dmabuf(&raw, &last_cfg, pw, ph)
-            .map_err(|e| format!("{label} process_preview_dmabuf: {e}"))?;
-
+        // Verify 6 consecutive frames cycling through all 4 DMA-BUF pool slots while
+        // retaining the previous GdkDmabufTexture alive (matching gtk4::Picture).
         let mut transport = ViewfinderTransport::DmabufZeroCopy {
             modifier: DRM_FORMAT_MOD_LINEAR,
         };
-        let tex = try_build_viewfinder_texture_owned(
-            &mut transport,
-            Some(OwnedDmabufFrame {
-                fd: zc.fd,
-                width: zc.width,
-                height: zc.height,
-                stride: zc.stride_bytes,
-            }),
-            &[],
-            zc.width,
-            zc.height,
-        )
-        .ok_or_else(|| format!("{label}: GdkDmabufTextureBuilder returned None"))?;
+        let mut prev_tex: Option<gdk::Texture> = None;
+        for fidx in 0..6usize {
+            let raw = if !is_video {
+                isp.capture_raw_into_isp_with_zsl(&mut backend, Some(&mut zsl_buf))
+            } else {
+                isp.capture_raw_into_isp(&mut backend)
+            }
+            .map_err(|e| format!("{label} verify capture {fidx}: {e}"))?;
 
-        if !matches!(transport, ViewfinderTransport::DmabufZeroCopy { .. }) {
-            return Err(format!("{label}: transport downgraded to {transport:?}"));
-        }
-        let row_stride = (zc.width as usize) * 4;
-        let mut downloaded = vec![0u8; row_stride * (zc.height as usize)];
-        tex.download(&mut downloaded, row_stride);
+            let zc = isp
+                .process_preview_dmabuf(&raw, &last_cfg, pw, ph)
+                .map_err(|e| format!("{label} process_preview_dmabuf {fidx}: {e}"))?;
 
-        let mut sum_rgb: u64 = 0;
-        let mut max_rgb: u8 = 0;
-        let mut min_alpha: u8 = 255;
-        let mut non_black: usize = 0;
-        for px in downloaded.chunks_exact(4) {
-            let m = px[0].max(px[1]).max(px[2]);
-            sum_rgb += px[0] as u64 + px[1] as u64 + px[2] as u64;
-            if m > max_rgb {
-                max_rgb = m;
+            let tex = try_build_viewfinder_texture_owned(
+                &mut transport,
+                Some(OwnedDmabufFrame {
+                    fd: zc.fd,
+                    width: zc.width,
+                    height: zc.height,
+                    stride: zc.stride_bytes,
+                }),
+                &[],
+                zc.width,
+                zc.height,
+            )
+            .ok_or_else(|| format!("{label} frame {fidx}: dmabuf texture builder failed"))?;
+
+            if !matches!(transport, ViewfinderTransport::DmabufZeroCopy { .. }) {
+                return Err(format!("{label}: transport downgraded to {transport:?}"));
             }
-            if m > 0 {
-                non_black += 1;
+            let row_stride = (zc.width as usize) * 4;
+            let mut downloaded = vec![0u8; row_stride * (zc.height as usize)];
+            tex.download(&mut downloaded, row_stride);
+
+            let mut sum_rgb: u64 = 0;
+            let mut max_rgb: u8 = 0;
+            let mut min_alpha: u8 = 255;
+            let mut non_black: usize = 0;
+            for px in downloaded.chunks_exact(4) {
+                let m = px[0].max(px[1]).max(px[2]);
+                sum_rgb += px[0] as u64 + px[1] as u64 + px[2] as u64;
+                if m > max_rgb {
+                    max_rgb = m;
+                }
+                if m > 0 {
+                    non_black += 1;
+                }
+                if px[3] < min_alpha {
+                    min_alpha = px[3];
+                }
             }
-            if px[3] < min_alpha {
-                min_alpha = px[3];
+            let total_px = (zc.width as usize) * (zc.height as usize);
+            let mean_rgb = sum_rgb as f64 / (total_px as f64 * 3.0);
+            if fidx == 5 {
+                println!(
+                    "  [{label}] 6/6 frames OK ({}x{} stride={} raw_dmabuf={}) | stats_luma={:.4} | GdkDmabufTexture mean_rgb={:.2} max_rgb={} min_a={} non_black={}/{}",
+                    zc.width,
+                    zc.height,
+                    zc.stride_bytes,
+                    isp.is_raw_dmabuf_active(),
+                    zc.stats.mean_luma,
+                    mean_rgb,
+                    max_rgb,
+                    min_alpha,
+                    non_black,
+                    total_px
+                );
             }
+            if max_rgb == 0 || non_black == 0 {
+                return Err(format!(
+                    "{label} frame {fidx}: GdkDmabufTexture downloaded all-black pixels!"
+                ));
+            }
+            // Replace previous texture only after the new frame is bound, matching
+            // gtk4::Picture::set_paintable() lifetime semantics.
+            prev_tex = Some(tex);
         }
-        let total_px = (zc.width as usize) * (zc.height as usize);
-        let mean_rgb = sum_rgb as f64 / (total_px as f64 * 3.0);
-        println!(
-            "  [{label}] {}x{} stride={} raw_dmabuf={} | stats_luma={:.4} | GdkDmabufTexture mean_rgb={:.2} max_rgb={} min_a={} non_black={}/{}",
-            zc.width,
-            zc.height,
-            zc.stride_bytes,
-            isp.is_raw_dmabuf_active(),
-            zc.stats.mean_luma,
-            mean_rgb,
-            max_rgb,
-            min_alpha,
-            non_black,
-            total_px
-        );
-        drop(tex);
-        if max_rgb == 0 || non_black == 0 {
-            return Err(format!("{label}: GdkDmabufTexture downloaded all-black pixels!"));
-        }
+        drop(prev_tex);
     }
 
     isp.release_preview_dmabuf_pool();
