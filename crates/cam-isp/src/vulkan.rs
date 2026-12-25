@@ -1,7 +1,7 @@
 use crate::cpu::{preview_dimensions, rgba8_to_nv12_bt709};
 use crate::shaders::{
     compile_wgsl_to_spirv, NV12_TO_PREVIEW_RGBA_WGSL, PASS1_WGSL, PASS2_WGSL, PREVIEW_FAST_WGSL,
-    PREVIEW_NV12_WGSL, PREVIEW_VIDEO_FAST_WGSL,
+    PREVIEW_NV12_WGSL, PREVIEW_VIDEO_FAST_WGSL, STILL_PHOTO_WGSL,
 };
 use crate::{align_up, IspConfig, IspError, IspOutput, DRM_FORMAT_MOD_LINEAR};
 use ash::vk;
@@ -406,6 +406,7 @@ pub struct VulkanPreviewIsp {
     pipeline: vk::Pipeline,
     video_preview_pipeline: vk::Pipeline,
     nv12_pipeline: vk::Pipeline,
+    still_pipeline: vk::Pipeline,
     tap_desc_set_layout: vk::DescriptorSetLayout,
     tap_pipeline_layout: vk::PipelineLayout,
     tap_pipeline: vk::Pipeline,
@@ -814,6 +815,28 @@ impl VulkanPreviewIsp {
         })?[0];
         unsafe { device.destroy_shader_module(nv12_module, None) };
 
+        let spv_still = compile_wgsl_to_spirv(STILL_PHOTO_WGSL)?;
+        let still_module = unsafe {
+            device
+                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&spv_still), None)
+        }
+        .map_err(|e| IspError::Shader(format!("still_photo vkCreateShaderModule: {e}")))?;
+        let still_stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(still_module)
+            .name(c"main");
+        let still_cp_info = [vk::ComputePipelineCreateInfo::default()
+            .stage(still_stage)
+            .layout(pipeline_layout)];
+        let still_pipeline = unsafe {
+            device.create_compute_pipelines(vk::PipelineCache::null(), &still_cp_info, None)
+        }
+        .map_err(|(_, e)| {
+            unsafe { device.destroy_shader_module(still_module, None) };
+            IspError::VulkanUnavailable(format!("create still_photo compute pipeline: {e}"))
+        })?[0];
+        unsafe { device.destroy_shader_module(still_module, None) };
+
         // Secondary dual-tap pipeline: NV12 -> rotated/scaled RGBA8 viewfinder (<0.6ms).
         let tap_bindings = [
             vk::DescriptorSetLayoutBinding::default()
@@ -1017,6 +1040,7 @@ impl VulkanPreviewIsp {
             pipeline,
             video_preview_pipeline,
             nv12_pipeline,
+            still_pipeline,
             tap_desc_set_layout,
             tap_pipeline_layout,
             tap_pipeline,
@@ -2178,6 +2202,102 @@ impl VulkanPreviewIsp {
         self.process_preview_exact(raw, cfg, dst_w, dst_h)
     }
 
+    /// Executes the full-resolution 5x5 Malvar-He-Cutler GPU-ISP still photography
+    /// pipeline (`still_photo.wgsl`) on Adreno 730, returning upright RGBA8 pixels
+    /// ready for zero-copy `libturbojpeg` `TJPF_RGBX` encoding (~25-35 ms at 12MP).
+    pub fn process_still_rgba8(
+        &mut self,
+        raw: &RawFrame,
+        cfg: &IspConfig,
+        dst_w: u32,
+        dst_h: u32,
+    ) -> Result<Vec<u8>, IspError> {
+        let mut still_cfg = cfg.clone();
+        still_cfg.is_video_pipeline = false;
+        still_cfg.skip_stats = true;
+        still_cfg.emit_nv12 = false;
+        let out_bytes = (dst_w as u64) * (dst_h as u64) * 4;
+        let mut dirty = self.ensure_raw_uploaded(raw)?;
+        if out_bytes > self.out_buf.size {
+            let new_buf = MappedGpuBuffer::create(
+                &self.device,
+                &self.mem_props,
+                out_bytes,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+            )?;
+            self.out_buf.destroy(&self.device);
+            self.out_buf = new_buf;
+            dirty = true;
+        }
+        if self.bound_preview_video_lut {
+            self.bound_preview_video_lut = false;
+            dirty = true;
+        }
+        if dirty {
+            self.update_descriptors(false);
+        }
+
+        let uniforms = build_uniforms(raw, &still_cfg, dst_w, dst_h);
+        self.upload_lsc(&still_cfg);
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (&uniforms as *const PreviewUniformsGpu).cast::<u8>(),
+                self.uniform_buf.ptr,
+                std::mem::size_of::<PreviewUniformsGpu>(),
+            );
+        }
+
+        let (gx, gy) = preview_dispatch_groups(dst_w, dst_h, still_cfg.rotation_cw);
+        unsafe {
+            self.device
+                .reset_command_buffer(self.command_buffer, vk::CommandBufferResetFlags::empty())
+                .map_err(|e| IspError::VulkanUnavailable(format!("reset_command_buffer: {e}")))?;
+            self.device
+                .begin_command_buffer(
+                    self.command_buffer,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .map_err(|e| IspError::VulkanUnavailable(format!("begin_command_buffer: {e}")))?;
+            self.cmd_invalidate_imported_raw();
+            self.device.cmd_bind_pipeline(
+                self.command_buffer,
+                vk::PipelineBindPoint::COMPUTE,
+                self.still_pipeline,
+            );
+            self.device.cmd_bind_descriptor_sets(
+                self.command_buffer,
+                vk::PipelineBindPoint::COMPUTE,
+                self.pipeline_layout,
+                0,
+                &[self.preview_desc_set],
+                &[],
+            );
+            self.device.cmd_dispatch(self.command_buffer, gx, gy, 1);
+            self.device
+                .end_command_buffer(self.command_buffer)
+                .map_err(|e| IspError::VulkanUnavailable(format!("end_command_buffer: {e}")))?;
+
+            self.device
+                .reset_fences(&[self.fence])
+                .map_err(|e| IspError::VulkanUnavailable(format!("reset_fences: {e}")))?;
+            let cbs = [self.command_buffer];
+            let submit = [vk::SubmitInfo::default().command_buffers(&cbs)];
+            self.device
+                .queue_submit(self.queue, &submit, self.fence)
+                .map_err(|e| IspError::VulkanUnavailable(format!("queue_submit: {e}")))?;
+            self.device
+                .wait_for_fences(&[self.fence], true, 10_000_000_000)
+                .map_err(|e| IspError::VulkanUnavailable(format!("wait_for_fences: {e}")))?;
+        }
+
+        let mut rgba8 = vec![0u8; out_bytes as usize];
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.out_buf.ptr, rgba8.as_mut_ptr(), out_bytes as usize);
+        }
+        Ok(rgba8)
+    }
+
     /// Executes the single-pass GPU-ISP compute pipeline at explicit `(dst_w, dst_h)`.
     pub fn process_preview_exact(
         &mut self,
@@ -3286,6 +3406,7 @@ impl Drop for VulkanPreviewIsp {
             self.device.destroy_fence(self.fence, None);
             self.device.destroy_command_pool(self.command_pool, None);
             self.device.destroy_pipeline(self.tap_pipeline, None);
+            self.device.destroy_pipeline(self.still_pipeline, None);
             self.device.destroy_pipeline(self.nv12_pipeline, None);
             self.device
                 .destroy_pipeline(self.video_preview_pipeline, None);

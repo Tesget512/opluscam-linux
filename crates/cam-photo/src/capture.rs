@@ -1853,12 +1853,37 @@ fn build_square_thumb_rgba(rgb: &[u8], w: usize, h: usize, side: u32) -> (u32, u
     (s as u32, s as u32, out)
 }
 
+/// Computes upright aspect-cropped still-photo output dimensions `(out_w, out_h)`
+/// matching `StillCapturePipeline::execute` so GPU and CPU still paths align pixel-for-pixel.
+pub fn compute_still_output_dims(
+    src_w: u32,
+    src_h: u32,
+    rotation_cw: u32,
+    aspect: AspectRatio,
+) -> (u32, u32) {
+    let rot = rotation_cw % 360;
+    let (up_w, up_h) = if rot == 90 || rot == 270 {
+        (src_h as usize, src_w as usize)
+    } else {
+        (src_w as usize, src_h as usize)
+    };
+    let target_r = aspect.portrait_ratio();
+    let src_r = up_w as f32 / up_h.max(1) as f32;
+    let (out_w, out_h) = if target_r > src_r {
+        (up_w & !1, ((up_w as f32 / target_r).round() as usize) & !1)
+    } else {
+        (((up_h as f32 * target_r).round() as usize) & !1, up_h & !1)
+    };
+    (out_w.max(2) as u32, out_h.max(2) as u32)
+}
+
 #[cfg(unix)]
 mod turbojpeg_dyn {
     use std::ffi::{c_int, c_uchar, c_ulong, c_void};
     use std::sync::OnceLock;
 
     const TJPF_RGB: c_int = 0;
+    const TJPF_RGBX: c_int = 2;
     const TJSAMP_420: c_int = 2;
     const TJFLAG_FASTDCT: c_int = 2048;
 
@@ -1925,7 +1950,14 @@ mod turbojpeg_dyn {
         .as_ref()
     }
 
-    pub fn try_encode_rgb8(rgb: &[u8], width: u32, height: u32, quality: u8) -> Option<Vec<u8>> {
+    pub fn try_encode(
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+        bytes_per_pixel: u32,
+        pixel_format: c_int,
+        quality: u8,
+    ) -> Option<Vec<u8>> {
         let api = load_api()?;
         unsafe {
             let handle = (api.init_compress)();
@@ -1936,11 +1968,11 @@ mod turbojpeg_dyn {
             let mut jpeg_size: c_ulong = 0;
             let rc = (api.compress2)(
                 handle,
-                rgb.as_ptr(),
+                pixels.as_ptr(),
                 width as c_int,
-                (width * 3) as c_int,
+                (width * bytes_per_pixel) as c_int,
                 height as c_int,
-                TJPF_RGB,
+                pixel_format,
                 &mut jpeg_buf,
                 &mut jpeg_size,
                 TJSAMP_420,
@@ -1958,6 +1990,14 @@ mod turbojpeg_dyn {
             (api.destroy)(handle);
             out
         }
+    }
+
+    pub fn try_encode_rgb8(rgb: &[u8], width: u32, height: u32, quality: u8) -> Option<Vec<u8>> {
+        try_encode(rgb, width, height, 3, TJPF_RGB, quality)
+    }
+
+    pub fn try_encode_rgba8(rgba: &[u8], width: u32, height: u32, quality: u8) -> Option<Vec<u8>> {
+        try_encode(rgba, width, height, 4, TJPF_RGBX, quality)
     }
 }
 
@@ -2000,6 +2040,11 @@ pub fn encode_rgba8_to_jpeg(
         return Err(PhotoError::Jpeg(
             "RGBA8 buffer smaller than dimensions".into(),
         ));
+    }
+    #[cfg(unix)]
+    if let Some(fast) = turbojpeg_dyn::try_encode_rgba8(&rgba8[..expected], width, height, quality)
+    {
+        return Ok(fast);
     }
     let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
     for px in rgba8[..expected].as_chunks::<4>().0 {
