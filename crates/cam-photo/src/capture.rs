@@ -2132,7 +2132,14 @@ pub fn inject_basic_exif(
     exposure_us: u64,
     iso: u32,
 ) -> Vec<u8> {
-    inject_full_exif(jpeg, device_name, cam, exposure_us, iso, &ExifExtra::default())
+    inject_full_exif(
+        jpeg,
+        device_name,
+        cam,
+        exposure_us,
+        iso,
+        &ExifExtra::default(),
+    )
 }
 
 /// Inserts a complete RMX3301-aligned APP1 EXIF 2.32 segment (`Make`, `Model`,

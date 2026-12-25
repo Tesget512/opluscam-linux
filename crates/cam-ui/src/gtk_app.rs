@@ -982,7 +982,8 @@ impl CameraRuntime {
         let (wb, ccm) = if let Some(k) = self.state.pro.wb_kelvin {
             (
                 self.awb.gains_for_kelvin(k),
-                self.awb.ccm_for_kelvin_with_gain(k, is_video_pipe, eff_gain),
+                self.awb
+                    .ccm_for_kelvin_with_gain(k, is_video_pipe, eff_gain),
             )
         } else {
             (self.awb.gains, self.awb.ccm)
