@@ -1158,7 +1158,7 @@ fn rgba_quality_metrics(rgba: &[u8]) -> (f64, f64, f64, f64) {
     let mut clipped = 0u64;
     let mut black = 0u64;
     let mut count = 0u64;
-    for px in rgba.chunks_exact(4).step_by(4) {
+    for px in rgba.as_chunks::<4>().0.iter().step_by(4) {
         let r = px[0] as f64;
         let g = px[1] as f64;
         let b = px[2] as f64;
