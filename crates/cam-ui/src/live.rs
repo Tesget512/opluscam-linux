@@ -731,8 +731,7 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
             }
             if burst.len() >= 2 && isp.is_vulkan() {
                 let t_bhdr = Instant::now();
-                if let Some(rgba8) =
-                    isp.process_burst_hdr_gpu(&burst, 0, &still_cfg, gw, gh, 0.52)
+                if let Some(rgba8) = isp.process_burst_hdr_gpu(&burst, 0, &still_cfg, gw, gh, 0.52)
                 {
                     let gpu_ms = t_bhdr.elapsed().as_secs_f64() * 1000.0;
                     let t_enc = Instant::now();
@@ -752,7 +751,8 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
                         );
                         let enc_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
                         let total_ms = t_bhdr.elapsed().as_secs_f64() * 1000.0;
-                        let hdr_path = out_dir.join(format!("{}_gpu_hdr{}f.jpg", cam.id, burst.len()));
+                        let hdr_path =
+                            out_dir.join(format!("{}_gpu_hdr{}f.jpg", cam.id, burst.len()));
                         let _ = fs::write(&hdr_path, &jpg);
                         println!(
                             "  GPU Multi-Frame HDR+ JPEG ({}f): {} ({}x{}, {} B, gpu={:.1}ms enc={:.1}ms total={:.1}ms)",

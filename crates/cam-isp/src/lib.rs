@@ -1,10 +1,10 @@
 //! Dual-pass GPU-ISP (Vulkan 1.1+ Compute via WGSL/`naga`/`ash`) and bit-accurate
 //! CPU reference ISP fallback for `com.opluscam.linux`.
 
-pub mod cpu;
-pub mod shaders;
 #[cfg(feature = "vulkan")]
 pub mod burst_gpu;
+pub mod cpu;
+pub mod shaders;
 #[cfg(feature = "vulkan")]
 pub mod vulkan;
 

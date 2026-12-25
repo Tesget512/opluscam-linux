@@ -18,9 +18,7 @@ use crate::shaders::{
     compile_wgsl_to_spirv, BURST_ALIGN_WGSL, BURST_MERGE_WGSL, BURST_PYRAMID_WGSL,
     HDR_DEMOSAIC_RGB_WGSL, HDR_TONE_FINISH_WGSL,
 };
-use crate::vulkan::{
-    build_uniforms, preview_dispatch_groups, MappedGpuBuffer, PreviewUniformsGpu,
-};
+use crate::vulkan::{build_uniforms, preview_dispatch_groups, MappedGpuBuffer, PreviewUniformsGpu};
 use crate::{IspConfig, IspError};
 use ash::vk;
 use cam_core::{BayerOrder, RawFrame};
@@ -261,12 +259,8 @@ impl GpuBurstHdrEngine {
             UNIFORM_SLOT_STRIDE * UNIFORM_SLOT_COUNT as u64,
             vk::BufferUsageFlags::UNIFORM_BUFFER,
         )?;
-        let dummy_buf = MappedGpuBuffer::create(
-            device,
-            mem_props,
-            64,
-            vk::BufferUsageFlags::STORAGE_BUFFER,
-        )?;
+        let dummy_buf =
+            MappedGpuBuffer::create(device, mem_props, 64, vk::BufferUsageFlags::STORAGE_BUFFER)?;
 
         Ok(Self {
             dsl_4,
@@ -312,7 +306,10 @@ impl GpuBurstHdrEngine {
         debug_assert!(slot < UNIFORM_SLOT_COUNT);
         debug_assert!(std::mem::size_of::<T>() <= UNIFORM_SLOT_STRIDE as usize);
         unsafe {
-            let dst = self.uniform_ring.ptr.add(slot * UNIFORM_SLOT_STRIDE as usize);
+            let dst = self
+                .uniform_ring
+                .ptr
+                .add(slot * UNIFORM_SLOT_STRIDE as usize);
             std::ptr::copy_nonoverlapping(
                 (val as *const T).cast::<u8>(),
                 dst,
@@ -570,7 +567,9 @@ impl GpuBurstHdrEngine {
         hdr_strength: f32,
     ) -> Result<Vec<u8>, IspError> {
         if frames.is_empty() {
-            return Err(IspError::VulkanUnavailable("empty burst frame slice".into()));
+            return Err(IspError::VulkanUnavailable(
+                "empty burst frame slice".into(),
+            ));
         }
         let ref_idx = ref_index.min(frames.len() - 1);
         let ref_frame = &frames[ref_idx];
@@ -589,7 +588,12 @@ impl GpuBurstHdrEngine {
         let tile_count = (tiles_x as u64) * (tiles_y as u64);
 
         let mk_ssbo = |bytes: u64| {
-            MappedGpuBuffer::create(device, mem_props, bytes, vk::BufferUsageFlags::STORAGE_BUFFER)
+            MappedGpuBuffer::create(
+                device,
+                mem_props,
+                bytes,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+            )
         };
 
         // Transient GPU workspace (destroyed cleanly before returning -> 0 idle VRAM).

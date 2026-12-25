@@ -56,8 +56,8 @@ mod tests {
             compile_wgsl_to_spirv(BURST_MERGE_WGSL).expect("burst_merge WGSL must compile");
         let spv_hdm = compile_wgsl_to_spirv(HDR_DEMOSAIC_RGB_WGSL)
             .expect("hdr_demosaic_rgb WGSL must compile");
-        let spv_htone = compile_wgsl_to_spirv(HDR_TONE_FINISH_WGSL)
-            .expect("hdr_tone_finish WGSL must compile");
+        let spv_htone =
+            compile_wgsl_to_spirv(HDR_TONE_FINISH_WGSL).expect("hdr_tone_finish WGSL must compile");
         assert_eq!(spv1[0], 0x0723_0203); // SPIR-V magic
         assert_eq!(spv2[0], 0x0723_0203);
         assert_eq!(spv_fast[0], 0x0723_0203);
