@@ -33,6 +33,15 @@ fn main() -> ExitCode {
 
     #[cfg(feature = "gtk-ui")]
     {
+        if args.iter().any(|a| a == "--verify-preview") {
+            return match cam_ui::gtk_app::run_verify_preview(profile) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("{APPLICATION_ID}: verify-preview failed: {e}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         if let Some(pos) = args.iter().position(|a| a == "--ui-snapshot") {
             let out_dir = args
                 .get(pos + 1)

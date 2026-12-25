@@ -1122,9 +1122,14 @@ impl VulkanPreviewIsp {
         }
         self.release_preview_dmabuf_pool();
 
-        let slot_count = 3usize;
+        let slot_count = 4usize;
         let stride_bytes = align_up(width * 4, 256);
-        let alloc_bytes = ((stride_bytes as u64) * (height as u64)).max(4096);
+        // Pad height to 32 rows and round total size up to 4 KiB page boundary so
+        // Adreno/Turnip linear VkImage import requirements never exceed the exported
+        // DMA-BUF allocation on any aspect ratio (4:3, 16:9, 1:1, 21:9, Full).
+        let alloc_height = align_up(height, 32);
+        let raw_bytes = (stride_bytes as u64) * (alloc_height as u64);
+        let alloc_bytes = ((raw_bytes + 4095) & !4095).max(4096);
 
         let pool_sizes = [
             vk::DescriptorPoolSize {
@@ -1591,6 +1596,27 @@ impl VulkanPreviewIsp {
                 );
             }
         }
+    }
+
+    #[cfg(unix)]
+    unsafe fn cmd_flush_exported_dmabuf(&self, buffer: vk::Buffer) {
+        let barrier = [vk::BufferMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::MEMORY_READ)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .buffer(buffer)
+            .offset(0)
+            .size(vk::WHOLE_SIZE)];
+        self.device.cmd_pipeline_barrier(
+            self.command_buffer,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::DependencyFlags::empty(),
+            &[],
+            &barrier,
+            &[],
+        );
     }
 
     #[cfg(not(unix))]
@@ -2666,6 +2692,7 @@ impl VulkanPreviewIsp {
             );
             let (gx, gy) = preview_dispatch_groups(pw, ph, preview_cfg.rotation_cw);
             self.device.cmd_dispatch(self.command_buffer, gx, gy, 1);
+            self.cmd_flush_exported_dmabuf(v_buf);
 
             self.device
                 .end_command_buffer(self.command_buffer)
@@ -2724,7 +2751,7 @@ impl VulkanPreviewIsp {
             self.update_descriptors(self.bound_preview_video_lut);
         }
 
-        let (stride_bytes, desc_set, cloned_fd) = {
+        let (stride_bytes, slot_buf, desc_set, cloned_fd) = {
             let pool = self.preview_dmabuf_pool.as_mut().ok_or_else(|| {
                 IspError::VulkanUnavailable("preview DMA-BUF pool not initialized".into())
             })?;
@@ -2735,7 +2762,7 @@ impl VulkanPreviewIsp {
                 .fd
                 .try_clone()
                 .map_err(|e| IspError::VulkanUnavailable(format!("dup preview dmabuf fd: {e}")))?;
-            (pool.stride_bytes, slot.desc_set, fd)
+            (pool.stride_bytes, slot.buffer, slot.desc_set, fd)
         };
 
         let mut uniforms = build_uniforms(raw, cfg, dst_w, dst_h);
@@ -2794,6 +2821,7 @@ impl VulkanPreviewIsp {
                 &[],
             );
             self.device.cmd_dispatch(self.command_buffer, gx, gy, 1);
+            self.cmd_flush_exported_dmabuf(slot_buf);
             self.device
                 .end_command_buffer(self.command_buffer)
                 .map_err(|e| IspError::VulkanUnavailable(format!("end_command_buffer: {e}")))?;
@@ -2997,6 +3025,8 @@ impl VulkanPreviewIsp {
             );
             let (gx, gy) = preview_dispatch_groups(pw, ph, preview_cfg.rotation_cw);
             self.device.cmd_dispatch(self.command_buffer, gx, gy, 1);
+            self.cmd_flush_exported_dmabuf(p_buf);
+            self.cmd_flush_exported_dmabuf(v_buf);
 
             self.device
                 .end_command_buffer(self.command_buffer)
@@ -3046,7 +3076,7 @@ impl VulkanPreviewIsp {
         if dirty {
             self.update_descriptors(self.bound_preview_video_lut);
         }
-        let (nw, nh, stride_bytes, aligned_height, total_bytes, slot_desc_set) = {
+        let (nw, nh, stride_bytes, aligned_height, total_bytes, slot_buf, slot_desc_set) = {
             let pool = self.dmabuf_pool.as_ref().ok_or_else(|| {
                 IspError::VulkanUnavailable("NV12 DMA-BUF pool not initialized".into())
             })?;
@@ -3059,6 +3089,7 @@ impl VulkanPreviewIsp {
                 pool.stride_bytes,
                 pool.aligned_height,
                 pool.total_bytes,
+                slot.buffer,
                 slot.desc_set,
             )
         };
@@ -3108,6 +3139,7 @@ impl VulkanPreviewIsp {
                 tiles_y.div_ceil(8),
                 1,
             );
+            self.cmd_flush_exported_dmabuf(slot_buf);
             self.device
                 .end_command_buffer(self.command_buffer)
                 .map_err(|e| IspError::VulkanUnavailable(format!("end_command_buffer: {e}")))?;

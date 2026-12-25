@@ -82,39 +82,11 @@ pub fn build_viewfinder_texture(
     .upcast()
 }
 
-fn try_build_viewfinder_texture(
-    transport: &mut ViewfinderTransport,
-    dmabuf: Option<&DmabufFrameDesc>,
-    rgba8_fallback: &[u8],
-    width: u32,
-    height: u32,
-) -> Option<gdk::Texture> {
-    if let (ViewfinderTransport::DmabufZeroCopy { .. }, Some(desc)) = (*transport, dmabuf) {
-        let builder = gdk::DmabufTextureBuilder::new();
-        builder.set_display(&gdk::Display::default().expect("Wayland/X11 display must exist"));
-        builder.set_width(desc.width);
-        builder.set_height(desc.height);
-        builder.set_fourcc(desc.drm_fourcc);
-        builder.set_modifier(desc.drm_modifier);
-        builder.set_n_planes(1);
-        builder.set_fd(0, desc.fd);
-        builder.set_stride(0, desc.stride);
-        builder.set_offset(0, desc.offset);
-        match unsafe { builder.build() } {
-            Ok(tex) => return Some(tex),
-            Err(e) => {
-                eprintln!(
-                    "opluscam: GdkDmabufTextureBuilder failed ({e}), falling back to CPU texture"
-                );
-                transport.fallback_to_cpu();
-            }
-        }
-    }
-
-    if rgba8_fallback.len() < (width as usize) * (height as usize) * 4 {
+fn build_cpu_memory_texture(rgba8: &[u8], width: u32, height: u32) -> Option<gdk::Texture> {
+    if rgba8.len() < (width as usize) * (height as usize) * 4 {
         return None;
     }
-    let bytes = glib::Bytes::from(rgba8_fallback);
+    let bytes = glib::Bytes::from(rgba8);
     Some(
         gdk::MemoryTexture::new(
             width as i32,
@@ -125,6 +97,84 @@ fn try_build_viewfinder_texture(
         )
         .upcast(),
     )
+}
+
+#[cfg(unix)]
+fn build_dmabuf_texture_from_owned_fd(
+    transport: &mut ViewfinderTransport,
+    desc: &DmabufFrameDesc,
+    owned_fd: std::os::fd::OwnedFd,
+) -> Option<gdk::Texture> {
+    use std::os::fd::AsRawFd;
+
+    let display = gdk::Display::default()?;
+    let builder = gdk::DmabufTextureBuilder::new();
+    builder.set_display(&display);
+    builder.set_width(desc.width);
+    builder.set_height(desc.height);
+    builder.set_fourcc(desc.drm_fourcc);
+    builder.set_modifier(desc.drm_modifier);
+    builder.set_n_planes(1);
+    builder.set_fd(0, owned_fd.as_raw_fd());
+    builder.set_stride(0, desc.stride);
+    builder.set_offset(0, desc.offset);
+    // CRITICAL: GTK4 `gdk_dmabuf_texture_builder_build()` does NOT dup() plane fds.
+    // The caller must keep the DMA-BUF fd open for the ENTIRE lifetime of the returned
+    // `GdkTexture` (until GSK Vulkan / Wayland finishes sampling it), closing it only
+    // when GTK invokes the release callback on texture finalization.
+    match unsafe { builder.build_with_release_func(move || drop(owned_fd)) } {
+        Ok(tex) => Some(tex),
+        Err(e) => {
+            eprintln!("opluscam: GdkDmabufTextureBuilder failed ({e}), falling back to CPU texture");
+            transport.fallback_to_cpu();
+            None
+        }
+    }
+}
+
+fn try_build_viewfinder_texture(
+    transport: &mut ViewfinderTransport,
+    dmabuf: Option<&DmabufFrameDesc>,
+    rgba8_fallback: &[u8],
+    width: u32,
+    height: u32,
+) -> Option<gdk::Texture> {
+    #[cfg(unix)]
+    if let (ViewfinderTransport::DmabufZeroCopy { .. }, Some(desc)) = (*transport, dmabuf) {
+        use std::os::fd::BorrowedFd;
+        match unsafe { BorrowedFd::borrow_raw(desc.fd) }.try_clone_to_owned() {
+            Ok(owned_fd) => {
+                if let Some(tex) = build_dmabuf_texture_from_owned_fd(transport, desc, owned_fd) {
+                    return Some(tex);
+                }
+            }
+            Err(e) => {
+                eprintln!("opluscam: dup dmabuf fd failed ({e}), falling back to CPU texture");
+                transport.fallback_to_cpu();
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (transport, dmabuf);
+
+    build_cpu_memory_texture(rgba8_fallback, width, height)
+}
+
+#[cfg(unix)]
+fn try_build_viewfinder_texture_owned(
+    transport: &mut ViewfinderTransport,
+    dmabuf: Option<OwnedDmabufFrame>,
+    rgba8_fallback: &[u8],
+    width: u32,
+    height: u32,
+) -> Option<gdk::Texture> {
+    if let (ViewfinderTransport::DmabufZeroCopy { .. }, Some(owned)) = (*transport, dmabuf) {
+        let desc = owned.as_desc();
+        if let Some(tex) = build_dmabuf_texture_from_owned_fd(transport, &desc, owned.fd) {
+            return Some(tex);
+        }
+    }
+    build_cpu_memory_texture(rgba8_fallback, width, height)
 }
 
 // ============================================================================
@@ -1960,6 +2010,195 @@ pub fn run_gtk_application(profile: DeviceProfile) -> glib::ExitCode {
 
 pub fn run_ui_snapshot_audit(profile: DeviceProfile, out_dir: PathBuf) -> glib::ExitCode {
     run_app_internal(profile, Some(out_dir))
+}
+
+/// Live hardware zero-copy viewfinder verification (`--verify-preview`):
+/// exercises the exact GUI `ZC+RAW` path (`V4L2 EXPBUF` -> Vulkan GPU-ISP ->
+/// `GdkDmabufTextureBuilder::build_with_release_func` -> `GdkTexture::download`
+/// via GDK's Vulkan DMA-BUF importer) on both Photo 4:3 (`1080x1440`) and
+/// Video 16:9 (`1080x1920`) without opening a window or waking the OLED screen.
+#[cfg(all(unix, feature = "vulkan"))]
+pub fn run_verify_preview(profile: DeviceProfile) -> Result<(), String> {
+    gtk4::init().map_err(|e| format!("gtk4::init failed: {e}"))?;
+    let display = gdk::Display::default()
+        .ok_or_else(|| "no Wayland/X11 GdkDisplay available".to_string())?;
+    println!(
+        "=== OplusCam Live Zero-Copy Viewfinder Verification (display={}) ===",
+        display.name()
+    );
+
+    let mut isp = PreviewIspEngine::auto();
+    println!(
+        "ISP Engine: {} | preview_dmabuf={}",
+        isp.backend_label(),
+        isp.supports_preview_dmabuf()
+    );
+    if !isp.supports_preview_dmabuf() {
+        return Err("Vulkan preview DMA-BUF export is unavailable".into());
+    }
+
+    let mut backend = V4l2McBackend::new(profile.clone());
+    let cam = profile
+        .camera_by_role(CameraRole::RearMain)
+        .ok_or_else(|| "RearMain camera missing from profile".to_string())?
+        .clone();
+    backend
+        .select_camera(CameraRole::RearMain)
+        .map_err(|e| format!("select_camera: {e}"))?;
+    let cal =
+        SensorCalibration::load_with_eeprom(&cam.sensor_entity, cam.eeprom_sysfs_path.as_deref());
+    isp.upload_calibration_luts(&cal);
+
+    let cases: [(&str, StreamIntent, bool, u32, u32); 2] = [
+        ("photo_4x3", StreamIntent::Photo, false, 1080, 1440),
+        (
+            "video_16x9",
+            StreamIntent::Video {
+                target_width: 1920,
+                target_height: 1080,
+                target_fps: 60,
+            },
+            true,
+            1080,
+            1920,
+        ),
+    ];
+
+    for (label, intent, is_video, pw, ph) in cases {
+        isp.release_imported_raw_buffers();
+        let _ = backend.stop_stream();
+        let fmt = backend
+            .start_stream_for_intent(intent)
+            .map_err(|e| format!("{label}: start_stream_for_intent: {e}"))?;
+        let mut ae = AeState::new(cam.max_analogue_gain_for_intent(intent));
+        ae.configure_pipeline(is_video, fmt.fps.max(30));
+        let mut awb = AwbController::new(cal.clone());
+        let _ = backend.apply_controls(&CaptureControls {
+            exposure_us: Some(ae.exposure_us),
+            analogue_gain: Some(ae.analogue_gain),
+            focus_position: None,
+            flash_mode: FlashMode::Off,
+            torch_ratio: 0.0,
+        });
+
+        let mut zsl_buf = Vec::new();
+        let mut last_cfg = IspConfig::default();
+        for i in 0..8 {
+            let raw = if !is_video {
+                isp.capture_raw_into_isp_with_zsl(&mut backend, Some(&mut zsl_buf))
+            } else {
+                isp.capture_raw_into_isp(&mut backend)
+            }
+            .map_err(|e| format!("{label} warmup frame {i}: {e}"))?;
+            let lsc_nodes = awb.calibration.shading_at(awb.shown_ct, ae.digital_gain);
+            let cfg = IspConfig {
+                wb_gains: awb.gains,
+                ccm: awb.ccm,
+                lsc: LensShadingGrid::from_nodes(lsc_nodes),
+                digital_gain: ae.digital_gain,
+                is_video_pipeline: is_video,
+                rotation_cw: cam.upright_rotation_cw(),
+                ..IspConfig::default()
+            };
+            let zc = isp
+                .process_preview_dmabuf(&raw, &cfg, pw, ph)
+                .map_err(|e| format!("{label} warmup dmabuf {i}: {e}"))?;
+            ae.update(&zc.stats, 0.0);
+            awb.update(&zc.stats, is_video);
+            let _ = backend.apply_controls(&CaptureControls {
+                exposure_us: Some(ae.exposure_us),
+                analogue_gain: Some(ae.analogue_gain),
+                focus_position: None,
+                flash_mode: FlashMode::Off,
+                torch_ratio: 0.0,
+            });
+            last_cfg = cfg;
+        }
+
+        // Capture one final live frame and verify GdkDmabufTexture download via GDK.
+        let raw = if !is_video {
+            isp.capture_raw_into_isp_with_zsl(&mut backend, Some(&mut zsl_buf))
+        } else {
+            isp.capture_raw_into_isp(&mut backend)
+        }
+        .map_err(|e| format!("{label} final capture: {e}"))?;
+
+        let zc = isp
+            .process_preview_dmabuf(&raw, &last_cfg, pw, ph)
+            .map_err(|e| format!("{label} process_preview_dmabuf: {e}"))?;
+
+        let mut transport = ViewfinderTransport::DmabufZeroCopy {
+            modifier: DRM_FORMAT_MOD_LINEAR,
+        };
+        let tex = try_build_viewfinder_texture_owned(
+            &mut transport,
+            Some(OwnedDmabufFrame {
+                fd: zc.fd,
+                width: zc.width,
+                height: zc.height,
+                stride: zc.stride_bytes,
+            }),
+            &[],
+            zc.width,
+            zc.height,
+        )
+        .ok_or_else(|| format!("{label}: GdkDmabufTextureBuilder returned None"))?;
+
+        if !matches!(transport, ViewfinderTransport::DmabufZeroCopy { .. }) {
+            return Err(format!("{label}: transport downgraded to {transport:?}"));
+        }
+        let row_stride = (zc.width as usize) * 4;
+        let mut downloaded = vec![0u8; row_stride * (zc.height as usize)];
+        tex.download(&mut downloaded, row_stride);
+
+        let mut sum_rgb: u64 = 0;
+        let mut max_rgb: u8 = 0;
+        let mut min_alpha: u8 = 255;
+        let mut non_black: usize = 0;
+        for px in downloaded.chunks_exact(4) {
+            let m = px[0].max(px[1]).max(px[2]);
+            sum_rgb += px[0] as u64 + px[1] as u64 + px[2] as u64;
+            if m > max_rgb {
+                max_rgb = m;
+            }
+            if m > 0 {
+                non_black += 1;
+            }
+            if px[3] < min_alpha {
+                min_alpha = px[3];
+            }
+        }
+        let total_px = (zc.width as usize) * (zc.height as usize);
+        let mean_rgb = sum_rgb as f64 / (total_px as f64 * 3.0);
+        println!(
+            "  [{label}] {}x{} stride={} raw_dmabuf={} | stats_luma={:.4} | GdkDmabufTexture mean_rgb={:.2} max_rgb={} min_a={} non_black={}/{}",
+            zc.width,
+            zc.height,
+            zc.stride_bytes,
+            isp.is_raw_dmabuf_active(),
+            zc.stats.mean_luma,
+            mean_rgb,
+            max_rgb,
+            min_alpha,
+            non_black,
+            total_px
+        );
+        drop(tex);
+        if max_rgb == 0 || non_black == 0 {
+            return Err(format!("{label}: GdkDmabufTexture downloaded all-black pixels!"));
+        }
+    }
+
+    isp.release_preview_dmabuf_pool();
+    isp.release_imported_raw_buffers();
+    let _ = backend.stop_stream();
+    println!("=== Live Zero-Copy Viewfinder Verification PASSED ===");
+    Ok(())
+}
+
+#[cfg(not(all(unix, feature = "vulkan")))]
+pub fn run_verify_preview(_profile: DeviceProfile) -> Result<(), String> {
+    Err("verify-preview requires unix + vulkan features".into())
 }
 
 fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> glib::ExitCode {
@@ -4146,20 +4385,25 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
                 }
 
                 let frame_opt = latest_frame.lock().ok().and_then(|mut g| g.take());
-                if let Some(frame) = frame_opt {
-                    #[cfg(unix)]
-                    let dmabuf_desc = frame.dmabuf.as_ref().map(OwnedDmabufFrame::as_desc);
-                    #[cfg(not(unix))]
-                    let dmabuf_desc: Option<DmabufFrameDesc> = None;
-
+                if let Some(mut frame) = frame_opt {
                     let mut tr = transport.borrow_mut();
-                    if let Some(tex) = try_build_viewfinder_texture(
+                    #[cfg(unix)]
+                    let tex_opt = try_build_viewfinder_texture_owned(
                         &mut tr,
-                        dmabuf_desc.as_ref(),
+                        frame.dmabuf.take(),
                         &frame.rgba8,
                         frame.width,
                         frame.height,
-                    ) {
+                    );
+                    #[cfg(not(unix))]
+                    let tex_opt = try_build_viewfinder_texture(
+                        &mut tr,
+                        None,
+                        &frame.rgba8,
+                        frame.width,
+                        frame.height,
+                    );
+                    if let Some(tex) = tex_opt {
                         pic.set_paintable(Some(&tex));
                     }
                     if *tr == ViewfinderTransport::CpuMemoryTexture {
