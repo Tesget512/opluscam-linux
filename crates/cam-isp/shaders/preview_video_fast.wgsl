@@ -1,18 +1,18 @@
 // Ultra-fast 2x2-Block-Deduplicated RAW10 -> RGBA8 Video Viewfinder compute shader
 // targeting Qualcomm Adreno 730 (Turnip) for locked 60fps unrecording 1080x1920 / 21:9
-// idle video preview (<5.5 ms on Adreno 730 vs 17.7-23.2 ms per-pixel preview_fast).
+// idle video preview (0 B LDS, 0 workgroupBarrier() -> maximum Turnip wave occupancy!).
 //
 // Key Adreno 730 optimizations:
 //   1. 1 thread per 2x2 output block (4x fewer RAW10 fetches, 4x fewer LSC/AWB/CCM/LUT
-//      evaluations), reconstructing crisp 4-pixel luma from workgroup-shared neighbor
-//      gradients + zipper-free diagonal Green-pair micro-detail.
-//   2. Workgroup-preloaded `smem_tone[481]` (packed 1921-entry BT.709 tone LUT in zero-latency
-//      on-chip SRAM, 2 coalesced loads/thread).
-//   3. Coalesced landscape-oriented workgroup dispatch + padded 4x(16x17) shared-memory
-//      transpose for 90/270-degree portrait rotation (100% coalesced RAW10 reads AND
-//      100% coalesced RGBA8 writeback!).
-//   4. Fast rational Movie-HDR shadow lift (zero SFU `exp()` calls) + workgroup-reduced
-//      3A/AWB/CAF stats (~4-16x fewer global atomics).
+//      evaluations), reconstructing crisp 4-pixel luma via zipper-free diagonal Green-pair
+//      micro-detail (zero extra RAW10 reads!).
+//   2. `@workgroup_size(8, 8, 1)` = 64 threads = 1 exact Adreno 730 wavefront:
+//      on 90/270-degree portrait rotation, `lid.x` (8 threads) reads contiguous landscape
+//      RAW10 scanlines AND `lid.y` (8 threads) writes 8x2 = 16 contiguous RGBA8 pixels
+//      (64 bytes = 1 full cache line) per output row — coalesced reads AND writes with
+//      ZERO shared memory (`0 B` LDS) and ZERO barriers!
+//   3. Branchless packed 1921-entry BT.709 tone LUT (1,924 B total, 100% hot in L1/UCHE).
+//   4. Fast rational Movie-HDR shadow lift (zero SFU `exp()` calls) + sparse 3A/AWB/CAF stats.
 
 struct PreviewUniforms {
     src_width: u32,
@@ -68,19 +68,6 @@ const CLIP_RAMP: f32 = 120.0;
 @group(0) @binding(3) var<storage, read_write> out_rgba8: array<u32>;
 @group(0) @binding(4) var<storage, read_write> stats: PreviewStats;
 @group(0) @binding(5) var<storage, read> tone_lut: array<u32>;
-
-var<workgroup> smem_tone: array<u32, 481>;
-var<workgroup> tile_luma: array<f32, 256>;
-// 4 padded 16x17 banks for bank-conflict-free 2x2-block transposed RGBA8 writeback.
-var<workgroup> tile_out: array<u32, 1088>;
-var<workgroup> wg_sum_r: atomic<u32>;
-var<workgroup> wg_sum_g: atomic<u32>;
-var<workgroup> wg_sum_b: atomic<u32>;
-var<workgroup> wg_sum_luma: atomic<u32>;
-var<workgroup> wg_cnt: atomic<u32>;
-var<workgroup> wg_clip: atomic<u32>;
-var<workgroup> wg_sharp: atomic<u32>;
-var<workgroup> wg_sluma: atomic<u32>;
 
 fn read_u8(byte_offset: u32) -> u32 {
     let word = raw_bytes[byte_offset >> 2u];
@@ -183,15 +170,10 @@ fn lift_rgb(v: vec3<f32>, digital: f32) -> vec3<f32> {
 }
 
 fn tone_lookup_f(v: f32) -> f32 {
-    if !(v > 0.0) {
-        return f32(smem_tone[0u] & 0xffu) * (1.0 / 255.0);
-    }
-    let bits = bitcast<u32>(min(v, TONE_RANGE));
-    if (bits <= TONE_BIT_BASE) {
-        return f32(smem_tone[0u] & 0xffu) * (1.0 / 255.0);
-    }
-    let idx = min((bits - TONE_BIT_BASE) >> TONE_BIT_SHIFT, 1920u);
-    let w = smem_tone[idx >> 2u];
+    let vc = clamp(v, 0.0, TONE_RANGE);
+    let bits = bitcast<u32>(vc);
+    let idx = select(0u, min((bits - TONE_BIT_BASE) >> TONE_BIT_SHIFT, 1920u), bits > TONE_BIT_BASE);
+    let w = tone_lut[idx >> 2u];
     return f32((w >> ((idx & 3u) * 8u)) & 0xffu) * (1.0 / 255.0);
 }
 
@@ -237,388 +219,274 @@ fn pack_rgba_u32(rgb: vec3<f32>) -> u32 {
     return r8 | (g8 << 8u) | (b8 << 16u) | (255u << 24u);
 }
 
-@compute @workgroup_size(16, 16, 1)
+@compute @workgroup_size(8, 8, 1)
 fn main(
     @builtin(workgroup_id) wg_id: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
-    let lidx = lid.y * 16u + lid.x;
-    if (lidx == 0u) {
-        atomicStore(&wg_sum_r, 0u);
-        atomicStore(&wg_sum_g, 0u);
-        atomicStore(&wg_sum_b, 0u);
-        atomicStore(&wg_sum_luma, 0u);
-        atomicStore(&wg_cnt, 0u);
-        atomicStore(&wg_clip, 0u);
-        atomicStore(&wg_sharp, 0u);
-        atomicStore(&wg_sluma, 0u);
-    }
-    // Preload packed 1921-entry BT.709 tone LUT (481 u32 words) into zero-latency SRAM.
-    smem_tone[lidx] = tone_lut[lidx];
-    if (lidx < 225u) {
-        smem_tone[lidx + 256u] = tone_lut[lidx + 256u];
-    }
-    workgroupBarrier();
-
-    // Coalesced 2x2-block dispatch: when rotated 90/270 deg, swap X/Y so `lid.x` sweeps
-    // horizontally along landscape sensor scanlines (100% coalesced RAW10 reads!).
+    // Coalesced 2x2-block dispatch (0 B LDS, 0 barriers):
+    // When rotated 90/270 deg, swap X/Y so `lid.x` (8 threads) sweeps horizontally along
+    // landscape RAW10 scanlines AND `lid.y` (8 threads) writes 16 contiguous RGBA8 pixels
+    // (64-byte full cache line) along each portrait output row inside the same 64-thread wave!
     let is_rot90 = params.rotation_cw == 90u || params.rotation_cw == 270u;
-    let bx = select(wg_id.x * 16u + lid.x, wg_id.y * 16u + lid.y, is_rot90);
-    let by = select(wg_id.y * 16u + lid.y, wg_id.x * 16u + lid.x, is_rot90);
+    let bx = select(wg_id.x * 8u + lid.x, wg_id.y * 8u + lid.y, is_rot90);
+    let by = select(wg_id.y * 8u + lid.y, wg_id.x * 8u + lid.x, is_rot90);
     let px0 = bx << 1u;
     let py0 = by << 1u;
-    let valid = px0 < params.dst_width && py0 < params.dst_height;
+    if (px0 >= params.dst_width || py0 >= params.dst_height) {
+        return;
+    }
 
-    var out_rgb = vec3<f32>(0.0);
-    var blk_luma = 0.0;
-    var dg_detail = 0.0;
-    var in_bounds = false;
+    let du_orig = (f32(px0) + 1.0) / f32(params.dst_width);
+    let dv_orig = (f32(py0) + 1.0) / f32(params.dst_height);
 
-    if (valid) {
-        let du_orig = (f32(px0) + 1.0) / f32(params.dst_width);
-        let dv_orig = (f32(py0) + 1.0) / f32(params.dst_height);
+    var up_w = f32(params.src_width);
+    var up_h = f32(params.src_height);
+    if (is_rot90) {
+        up_w = f32(params.src_height);
+        up_h = f32(params.src_width);
+    }
+    let src_aspect = up_w / max(up_h, 1.0);
+    let dst_aspect = f32(params.dst_width) / max(f32(params.dst_height), 1.0);
+    var crop_x = 1.0;
+    var crop_y = 1.0;
+    if (dst_aspect > src_aspect) {
+        crop_y = src_aspect / dst_aspect;
+    } else {
+        crop_x = dst_aspect / src_aspect;
+    }
 
-        var up_w = f32(params.src_width);
-        var up_h = f32(params.src_height);
-        if (is_rot90) {
-            up_w = f32(params.src_height);
-            up_h = f32(params.src_width);
+    var du = 0.5 + (du_orig - 0.5) * crop_x;
+    let dv = 0.5 + (dv_orig - 0.5) * crop_y;
+    if (params.mirror_x != 0u) {
+        du = 1.0 - du;
+    }
+
+    var su = du;
+    var sv = dv;
+    if (params.rotation_cw == 90u) {
+        su = dv;
+        sv = 1.0 - du;
+    } else if (params.rotation_cw == 180u) {
+        su = 1.0 - du;
+        sv = 1.0 - dv;
+    } else if (params.rotation_cw == 270u) {
+        su = 1.0 - dv;
+        sv = du;
+    }
+
+    let roll = params.tuning_params.w;
+    var su_r = su;
+    var sv_r = sv;
+    if (abs(roll) > 1e-4) {
+        let aspect_s = f32(params.src_width) / max(f32(params.src_height), 1.0);
+        let dx_s = (su - 0.5) * aspect_s;
+        let dy_s = sv - 0.5;
+        let cr = cos(roll);
+        let sr = sin(roll);
+        su_r = (dx_s * cr - dy_s * sr) / aspect_s + 0.5;
+        sv_r = dx_s * sr + dy_s * cr + 0.5;
+    }
+
+    let zoom = max(params.digital_zoom, 1.0);
+    let eis_off = vec2<f32>(params.ccm_row0.w, params.ccm_row1.w);
+    var uv = vec2<f32>((su_r - 0.5) / zoom + 0.5, (sv_r - 0.5) / zoom + 0.5) + eis_off;
+    var fisheye_mask = 1.0;
+
+    if (params.undistort_mode == 1u) {
+        let cal_w = max(params.dist_cal_frect_k1.x, 1.0);
+        let cal_h = max(params.dist_cal_frect_k1.y, 1.0);
+        let f_rect = max(params.dist_cal_frect_k1.z, 100.0);
+        let k1 = params.dist_cal_frect_k1.w;
+        let k2 = params.dist_k2_af_roi.x;
+        let x_rect = ((su_r - 0.5) / zoom) * cal_w;
+        let y_rect = ((sv_r - 0.5) / zoom) * cal_h;
+        let r_rect = length(vec2<f32>(x_rect, y_rect));
+        let theta = atan2(r_rect, f_rect);
+        let t2 = theta * theta;
+        let theta_d = theta * (1.0 + k1 * t2 + k2 * t2 * t2);
+        var scale = 1.0 / f_rect;
+        if (r_rect > 1e-4) {
+            scale = theta_d / r_rect;
         }
-        let src_aspect = up_w / max(up_h, 1.0);
-        let dst_aspect = f32(params.dst_width) / max(f32(params.dst_height), 1.0);
-        var crop_x = 1.0;
-        var crop_y = 1.0;
-        if (dst_aspect > src_aspect) {
-            crop_y = src_aspect / dst_aspect;
+        uv = vec2<f32>(
+            (params.dist_fx_fy_cx_cy.z + x_rect * scale * params.dist_fx_fy_cx_cy.x) / cal_w,
+            (params.dist_fx_fy_cx_cy.w + y_rect * scale * params.dist_fx_fy_cx_cy.y) / cal_h
+        ) + eis_off;
+    } else if (params.undistort_mode == 2u) {
+        let aspect_v = f32(params.dst_height) / max(f32(params.dst_width), 1.0);
+        let radial = length(vec2<f32>(du_orig - 0.5, (dv_orig - 0.5) * aspect_v));
+        let limit = min(0.47, 0.47 * aspect_v);
+        let t = clamp((radial - (limit - 0.012)) / 0.018, 0.0, 1.0);
+        fisheye_mask = 1.0 - t * t * (3.0 - 2.0 * t);
+    }
+
+    let in_bounds = uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0;
+    let uvc = clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0));
+    let sx = u32(uvc.x * f32(max(params.src_width, 1u) - 1u));
+    let sy = u32(uvc.y * f32(max(params.src_height, 1u) - 1u));
+
+    let q0 = sample_bayer_quad_dn(sx, sy);
+    let brightest = max(max(q0.x, q0.y), max(q0.z, q0.w));
+    let white_lvl = max(params.ccm_row2.w, 950.0);
+    let knee = white_lvl - CLIP_RAMP;
+
+    let g1 = max(q0.y - params.black_level, 0.0);
+    let g2 = max(q0.z - params.black_level, 0.0);
+    let dg_raw = (g1 - g2) / max(g1 + g2 + 28.0, 28.0);
+    let dg_detail = clamp(sign(dg_raw) * max(abs(dg_raw) - 0.01, 0.0), -0.14, 0.14);
+
+    let lsc = sample_lsc(uvc.x, uvc.y);
+    var linear_rgb = max(
+        vec3<f32>(q0.x, 0.5 * (q0.y + q0.z), q0.w) - vec3<f32>(params.black_level),
+        vec3<f32>(0.0)
+    ) * params.inv_white_span * lsc;
+    if (!in_bounds) {
+        linear_rgb = vec3<f32>(0.0);
+    }
+
+    // Sparse direct 3A/AWB/CAF stats (~2,040 samples at 1080x1920, zero LDS atomics).
+    let stats_mask = select(3u, 15u, params.dst_width * params.dst_height >= 262144u);
+    let take_sample = (bx & stats_mask) == 0u && (by & stats_mask) == 0u;
+    let digital = max(params.dist_k2_af_roi.w, 1.0);
+    if ((params.flags & 16u) == 0u && take_sample && in_bounds) {
+        let raw_bright_norm = clamp(
+            (brightest - params.black_level) * params.inv_white_span,
+            0.0,
+            1.0
+        );
+        let hbin = min(u32(raw_bright_norm * 255.0), 255u);
+        atomicAdd(&stats.histogram[hbin], 1u);
+
+        let post_rgb = lift_rgb(linear_rgb * params.wb_gains.rgb, digital);
+        let post_luma = clamp(dot(post_rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, TONE_RANGE);
+        atomicAdd(&stats.sum_luma_post, u32(post_luma * 1024.0));
+        atomicAdd(&stats.sum_r, u32(clamp(linear_rgb.r, 0.0, 1.0) * 1024.0));
+        atomicAdd(&stats.sum_g, u32(clamp(linear_rgb.g, 0.0, 1.0) * 1024.0));
+        atomicAdd(&stats.sum_b, u32(clamp(linear_rgb.b, 0.0, 1.0) * 1024.0));
+        atomicAdd(&stats.sample_count, 1u);
+
+        if (brightest >= white_lvl - 20.0) {
+            atomicAdd(&stats.clipped_count, 1u);
         } else {
-            crop_x = dst_aspect / src_aspect;
+            let zx = min(px0 * ZONES_X / max(params.dst_width, 1u), ZONES_X - 1u);
+            let zy = min(py0 * ZONES_Y / max(params.dst_height, 1u), ZONES_Y - 1u);
+            let zbase = (zy * ZONES_X + zx) * 4u;
+            atomicAdd(&stats.zones[zbase + 0u], u32(clamp(linear_rgb.r, 0.0, 1.0) * 16384.0));
+            atomicAdd(&stats.zones[zbase + 1u], u32(clamp(linear_rgb.g, 0.0, 1.0) * 16384.0));
+            atomicAdd(&stats.zones[zbase + 2u], u32(clamp(linear_rgb.b, 0.0, 1.0) * 16384.0));
+            atomicAdd(&stats.zones[zbase + 3u], 1u);
         }
 
-        var du = 0.5 + (du_orig - 0.5) * crop_x;
-        let dv = 0.5 + (dv_orig - 0.5) * crop_y;
-        if (params.mirror_x != 0u) {
-            du = 1.0 - du;
-        }
-
-        var su = du;
-        var sv = dv;
-        if (params.rotation_cw == 90u) {
-            su = dv;
-            sv = 1.0 - du;
-        } else if (params.rotation_cw == 180u) {
-            su = 1.0 - du;
-            sv = 1.0 - dv;
-        } else if (params.rotation_cw == 270u) {
-            su = 1.0 - dv;
-            sv = du;
-        }
-
-        let roll = params.tuning_params.w;
-        var su_r = su;
-        var sv_r = sv;
-        if (abs(roll) > 1e-4) {
-            let aspect_s = f32(params.src_width) / max(f32(params.src_height), 1.0);
-            let dx_s = (su - 0.5) * aspect_s;
-            let dy_s = sv - 0.5;
-            let cr = cos(roll);
-            let sr = sin(roll);
-            su_r = (dx_s * cr - dy_s * sr) / aspect_s + 0.5;
-            sv_r = dx_s * sr + dy_s * cr + 0.5;
-        }
-
-        let zoom = max(params.digital_zoom, 1.0);
-        let eis_off = vec2<f32>(params.ccm_row0.w, params.ccm_row1.w);
-        var uv = vec2<f32>((su_r - 0.5) / zoom + 0.5, (sv_r - 0.5) / zoom + 0.5) + eis_off;
-        var fisheye_mask = 1.0;
-
-        if (params.undistort_mode == 1u) {
-            let cal_w = max(params.dist_cal_frect_k1.x, 1.0);
-            let cal_h = max(params.dist_cal_frect_k1.y, 1.0);
-            let f_rect = max(params.dist_cal_frect_k1.z, 100.0);
-            let k1 = params.dist_cal_frect_k1.w;
-            let k2 = params.dist_k2_af_roi.x;
-            let x_rect = ((su_r - 0.5) / zoom) * cal_w;
-            let y_rect = ((sv_r - 0.5) / zoom) * cal_h;
-            let r_rect = length(vec2<f32>(x_rect, y_rect));
-            let theta = atan2(r_rect, f_rect);
-            let t2 = theta * theta;
-            let theta_d = theta * (1.0 + k1 * t2 + k2 * t2 * t2);
-            var scale = 1.0 / f_rect;
-            if (r_rect > 1e-4) {
-                scale = theta_d / r_rect;
-            }
-            uv = vec2<f32>(
-                (params.dist_fx_fy_cx_cy.z + x_rect * scale * params.dist_fx_fy_cx_cy.x) / cal_w,
-                (params.dist_fx_fy_cx_cy.w + y_rect * scale * params.dist_fx_fy_cx_cy.y) / cal_h
-            ) + eis_off;
-        } else if (params.undistort_mode == 2u) {
-            let aspect_v = f32(params.dst_height) / max(f32(params.dst_width), 1.0);
-            let radial = length(vec2<f32>(du_orig - 0.5, (dv_orig - 0.5) * aspect_v));
-            let limit = min(0.47, 0.47 * aspect_v);
-            let t = clamp((radial - (limit - 0.012)) / 0.018, 0.0, 1.0);
-            fisheye_mask = 1.0 - t * t * (3.0 - 2.0 * t);
-        }
-
-        in_bounds = uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0;
-        let uvc = clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0));
-        let sx = u32(uvc.x * f32(max(params.src_width, 1u) - 1u));
-        let sy = u32(uvc.y * f32(max(params.src_height, 1u) - 1u));
-
-        let q0 = sample_bayer_quad_dn(sx, sy);
-        let brightest = max(max(q0.x, q0.y), max(q0.z, q0.w));
-        let white_lvl = max(params.ccm_row2.w, 950.0);
-        let knee = white_lvl - CLIP_RAMP;
-
-        let g1 = max(q0.y - params.black_level, 0.0);
-        let g2 = max(q0.z - params.black_level, 0.0);
-        let dg_raw = (g1 - g2) / max(g1 + g2 + 28.0, 28.0);
-        dg_detail = clamp(sign(dg_raw) * max(abs(dg_raw) - 0.01, 0.0), -0.14, 0.14);
-
-        let lsc = sample_lsc(uvc.x, uvc.y);
-        var linear_rgb = max(
-            vec3<f32>(q0.x, 0.5 * (q0.y + q0.z), q0.w) - vec3<f32>(params.black_level),
-            vec3<f32>(0.0)
-        ) * params.inv_white_span * lsc;
-        if (!in_bounds) {
-            linear_rgb = vec3<f32>(0.0);
-        }
-
-        // Workgroup-reduced 3A/AWB/CAF stats (~8,160 samples at 1080x1920, 1 flush/WG).
-        let is_large = params.dst_width * params.dst_height >= 262144u;
-        let take_sample = select(
-            (lid.x & 3u) == 0u && (lid.y & 3u) == 0u,
-            (lid.x & 7u) == 0u && (lid.y & 7u) == 0u,
-            is_large
-        );
-        let digital = max(params.dist_k2_af_roi.w, 1.0);
-        if ((params.flags & 16u) == 0u && take_sample && in_bounds) {
-            let raw_bright_norm = clamp(
-                (brightest - params.black_level) * params.inv_white_span,
-                0.0,
-                1.0
-            );
-            let hbin = min(u32(raw_bright_norm * 255.0), 255u);
-            atomicAdd(&stats.histogram[hbin], 1u);
-
-            let post_rgb = lift_rgb(linear_rgb * params.wb_gains.rgb, digital);
-            let post_luma = clamp(dot(post_rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, TONE_RANGE);
-            atomicAdd(&wg_sum_luma, u32(post_luma * 1024.0));
-            atomicAdd(&wg_sum_r, u32(clamp(linear_rgb.r, 0.0, 1.0) * 1024.0));
-            atomicAdd(&wg_sum_g, u32(clamp(linear_rgb.g, 0.0, 1.0) * 1024.0));
-            atomicAdd(&wg_sum_b, u32(clamp(linear_rgb.b, 0.0, 1.0) * 1024.0));
-            atomicAdd(&wg_cnt, 1u);
-
-            if (brightest >= white_lvl - 20.0) {
-                atomicAdd(&wg_clip, 1u);
-            } else {
-                let zx = min(px0 * ZONES_X / max(params.dst_width, 1u), ZONES_X - 1u);
-                let zy = min(py0 * ZONES_Y / max(params.dst_height, 1u), ZONES_Y - 1u);
-                let zbase = (zy * ZONES_X + zx) * 4u;
-                atomicAdd(&stats.zones[zbase + 0u], u32(clamp(linear_rgb.r, 0.0, 1.0) * 16384.0));
-                atomicAdd(&stats.zones[zbase + 1u], u32(clamp(linear_rgb.g, 0.0, 1.0) * 16384.0));
-                atomicAdd(&stats.zones[zbase + 2u], u32(clamp(linear_rgb.b, 0.0, 1.0) * 16384.0));
-                atomicAdd(&stats.zones[zbase + 3u], 1u);
-            }
-
-            let af_u = params.dist_k2_af_roi.y;
-            let af_v = params.dist_k2_af_roi.z;
-            if (abs(du_orig - af_u) < 0.16 && abs(dv_orig - af_v) < 0.16) {
-                let sx_m = select(0u, sx - 2u, sx >= 2u);
-                let sx_p = min(sx + 2u, params.src_width - 1u);
-                let sy_m = select(0u, sy - 2u, sy >= 2u);
-                let sy_p = min(sy + 2u, params.src_height - 1u);
-                let ql = sample_bayer_quad_dn(sx_m, sy);
-                let qr = sample_bayer_quad_dn(sx_p, sy);
-                let qt = sample_bayer_quad_dn(sx, sy_m);
-                let qb = sample_bayer_quad_dn(sx, sy_p);
-                let g0 = max(0.5 * (q0.y + q0.z) - params.black_level, 0.0) * params.inv_white_span;
-                let gl = max(0.5 * (ql.y + ql.z) - params.black_level, 0.0) * params.inv_white_span;
-                let gr = max(0.5 * (qr.y + qr.z) - params.black_level, 0.0) * params.inv_white_span;
-                let gt = max(0.5 * (qt.y + qt.z) - params.black_level, 0.0) * params.inv_white_span;
-                let gb = max(0.5 * (qb.y + qb.z) - params.black_level, 0.0) * params.inv_white_span;
-                let gx_v = abs(gr - gl);
-                let gy_v = abs(gb - gt);
-                let lap = abs(4.0 * g0 - gl - gr - gt - gb) * 0.5;
-                let raw_e = max(0.0, (gx_v + gy_v + lap) - 0.008);
-                let energy = min(raw_e * raw_e * 65536.0 + raw_e * 2048.0, 65535.0);
-                atomicAdd(&wg_sharp, u32(energy));
-                atomicAdd(&wg_sluma, u32(g0 * 4096.0 + 1.0));
-            }
-        }
-
-        var rgb = lift_rgb(linear_rgb * params.wb_gains.rgb, digital);
-
-        if (brightest > knee && in_bounds) {
-            let clipping = clamp((brightest - knee) / CLIP_RAMP, 0.0, 1.0);
-            let strongest = max(max(rgb.r, rgb.g), rgb.b);
-            let weakest = min(min(rgb.r, rgb.g), rgb.b);
-            let grey = clamp((weakest / max(strongest, 1e-6) - 0.2) / 0.2, 0.0, 1.0);
-            let white = clipping * grey * grey * (3.0 - 2.0 * grey);
-            rgb = rgb + (vec3<f32>(TONE_RANGE) - rgb) * white;
-        }
-
-        // Fast rational Movie-HDR shadow detail lift & highlight knee (zero SFU exp()).
-        if (in_bounds) {
-            let lin_y = max(dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-4);
-            let movie_lift = 1.0 + 0.14 / (1.0 + lin_y * (5.0 + 12.5 * lin_y));
-            let movie_knee = 1.0 / (1.0 + 0.12 * max(lin_y - 0.75, 0.0));
-            rgb = rgb * (movie_lift * movie_knee);
-        }
-
-        rgb = vec3<f32>(
-            dot(rgb, params.ccm_row0.rgb),
-            dot(rgb, params.ccm_row1.rgb),
-            dot(rgb, params.ccm_row2.rgb)
-        );
-        let mapped = vec3<f32>(tone_lookup_f(rgb.r), tone_lookup_f(rgb.g), tone_lookup_f(rgb.b));
-        out_rgb = apply_color_filter(mapped, du_orig, dv_orig) * fisheye_mask;
-
-        let chroma_nr = clamp(params.tuning_params.z, 0.0, 1.0);
-        if (in_bounds) {
-            let out_luma = dot(out_rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-            if (out_luma < 0.26) {
-                let floor_sat = 1.0 - 0.48 * chroma_nr * clamp((digital - 1.0) * 0.5 + 0.35, 0.25, 1.0);
-                let damp = mix(floor_sat, 1.0, out_luma / 0.26);
-                out_rgb = mix(vec3<f32>(out_luma), out_rgb, damp);
-            }
-            blk_luma = out_luma;
+        let af_u = params.dist_k2_af_roi.y;
+        let af_v = params.dist_k2_af_roi.z;
+        if (abs(du_orig - af_u) < 0.16 && abs(dv_orig - af_v) < 0.16) {
+            let sx_m = select(0u, sx - 2u, sx >= 2u);
+            let sx_p = min(sx + 2u, params.src_width - 1u);
+            let sy_m = select(0u, sy - 2u, sy >= 2u);
+            let sy_p = min(sy + 2u, params.src_height - 1u);
+            let ql = sample_bayer_quad_dn(sx_m, sy);
+            let qr = sample_bayer_quad_dn(sx_p, sy);
+            let qt = sample_bayer_quad_dn(sx, sy_m);
+            let qb = sample_bayer_quad_dn(sx, sy_p);
+            let g0 = max(0.5 * (q0.y + q0.z) - params.black_level, 0.0) * params.inv_white_span;
+            let gl = max(0.5 * (ql.y + ql.z) - params.black_level, 0.0) * params.inv_white_span;
+            let gr = max(0.5 * (qr.y + qr.z) - params.black_level, 0.0) * params.inv_white_span;
+            let gt = max(0.5 * (qt.y + qt.z) - params.black_level, 0.0) * params.inv_white_span;
+            let gb = max(0.5 * (qb.y + qb.z) - params.black_level, 0.0) * params.inv_white_span;
+            let gx_v = abs(gr - gl);
+            let gy_v = abs(gb - gt);
+            let lap = abs(4.0 * g0 - gl - gr - gt - gb) * 0.5;
+            let raw_e = max(0.0, (gx_v + gy_v + lap) - 0.008);
+            let energy = min(raw_e * raw_e * 65536.0 + raw_e * 2048.0, 65535.0);
+            atomicAdd(&stats.sharpness_accum, u32(energy));
+            atomicAdd(&stats.sharpness_luma, u32(g0 * 4096.0 + 1.0));
         }
     }
 
-    tile_luma[lidx] = blk_luma;
-    workgroupBarrier();
-
-    if (lidx == 0u) {
-        let cnt = atomicLoad(&wg_cnt);
-        if (cnt > 0u) {
-            atomicAdd(&stats.sum_r, atomicLoad(&wg_sum_r));
-            atomicAdd(&stats.sum_g, atomicLoad(&wg_sum_g));
-            atomicAdd(&stats.sum_b, atomicLoad(&wg_sum_b));
-            atomicAdd(&stats.sum_luma_post, atomicLoad(&wg_sum_luma));
-            atomicAdd(&stats.sample_count, cnt);
-            let clip = atomicLoad(&wg_clip);
-            if (clip > 0u) {
-                atomicAdd(&stats.clipped_count, clip);
-            }
-            let sh = atomicLoad(&wg_sharp);
-            let sl = atomicLoad(&wg_sluma);
-            if (sl > 0u) {
-                atomicAdd(&stats.sharpness_accum, sh);
-                atomicAdd(&stats.sharpness_luma, sl);
-            }
-        }
+    var rgb = lift_rgb(linear_rgb * params.wb_gains.rgb, digital);
+    if (brightest > knee && in_bounds) {
+        let clipping = clamp((brightest - knee) / CLIP_RAMP, 0.0, 1.0);
+        let strongest = max(max(rgb.r, rgb.g), rgb.b);
+        let weakest = min(min(rgb.r, rgb.g), rgb.b);
+        let grey = clamp((weakest / max(strongest, 1e-6) - 0.2) / 0.2, 0.0, 1.0);
+        let white = clipping * grey * grey * (3.0 - 2.0 * grey);
+        rgb = rgb + (vec3<f32>(TONE_RANGE) - rgb) * white;
     }
 
-    var p00 = 255u << 24u;
-    var p10 = 255u << 24u;
-    var p01 = 255u << 24u;
-    var p11 = 255u << 24u;
-
-    if (valid) {
-        // Reconstruct crisp 4-pixel luma from neighbor block slopes + diagonal Green detail.
-        let blocks_w = (params.dst_width + 1u) >> 1u;
-        let blocks_h = (params.dst_height + 1u) >> 1u;
-        let dim_x = select(blocks_w, blocks_h, is_rot90);
-        let dim_y = select(blocks_h, blocks_w, is_rot90);
-        let max_lx = min(15u, dim_x - 1u - wg_id.x * 16u);
-        let max_ly = min(15u, dim_y - 1u - wg_id.y * 16u);
-        let l_r = tile_luma[lid.y * 16u + min(lid.x + 1u, max_lx)];
-        let l_b = tile_luma[min(lid.y + 1u, max_ly) * 16u + lid.x];
-        let l_l = tile_luma[lid.y * 16u + select(0u, lid.x - 1u, lid.x > 0u)];
-        let l_t = tile_luma[select(0u, lid.y - 1u, lid.y > 0u) * 16u + lid.x];
-
-        let gx_wg = 0.5 * (l_r - l_l);
-        let gy_wg = 0.5 * (l_b - l_t);
-        let d_px = select(gx_wg, gy_wg, is_rot90);
-        let d_py = select(gy_wg, gx_wg, is_rot90);
-
-        let sharp_v = clamp(params.wb_gains.w, 0.0, 0.8);
-        let l_avg = 0.25 * (l_l + l_r + l_t + l_b);
-        let lap = blk_luma - l_avg;
-        let cored = sign(lap) * max(abs(lap) - 0.010, 0.0);
-        let base_boost = clamp(cored * sharp_v * 0.9, -0.12, 0.14);
-
-        let diag_sign = select(-1.0, 1.0, params.bayer_order == 0u || params.bayer_order == 3u);
-        let s_d = dg_detail * (0.45 + 0.55 * sharp_v) * diag_sign * blk_luma;
-
-        let ramp_x = clamp(d_px * 0.18, -0.08, 0.08);
-        let ramp_y = clamp(d_py * 0.18, -0.08, 0.08);
-
-        var c00 = clamp(out_rgb + vec3<f32>(base_boost - ramp_x - ramp_y - s_d), vec3<f32>(0.0), vec3<f32>(1.0));
-        var c10 = clamp(out_rgb + vec3<f32>(base_boost + ramp_x - ramp_y + s_d), vec3<f32>(0.0), vec3<f32>(1.0));
-        var c01 = clamp(out_rgb + vec3<f32>(base_boost - ramp_x + ramp_y + s_d), vec3<f32>(0.0), vec3<f32>(1.0));
-        var c11 = clamp(out_rgb + vec3<f32>(base_boost + ramp_x + ramp_y - s_d), vec3<f32>(0.0), vec3<f32>(1.0));
-
-        if ((params.flags & 1u) != 0u && in_bounds) {
-            let edge = abs(l_r - blk_luma) + abs(l_b - blk_luma);
-            if (edge > 0.09) {
-                let ylw = vec3<f32>(1.0, 0.78, 0.0);
-                c00 = mix(c00, ylw, 0.78);
-                c10 = mix(c10, ylw, 0.78);
-                c01 = mix(c01, ylw, 0.78);
-                c11 = mix(c11, ylw, 0.78);
-            }
-        }
-        if ((params.flags & 2u) != 0u && blk_luma > 0.96 && (((px0 + py0) >> 2u) & 1u) == 0u) {
-            let red = vec3<f32>(1.0, 0.2, 0.2);
-            c00 = red;
-            c10 = red;
-            c01 = red;
-            c11 = red;
-        }
-
-        p00 = pack_rgba_u32(c00);
-        p10 = pack_rgba_u32(c10);
-        p01 = pack_rgba_u32(c01);
-        p11 = pack_rgba_u32(c11);
+    // Fast rational Movie-HDR shadow detail lift & highlight knee (zero SFU exp()).
+    if (in_bounds) {
+        let lin_y = max(dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-4);
+        let movie_lift = 1.0 + 0.14 / (1.0 + lin_y * (5.0 + 12.5 * lin_y));
+        let movie_knee = 1.0 / (1.0 + 0.12 * max(lin_y - 0.75, 0.0));
+        rgb = rgb * (movie_lift * movie_knee);
     }
+
+    rgb = vec3<f32>(
+        dot(rgb, params.ccm_row0.rgb),
+        dot(rgb, params.ccm_row1.rgb),
+        dot(rgb, params.ccm_row2.rgb)
+    );
+    let mapped = vec3<f32>(tone_lookup_f(rgb.r), tone_lookup_f(rgb.g), tone_lookup_f(rgb.b));
+    var out_rgb = apply_color_filter(mapped, du_orig, dv_orig) * fisheye_mask;
+
+    var blk_luma = 0.0;
+    let chroma_nr = clamp(params.tuning_params.z, 0.0, 1.0);
+    if (in_bounds) {
+        let out_luma = dot(out_rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        if (out_luma < 0.26) {
+            let floor_sat = 1.0 - 0.48 * chroma_nr * clamp((digital - 1.0) * 0.5 + 0.35, 0.25, 1.0);
+            let damp = mix(floor_sat, 1.0, out_luma / 0.26);
+            out_rgb = mix(vec3<f32>(out_luma), out_rgb, damp);
+        }
+        blk_luma = out_luma;
+    }
+
+    // Reconstruct crisp 4-pixel luma from diagonal Green-pair detail (zero extra loads, zero LDS).
+    let sharp_v = clamp(params.wb_gains.w, 0.0, 0.8);
+    let diag_sign = select(-1.0, 1.0, params.bayer_order == 0u || params.bayer_order == 3u);
+    let s_d = dg_detail * (0.50 + 0.65 * sharp_v) * diag_sign * blk_luma;
+
+    var c00 = clamp(out_rgb - vec3<f32>(s_d), vec3<f32>(0.0), vec3<f32>(1.0));
+    var c10 = clamp(out_rgb + vec3<f32>(s_d), vec3<f32>(0.0), vec3<f32>(1.0));
+    var c01 = clamp(out_rgb + vec3<f32>(s_d), vec3<f32>(0.0), vec3<f32>(1.0));
+    var c11 = clamp(out_rgb - vec3<f32>(s_d), vec3<f32>(0.0), vec3<f32>(1.0));
+
+    if ((params.flags & 1u) != 0u && in_bounds && abs(dg_detail) > 0.07) {
+        let ylw = vec3<f32>(1.0, 0.78, 0.0);
+        c00 = mix(c00, ylw, 0.78);
+        c10 = mix(c10, ylw, 0.78);
+        c01 = mix(c01, ylw, 0.78);
+        c11 = mix(c11, ylw, 0.78);
+    }
+    if ((params.flags & 2u) != 0u && blk_luma > 0.96 && (((px0 + py0) >> 2u) & 1u) == 0u) {
+        let red = vec3<f32>(1.0, 0.2, 0.2);
+        c00 = red;
+        c10 = red;
+        c01 = red;
+        c11 = red;
+    }
+
+    let p00 = pack_rgba_u32(c00);
+    let p10 = pack_rgba_u32(c10);
+    let p01 = pack_rgba_u32(c01);
+    let p11 = pack_rgba_u32(c11);
 
     let out_stride = select(
         params.dst_width,
         params.nv12_layout.z,
         params.nv12_layout.z >= params.dst_width
     );
-    let pad_idx = lid.y * 17u + lid.x;
-    tile_out[pad_idx] = p00;
-    tile_out[272u + pad_idx] = p10;
-    tile_out[544u + pad_idx] = p01;
-    tile_out[816u + pad_idx] = p11;
-    workgroupBarrier();
-
-    if (is_rot90) {
-        let out_px0 = (wg_id.y * 16u + lid.x) << 1u;
-        let out_py0 = (wg_id.x * 16u + lid.y) << 1u;
-        let tr_idx = lid.x * 17u + lid.y;
-        if (out_py0 < params.dst_height) {
-            let r0 = out_py0 * out_stride;
-            if (out_px0 < params.dst_width) {
-                out_rgba8[r0 + out_px0] = tile_out[tr_idx];
-            }
-            if (out_px0 + 1u < params.dst_width) {
-                out_rgba8[r0 + out_px0 + 1u] = tile_out[272u + tr_idx];
-            }
-        }
-        if (out_py0 + 1u < params.dst_height) {
-            let r1 = (out_py0 + 1u) * out_stride;
-            if (out_px0 < params.dst_width) {
-                out_rgba8[r1 + out_px0] = tile_out[544u + tr_idx];
-            }
-            if (out_px0 + 1u < params.dst_width) {
-                out_rgba8[r1 + out_px0 + 1u] = tile_out[816u + tr_idx];
-            }
-        }
-    } else if (valid) {
-        let r0 = py0 * out_stride;
-        out_rgba8[r0 + px0] = p00;
+    let r0 = py0 * out_stride;
+    out_rgba8[r0 + px0] = p00;
+    if (px0 + 1u < params.dst_width) {
+        out_rgba8[r0 + px0 + 1u] = p10;
+    }
+    if (py0 + 1u < params.dst_height) {
+        let r1 = (py0 + 1u) * out_stride;
+        out_rgba8[r1 + px0] = p01;
         if (px0 + 1u < params.dst_width) {
-            out_rgba8[r0 + px0 + 1u] = p10;
-        }
-        if (py0 + 1u < params.dst_height) {
-            let r1 = (py0 + 1u) * out_stride;
-            out_rgba8[r1 + px0] = p01;
-            if (px0 + 1u < params.dst_width) {
-                out_rgba8[r1 + px0 + 1u] = p11;
-            }
+            out_rgba8[r1 + px0 + 1u] = p11;
         }
     }
 }

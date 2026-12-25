@@ -31,6 +31,21 @@ pub enum BackendError {
     Protocol(String),
 }
 
+/// Outcome returned by a zero-copy DMA-BUF consumer callback in
+/// `CameraBackend::next_frame_with_dmabuf`.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DmabufBindOutcome {
+    /// GPU bound the exported V4L2 DMA-BUF directly; hold the V4L2 capture buffer
+    /// dequeued until the next frame so CAMSS cannot overwrite it mid-compute.
+    BoundZeroCopy,
+    /// Caller synchronously copied the mapped slice (e.g. into Vulkan staging);
+    /// re-queue the V4L2 buffer immediately and return an empty `RawFrame::data`.
+    ConsumedCopy,
+    /// Caller did not consume the payload; re-queue the V4L2 buffer and clone a `Vec<u8>`.
+    FallbackAlloc,
+}
+
 /// Runtime exposure, gain, focus, and illumination controls applied to an open camera.
 #[derive(Clone, Debug, Default)]
 pub struct CaptureControls {
@@ -88,6 +103,17 @@ pub trait CameraBackend: Send {
         _write_raw: &mut dyn FnMut(&[u8]) -> bool,
     ) -> Result<(RawFrame, bool), BackendError> {
         Ok((self.next_frame()?, false))
+    }
+    /// Zero-copy DMA-BUF capture path (`VIDIOC_EXPBUF` -> Vulkan external memory):
+    /// invokes `bind_dmabuf(slot_index, dmabuf_fd, buf_len, mmap_slice)` on the
+    /// dequeued V4L2 buffer. Returns `Ok(None)` when the backend does not export
+    /// DMA-BUF fds (caller falls back to `next_frame_with_sink`).
+    #[cfg(unix)]
+    fn next_frame_with_dmabuf(
+        &mut self,
+        _bind_dmabuf: &mut dyn FnMut(usize, std::os::fd::RawFd, usize, &[u8]) -> DmabufBindOutcome,
+    ) -> Result<Option<(RawFrame, DmabufBindOutcome)>, BackendError> {
+        Ok(None)
     }
 }
 

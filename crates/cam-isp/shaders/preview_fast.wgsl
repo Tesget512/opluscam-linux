@@ -67,10 +67,8 @@ const CLIP_RAMP: f32 = 120.0;
 @group(0) @binding(5) var<storage, read> tone_lut: array<u32>;
 
 // Shared tile buffers:
-// - smem_tone: packed 1921-byte tone curve (481 u32 words) in zero-latency SRAM
 // - tile_luma: 16x16 linear green luma for zero-extra-RAW-load unsharp masking
 // - tile_out: 16x17 padded RGBA8 tile for bank-conflict-free coalesced 90/270 transpose
-var<workgroup> smem_tone: array<u32, 481>;
 var<workgroup> tile_luma: array<f32, 256>;
 var<workgroup> tile_out: array<u32, 272>;
 var<workgroup> wg_sum_r: atomic<u32>;
@@ -185,15 +183,10 @@ fn lift_rgb(v: vec3<f32>, digital: f32) -> vec3<f32> {
 }
 
 fn tone_lookup_f(v: f32) -> f32 {
-    if !(v > 0.0) {
-        return f32(smem_tone[0u] & 0xffu) * (1.0 / 255.0);
-    }
-    let bits = bitcast<u32>(min(v, TONE_RANGE));
-    if (bits <= TONE_BIT_BASE) {
-        return f32(smem_tone[0u] & 0xffu) * (1.0 / 255.0);
-    }
-    let idx = min((bits - TONE_BIT_BASE) >> TONE_BIT_SHIFT, 1920u);
-    let w = smem_tone[idx >> 2u];
+    let vc = clamp(v, 0.0, TONE_RANGE);
+    let bits = bitcast<u32>(vc);
+    let idx = select(0u, min((bits - TONE_BIT_BASE) >> TONE_BIT_SHIFT, 1920u), bits > TONE_BIT_BASE);
+    let w = tone_lut[idx >> 2u];
     return f32((w >> ((idx & 3u) * 8u)) & 0xffu) * (1.0 / 255.0);
 }
 
@@ -241,7 +234,7 @@ fn main(
     @builtin(workgroup_id) wg_id: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
-    // Initialize workgroup-local 3A accumulators and preload packed tone LUT into SRAM.
+    // Initialize workgroup-local 3A accumulators (packed tone_lut stays hot in L1/UCHE).
     let lidx = lid.y * 16u + lid.x;
     if (lidx == 0u) {
         atomicStore(&wg_sum_r, 0u);
@@ -252,10 +245,6 @@ fn main(
         atomicStore(&wg_clip, 0u);
         atomicStore(&wg_sharp, 0u);
         atomicStore(&wg_sluma, 0u);
-    }
-    smem_tone[lidx] = tone_lut[lidx];
-    if (lidx < 225u) {
-        smem_tone[lidx + 256u] = tone_lut[lidx + 256u];
     }
     workgroupBarrier();
 
@@ -462,7 +451,7 @@ fn main(
         let hdr_k = clamp(params.tuning_params.x, 0.0, 1.0);
         if (!is_video && hdr_k > 0.01 && in_bounds) {
             let lin_y = max(dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-4);
-            let shadow_lift = 1.0 + hdr_k * 0.48 * exp(-lin_y * 4.5);
+            let shadow_lift = 1.0 + hdr_k * 0.48 / (1.0 + lin_y * (4.5 + 10.125 * lin_y));
             let hi_comp = 1.0 / (1.0 + hdr_k * 0.22 * max(lin_y - 0.65, 0.0));
             rgb = rgb * (shadow_lift * hi_comp);
         } else if (is_video && in_bounds) {

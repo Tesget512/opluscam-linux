@@ -77,9 +77,6 @@ const CLIP_RAMP: f32 = 120.0;
 @group(0) @binding(4) var<storage, read_write> stats: PreviewStats;
 @group(0) @binding(5) var<storage, read> tone_lut: array<u32>;
 
-// Workgroup-preloaded packed 1921-entry BT.709 tone LUT (481 u32 words -> zero-latency SRAM).
-var<workgroup> smem_tone: array<u32, 481>;
-
 fn read_u8(byte_offset: u32) -> u32 {
     let word = raw_bytes[byte_offset >> 2u];
     let shift = (byte_offset & 3u) * 8u;
@@ -119,44 +116,6 @@ fn read_raw10_pair_dn(bx_even: u32, y: u32) -> vec2<f32> {
     let l0 = (lsb_byte >> (lane * 2u)) & 3u;
     let l1 = (lsb_byte >> ((lane + 1u) * 2u)) & 3u;
     return vec2<f32>(f32((m0 << 2u) | l0), f32((m1 << 2u) | l1));
-}
-
-// Reads 4 consecutive MIPI RAW10 pixels `(bx_quad .. bx_quad+3)` from a SINGLE
-// 5-byte group (`bx_quad & 3u == 0u`) using only 2 u32 storage loads instead of 4.
-fn read_raw10_quad4_dn(bx_quad: u32, y: u32) -> vec4<f32> {
-    let cx = min(bx_quad & 0xfffffffcu, max(params.src_width, 4u) - 4u);
-    let cy = min(y, params.src_height - 1u);
-    let base = cy * params.src_stride + (cx >> 2u) * 5u;
-    let widx = base >> 2u;
-    let off = base & 3u;
-    let w0 = raw_bytes[widx];
-    let w1 = raw_bytes[widx + 1u];
-    let sh = off * 8u;
-    let hi_sh = (32u - sh) & 31u;
-    let msbs = select((w0 >> sh) | (w1 << hi_sh), w0, off == 0u);
-    let lsb_byte = (w1 >> sh) & 0xffu;
-    let m0 = msbs & 0xffu;
-    let m1 = (msbs >> 8u) & 0xffu;
-    let m2 = (msbs >> 16u) & 0xffu;
-    let m3 = (msbs >> 24u) & 0xffu;
-    return vec4<f32>(
-        f32((m0 << 2u) | (lsb_byte & 3u)),
-        f32((m1 << 2u) | ((lsb_byte >> 2u) & 3u)),
-        f32((m2 << 2u) | ((lsb_byte >> 4u) & 3u)),
-        f32((m3 << 2u) | ((lsb_byte >> 6u) & 3u))
-    );
-}
-
-fn reorder_bayer_quad(p00: f32, p10: f32, p01: f32, p11: f32) -> vec4<f32> {
-    if (params.bayer_order == 0u) {
-        return vec4<f32>(p00, p10, p01, p11); // R, G1(top-right), G2(bot-left), B
-    } else if (params.bayer_order == 1u) {
-        return vec4<f32>(p10, p00, p11, p01); // R, G1(top-left), G2(bot-right), B
-    } else if (params.bayer_order == 2u) {
-        return vec4<f32>(p01, p00, p11, p10); // R, G1(top-left), G2(bot-right), B
-    } else {
-        return vec4<f32>(p11, p10, p01, p00); // R, G1(top-right), G2(bot-left), B
-    }
 }
 
 fn sample_lsc(u: f32, v: f32) -> vec3<f32> {
@@ -221,15 +180,10 @@ fn lift_rgb(v: vec3<f32>, digital: f32) -> vec3<f32> {
 }
 
 fn tone_lookup_f(v: f32) -> f32 {
-    if !(v > 0.0) {
-        return f32(smem_tone[0u] & 0xffu) * (1.0 / 255.0);
-    }
-    let bits = bitcast<u32>(min(v, TONE_RANGE));
-    if (bits <= TONE_BIT_BASE) {
-        return f32(smem_tone[0u] & 0xffu) * (1.0 / 255.0);
-    }
-    let idx = min((bits - TONE_BIT_BASE) >> TONE_BIT_SHIFT, 1920u);
-    let w = smem_tone[idx >> 2u];
+    let vc = clamp(v, 0.0, TONE_RANGE);
+    let bits = bitcast<u32>(vc);
+    let idx = select(0u, min((bits - TONE_BIT_BASE) >> TONE_BIT_SHIFT, 1920u), bits > TONE_BIT_BASE);
+    let w = tone_lut[idx >> 2u];
     return f32((w >> ((idx & 3u) * 8u)) & 0xffu) * (1.0 / 255.0);
 }
 
@@ -435,20 +389,9 @@ fn rgb_to_v(rgb: vec3<f32>) -> u32 {
     return u32(clamp(round(v), 16.0, 240.0));
 }
 
-@compute @workgroup_size(16, 16, 1)
-fn main(
-    @builtin(global_invocation_id) gid: vec3<u32>,
-    @builtin(local_invocation_id) lid: vec3<u32>,
-) {
-    // Preload packed 1921-byte tone LUT (481 u32 words) into zero-latency on-chip SRAM
-    // BEFORE any early return so all 256 threads hit the barrier uniformly!
-    let lidx = lid.y * 16u + lid.x;
-    smem_tone[lidx] = tone_lut[lidx];
-    if (lidx < 225u) {
-        smem_tone[lidx + 256u] = tone_lut[lidx + 256u];
-    }
-    workgroupBarrier();
-
+@compute @workgroup_size(16, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    // Zero LDS, zero barriers -> full Adreno 730 wave occupancy for locked 4K60!
     let tiles_x = params.dst_width >> 2u;
     let tiles_y = params.dst_height >> 1u;
     if (gid.x >= tiles_x || gid.y >= tiles_y) {
@@ -563,28 +506,8 @@ fn main(
     let sx_r = u32(uvc_r.x * max_sx);
     let sy_r = u32(uvc_r.y * max_sy);
 
-    // Fast coalesced 4-pixel RAW10 row fetch when left & right 2x2 Bayer blocks share ONE
-    // 5-byte MIPI RAW10 group (4 u32 loads total for BOTH blocks instead of 8!).
-    let bx_l = sx_l & 0xfffffffeu;
-    let by_l = sy_l & 0xfffffffeu;
-    let bx_r = sx_r & 0xfffffffeu;
-    let by_r = sy_r & 0xfffffffeu;
-    var q_l = vec4<f32>(0.0);
-    var q_r = vec4<f32>(0.0);
-    if ((params.flags & 8u) == 0u
-        && bx_r == bx_l + 2u
-        && by_r == by_l
-        && (bx_l & 3u) == 0u
-        && bx_l + 4u <= params.src_width
-        && by_l + 2u <= params.src_height) {
-        let row0 = read_raw10_quad4_dn(bx_l, by_l);
-        let row1 = read_raw10_quad4_dn(bx_l, by_l + 1u);
-        q_l = reorder_bayer_quad(row0.x, row0.y, row1.x, row1.y);
-        q_r = reorder_bayer_quad(row0.z, row0.w, row1.z, row1.w);
-    } else {
-        q_l = sample_bayer_quad_dn(sx_l, sy_l);
-        q_r = sample_bayer_quad_dn(sx_r, sy_r);
-    }
+    let q_l = sample_bayer_quad_dn(sx_l, sy_l);
+    let q_r = sample_bayer_quad_dn(sx_r, sy_r);
 
     let bl = eval_block_from_quad(q_l, sx_l, sy_l, in_l, mask_l, du_orig_l, dv_orig, tile_lsc);
     let br = eval_block_from_quad(q_r, sx_r, sy_r, in_r, mask_r, du_orig_r, dv_orig, tile_lsc);

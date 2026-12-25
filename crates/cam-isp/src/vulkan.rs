@@ -8,8 +8,8 @@ use ash::vk;
 use cam_core::{BayerOrder, FrameStats, RawFrame, ToneCurveLut, STAT_ZONES_TOTAL, TONE_LUT_LEN};
 use std::ffi::CStr;
 
-/// Packed 4-bytes-per-u32 tone LUT length (`1921.div_ceil(4) = 481` u32 words)
-/// preloaded into workgroup SRAM (`smem_tone[481]`) by all GPU preview/NV12 shaders.
+/// Packed 4-bytes-per-u32 tone LUT length (`1921.div_ceil(4) = 481` u32 words,
+/// 1,924 B total -> stays 100% resident in L1/UCHE cache with zero LDS/barriers).
 const PACKED_TONE_WORDS: usize = TONE_LUT_LEN.div_ceil(4);
 
 fn pack_tone_lut_u32(srgb_u8: &[u8]) -> [u32; PACKED_TONE_WORDS] {
@@ -375,11 +375,20 @@ impl DmabufNv12Pool {
     }
 }
 
-/// Persistent Vulkan 1.1 Compute ISP engine executing `preview_fast.wgsl` &
-/// `preview_nv12.wgsl` on Adreno 730 (Mesa Turnip) or any Vulkan compute ICD.
-/// Supports single-upload dual-dispatch (`process_preview_and_nv12`) and
-/// zero-copy DMA-BUF NV12 export (`process_preview_and_nv12_dmabuf`) directly
-/// into Qualcomm Iris VPU20 (`V4L2_MEMORY_DMABUF`) without CPU readback.
+#[cfg(unix)]
+struct ImportedRawSlot {
+    slot_index: usize,
+    raw_fd_tag: i32,
+    size: u64,
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+}
+
+/// Persistent Vulkan 1.1 Compute ISP engine executing `preview_fast.wgsl`,
+/// `preview_video_fast.wgsl`, & `preview_nv12.wgsl` on Adreno 730 (Mesa Turnip)
+/// or any Vulkan compute ICD. Supports single-upload dual-dispatch, zero-copy
+/// V4L2 `VIDIOC_EXPBUF` RAW10 DMA-BUF import, and zero-copy DMA-BUF NV12 export
+/// directly into Qualcomm Iris VPU20 (`V4L2_MEMORY_DMABUF`).
 pub struct VulkanPreviewIsp {
     _entry: ash::Entry,
     instance: ash::Instance,
@@ -418,6 +427,14 @@ pub struct VulkanPreviewIsp {
     dmabuf_pool: Option<DmabufNv12Pool>,
     #[cfg(unix)]
     preview_dmabuf_pool: Option<DmabufPreviewPool>,
+    #[cfg(unix)]
+    imported_raw_slots: Vec<ImportedRawSlot>,
+    #[cfg(unix)]
+    active_imported_raw: Option<usize>,
+    #[cfg(unix)]
+    bound_raw_buffer: vk::Buffer,
+    #[cfg(unix)]
+    raw_dmabuf_import_disabled: bool,
     descriptors_dirty: bool,
     last_raw_sig: Option<(u64, u64, usize)>,
     preuploaded_raw_sig: Option<(u64, u64, usize)>,
@@ -533,16 +550,17 @@ fn preview_dispatch_groups(dst_w: u32, dst_h: u32, rotation_cw: u32) -> (u32, u3
 }
 
 /// Computes coalesced 2x2-block Vulkan workgroup dispatch `(gx, gy)` for
-/// `preview_video_fast.wgsl` (1 thread per 2x2 output block = 32x32 pixels/WG).
+/// `preview_video_fast.wgsl` (`@workgroup_size(8, 8, 1)` = 64 threads = 1 Adreno wave,
+/// 1 thread per 2x2 output block = 16x16 pixels/WG, 0 B LDS, 0 barriers).
 #[inline]
 fn video_preview_dispatch_groups(dst_w: u32, dst_h: u32, rotation_cw: u32) -> (u32, u32) {
     let bw = dst_w.div_ceil(2);
     let bh = dst_h.div_ceil(2);
     let rot = rotation_cw % 360;
     if rot == 90 || rot == 270 {
-        (bh.div_ceil(16), bw.div_ceil(16))
+        (bh.div_ceil(8), bw.div_ceil(8))
     } else {
-        (bw.div_ceil(16), bh.div_ceil(16))
+        (bw.div_ceil(8), bh.div_ceil(8))
     }
 }
 
@@ -982,7 +1000,7 @@ impl VulkanPreviewIsp {
             );
         }
 
-        let engine = Self {
+        let mut engine = Self {
             _entry: entry,
             instance,
             device,
@@ -1020,6 +1038,14 @@ impl VulkanPreviewIsp {
             dmabuf_pool: None,
             #[cfg(unix)]
             preview_dmabuf_pool: None,
+            #[cfg(unix)]
+            imported_raw_slots: Vec::new(),
+            #[cfg(unix)]
+            active_imported_raw: None,
+            #[cfg(unix)]
+            bound_raw_buffer: vk::Buffer::null(),
+            #[cfg(unix)]
+            raw_dmabuf_import_disabled: false,
             descriptors_dirty: false,
             last_raw_sig: None,
             preuploaded_raw_sig: None,
@@ -1532,12 +1558,246 @@ impl VulkanPreviewIsp {
         Ok(result)
     }
 
-    fn update_descriptors(&self, preview_uses_video_lut: bool) {
+    fn active_raw_buffer_info(&self) -> (vk::Buffer, u64) {
+        #[cfg(unix)]
+        if let Some(pos) = self.active_imported_raw {
+            if let Some(slot) = self.imported_raw_slots.get(pos) {
+                return (slot.buffer, slot.size);
+            }
+        }
+        (self.raw_buf.buffer, self.raw_buf.size)
+    }
+
+    #[cfg(unix)]
+    unsafe fn cmd_invalidate_imported_raw(&self) {
+        if let Some(pos) = self.active_imported_raw {
+            if let Some(slot) = self.imported_raw_slots.get(pos) {
+                let barrier = [vk::BufferMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .buffer(slot.buffer)
+                    .offset(0)
+                    .size(vk::WHOLE_SIZE)];
+                self.device.cmd_pipeline_barrier(
+                    self.command_buffer,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &barrier,
+                    &[],
+                );
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    unsafe fn cmd_invalidate_imported_raw(&self) {}
+
+    /// Returns `true` when the latest frame is bound directly via zero-copy V4L2
+    /// `VIDIOC_EXPBUF` -> Vulkan `VK_EXT_external_memory_dma_buf` RAW10 import.
+    pub fn is_raw_dmabuf_active(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.active_imported_raw.is_some()
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    /// Destroys all cached imported V4L2 RAW10 DMA-BUF `VkBuffer`s & `VkDeviceMemory`.
+    /// Must be called before closing/reconfiguring the V4L2 camera stream so the
+    /// kernel vb2 DMA-BUF references drop cleanly with zero leaks.
+    pub fn release_imported_raw_buffers(&mut self) {
+        #[cfg(unix)]
+        {
+            if !self.imported_raw_slots.is_empty() {
+                unsafe {
+                    let _ = self.device.device_wait_idle();
+                    for slot in self.imported_raw_slots.drain(..) {
+                        self.device.destroy_buffer(slot.buffer, None);
+                        self.device.free_memory(slot.memory, None);
+                    }
+                }
+            }
+            self.active_imported_raw = None;
+            self.bound_raw_buffer = vk::Buffer::null();
+            self.preuploaded_raw_sig = None;
+            self.last_raw_sig = None;
+            self.descriptors_dirty = true;
+        }
+    }
+
+    /// Imports (or hits the per-slot cache for) a V4L2 `VIDIOC_EXPBUF` RAW10 DMA-BUF
+    /// fd directly as a Vulkan `STORAGE_BUFFER`, eliminating the ~12 MB CPU `memcpy`
+    /// on every 60fps frame. Falls back cleanly on unsupported ICDs or memory mismatch.
+    #[cfg(unix)]
+    pub fn bind_imported_raw_dmabuf(
+        &mut self,
+        slot_index: usize,
+        fd: std::os::fd::RawFd,
+        buf_len: usize,
+        valid_len: usize,
+    ) -> Result<(), IspError> {
+        use std::os::fd::{AsRawFd, BorrowedFd, IntoRawFd};
+
+        if !self.dmabuf_export_supported || self.raw_dmabuf_import_disabled || fd < 0 {
+            return Err(IspError::VulkanUnavailable(
+                "Vulkan RAW10 DMA-BUF import unavailable".into(),
+            ));
+        }
+        let buf_len_u64 = buf_len as u64;
+        if let Some(pos) = self
+            .imported_raw_slots
+            .iter()
+            .position(|s| s.slot_index == slot_index)
+        {
+            let existing = &self.imported_raw_slots[pos];
+            if existing.raw_fd_tag == fd && existing.size == buf_len_u64 {
+                self.active_imported_raw = Some(pos);
+                self.last_raw_sig = None;
+                self.preuploaded_raw_sig = None;
+                return Ok(());
+            }
+            // Stream was reopened with new V4L2 buffers; flush stale imported cache.
+            self.release_imported_raw_buffers();
+        }
+
+        let ext_fd_loader = ash::khr::external_memory_fd::Device::new(&self.instance, &self.device);
+        let mut fd_props = vk::MemoryFdPropertiesKHR::default();
+        if let Err(e) = unsafe {
+            ext_fd_loader.get_memory_fd_properties(
+                vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
+                fd,
+                &mut fd_props,
+            )
+        } {
+            self.raw_dmabuf_import_disabled = true;
+            return Err(IspError::VulkanUnavailable(format!(
+                "vkGetMemoryFdPropertiesKHR(raw): {e}"
+            )));
+        }
+
+        let alloc_size = ((valid_len.max(4) + 3) & !3) as u64;
+        if alloc_size > buf_len_u64 {
+            return Err(IspError::VulkanUnavailable(
+                "raw DMA-BUF smaller than valid RAW10 frame".into(),
+            ));
+        }
+
+        let mut ext_buf = vk::ExternalMemoryBufferCreateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+        let buf_info = vk::BufferCreateInfo::default()
+            .push_next(&mut ext_buf)
+            .size(buf_len_u64 & !3)
+            .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let buffer = unsafe { self.device.create_buffer(&buf_info, None) }
+            .map_err(|e| IspError::VulkanUnavailable(format!("raw dmabuf vkCreateBuffer: {e}")))?;
+
+        let req = unsafe { self.device.get_buffer_memory_requirements(buffer) };
+        let allowed_bits = req.memory_type_bits & fd_props.memory_type_bits;
+        if allowed_bits == 0 || req.size > buf_len_u64 {
+            unsafe { self.device.destroy_buffer(buffer, None) };
+            if allowed_bits == 0 {
+                self.raw_dmabuf_import_disabled = true;
+            }
+            return Err(IspError::VulkanUnavailable(
+                "incompatible Vulkan memory type or size for raw DMA-BUF".into(),
+            ));
+        }
+
+        let mem_type = (0..self.mem_props.memory_type_count)
+            .find(|&i| {
+                (allowed_bits & (1 << i)) != 0
+                    && self.mem_props.memory_types[i as usize]
+                        .property_flags
+                        .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            })
+            .or_else(|| {
+                (0..self.mem_props.memory_type_count).find(|&i| (allowed_bits & (1 << i)) != 0)
+            })
+            .ok_or_else(|| {
+                unsafe { self.device.destroy_buffer(buffer, None) };
+                self.raw_dmabuf_import_disabled = true;
+                IspError::VulkanUnavailable("no memory type bit for raw DMA-BUF".into())
+            })?;
+
+        let owned_dup = unsafe { BorrowedFd::borrow_raw(fd) }
+            .try_clone_to_owned()
+            .map_err(|e| {
+                unsafe { self.device.destroy_buffer(buffer, None) };
+                IspError::VulkanUnavailable(format!("dup raw dmabuf fd: {e}"))
+            })?;
+        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
+        let mut import_info = vk::ImportMemoryFdInfoKHR::default()
+            .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
+            .fd(owned_dup.as_raw_fd());
+        let alloc_info = vk::MemoryAllocateInfo::default()
+            .push_next(&mut dedicated)
+            .push_next(&mut import_info)
+            .allocation_size(req.size)
+            .memory_type_index(mem_type);
+
+        let memory = match unsafe { self.device.allocate_memory(&alloc_info, None) } {
+            Ok(m) => {
+                // Vulkan takes ownership of the imported fd strictly on success.
+                let _ = owned_dup.into_raw_fd();
+                m
+            }
+            Err(e) => {
+                // `owned_dup` closes automatically on drop.
+                unsafe { self.device.destroy_buffer(buffer, None) };
+                if e == vk::Result::ERROR_INVALID_EXTERNAL_HANDLE {
+                    self.raw_dmabuf_import_disabled = true;
+                }
+                return Err(IspError::VulkanUnavailable(format!(
+                    "raw dmabuf vkAllocateMemory import: {e}"
+                )));
+            }
+        };
+
+        if let Err(e) = unsafe { self.device.bind_buffer_memory(buffer, memory, 0) } {
+            unsafe {
+                self.device.free_memory(memory, None);
+                self.device.destroy_buffer(buffer, None);
+            }
+            self.raw_dmabuf_import_disabled = true;
+            return Err(IspError::VulkanUnavailable(format!(
+                "raw dmabuf vkBindBufferMemory: {e}"
+            )));
+        }
+
+        let pos = self.imported_raw_slots.len();
+        self.imported_raw_slots.push(ImportedRawSlot {
+            slot_index,
+            raw_fd_tag: fd,
+            size: buf_len_u64,
+            buffer,
+            memory,
+        });
+        self.active_imported_raw = Some(pos);
+        self.last_raw_sig = None;
+        self.preuploaded_raw_sig = None;
+        self.descriptors_dirty = true;
+        Ok(())
+    }
+
+    fn update_descriptors(&mut self, preview_uses_video_lut: bool) {
         let p_tone = if preview_uses_video_lut {
             &self.video_tone_buf
         } else {
             &self.photo_tone_buf
         };
+        let (active_raw_buf, active_raw_size) = self.active_raw_buffer_info();
+        #[cfg(unix)]
+        {
+            self.bound_raw_buffer = active_raw_buf;
+        }
         let u_info = [vk::DescriptorBufferInfo {
             buffer: self.uniform_buf.buffer,
             offset: 0,
@@ -1549,9 +1809,9 @@ impl VulkanPreviewIsp {
             range: self.nv12_uniform_buf.size,
         }];
         let raw_info = [vk::DescriptorBufferInfo {
-            buffer: self.raw_buf.buffer,
+            buffer: active_raw_buf,
             offset: 0,
-            range: self.raw_buf.size,
+            range: active_raw_size,
         }];
         let lsc_info = [vk::DescriptorBufferInfo {
             buffer: self.lsc_buf.buffer,
@@ -1747,6 +2007,10 @@ impl VulkanPreviewIsp {
     /// Returns a writable slice pointing directly into the persistently mapped
     /// Vulkan `raw_buf` so V4L2 capture can copy RAW10 once with zero heap allocation.
     pub fn map_raw_upload_slice(&mut self, len: usize) -> Result<&mut [u8], IspError> {
+        #[cfg(unix)]
+        if self.active_imported_raw.take().is_some() {
+            self.descriptors_dirty = true;
+        }
         let raw_bytes_aligned = ((len + 3) & !3) as u64;
         if raw_bytes_aligned > self.raw_buf.size {
             let new_buf = MappedGpuBuffer::create(
@@ -1782,12 +2046,20 @@ impl VulkanPreviewIsp {
         if raw.data.is_empty() {
             if let Some((seq, ts, _)) = self.preuploaded_raw_sig {
                 if seq == raw.sequence && ts == raw.timestamp_ns {
+                    #[cfg(unix)]
+                    if self.active_raw_buffer_info().0 != self.bound_raw_buffer {
+                        resized = true;
+                    }
                     return Ok(resized);
                 }
             }
             return Err(IspError::VulkanUnavailable(
                 "empty RawFrame passed without matching pre-uploaded Vulkan RAW buffer".into(),
             ));
+        }
+        #[cfg(unix)]
+        if self.active_imported_raw.take().is_some() {
+            resized = true;
         }
         self.preuploaded_raw_sig = None;
         let raw_bytes_aligned = ((raw.data.len() + 3) & !3) as u64;
@@ -1961,6 +2233,7 @@ impl VulkanPreviewIsp {
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )
                 .map_err(|e| IspError::VulkanUnavailable(format!("begin_command_buffer: {e}")))?;
+            self.cmd_invalidate_imported_raw();
             self.device.cmd_bind_pipeline(
                 self.command_buffer,
                 vk::PipelineBindPoint::COMPUTE,
@@ -2122,6 +2395,7 @@ impl VulkanPreviewIsp {
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )
                 .map_err(|e| IspError::VulkanUnavailable(format!("begin_command_buffer: {e}")))?;
+            self.cmd_invalidate_imported_raw();
 
             // Pass 1: Single RAW10 read -> BT.709 NV12 + 3A/CAF stats
             self.device.cmd_bind_pipeline(
@@ -2142,7 +2416,7 @@ impl VulkanPreviewIsp {
             self.device.cmd_dispatch(
                 self.command_buffer,
                 tiles_x.div_ceil(16),
-                tiles_y.div_ceil(16),
+                tiles_y.div_ceil(8),
                 1,
             );
 
@@ -2333,6 +2607,7 @@ impl VulkanPreviewIsp {
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )
                 .map_err(|e| IspError::VulkanUnavailable(format!("begin_command_buffer: {e}")))?;
+            self.cmd_invalidate_imported_raw();
 
             // Pass 1: Single RAW10 read -> 128x32-aligned BT.709 NV12 DMA-BUF + 3A stats
             self.device.cmd_bind_pipeline(
@@ -2353,7 +2628,7 @@ impl VulkanPreviewIsp {
             self.device.cmd_dispatch(
                 self.command_buffer,
                 tiles_x.div_ceil(16),
-                tiles_y.div_ceil(16),
+                tiles_y.div_ceil(8),
                 1,
             );
 
@@ -2504,6 +2779,7 @@ impl VulkanPreviewIsp {
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )
                 .map_err(|e| IspError::VulkanUnavailable(format!("begin_command_buffer: {e}")))?;
+            self.cmd_invalidate_imported_raw();
             self.device.cmd_bind_pipeline(
                 self.command_buffer,
                 vk::PipelineBindPoint::COMPUTE,
@@ -2661,6 +2937,7 @@ impl VulkanPreviewIsp {
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )
                 .map_err(|e| IspError::VulkanUnavailable(format!("begin_command_buffer: {e}")))?;
+            self.cmd_invalidate_imported_raw();
 
             // Pass 1: Single RAW10 read -> 128x32-aligned BT.709 NV12 DMA-BUF + optional 3A stats
             self.device.cmd_bind_pipeline(
@@ -2681,7 +2958,7 @@ impl VulkanPreviewIsp {
             self.device.cmd_dispatch(
                 self.command_buffer,
                 tiles_x.div_ceil(16),
-                tiles_y.div_ceil(16),
+                tiles_y.div_ceil(8),
                 1,
             );
 
@@ -2809,6 +3086,7 @@ impl VulkanPreviewIsp {
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )
                 .map_err(|e| IspError::VulkanUnavailable(format!("begin_command_buffer: {e}")))?;
+            self.cmd_invalidate_imported_raw();
             self.device.cmd_bind_pipeline(
                 self.command_buffer,
                 vk::PipelineBindPoint::COMPUTE,
@@ -2827,7 +3105,7 @@ impl VulkanPreviewIsp {
             self.device.cmd_dispatch(
                 self.command_buffer,
                 tiles_x.div_ceil(16),
-                tiles_y.div_ceil(16),
+                tiles_y.div_ceil(8),
                 1,
             );
             self.device
@@ -2899,6 +3177,7 @@ impl VulkanPreviewIsp {
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )
                 .map_err(|e| IspError::VulkanUnavailable(format!("begin_command_buffer: {e}")))?;
+            self.cmd_invalidate_imported_raw();
             self.device.cmd_bind_pipeline(
                 self.command_buffer,
                 vk::PipelineBindPoint::COMPUTE,
@@ -2917,7 +3196,7 @@ impl VulkanPreviewIsp {
             self.device.cmd_dispatch(
                 self.command_buffer,
                 tiles_x.div_ceil(16),
-                tiles_y.div_ceil(16),
+                tiles_y.div_ceil(8),
                 1,
             );
             self.device
@@ -2951,6 +3230,7 @@ impl VulkanPreviewIsp {
 
 impl Drop for VulkanPreviewIsp {
     fn drop(&mut self) {
+        self.release_imported_raw_buffers();
         #[cfg(unix)]
         if let Some(pool) = self.dmabuf_pool.take() {
             pool.destroy(&self.device);
@@ -3190,5 +3470,9 @@ mod tests {
             (fast_mean - ref_mean).abs() < 12.0,
             "preview_video_fast mean ({fast_mean:.1}) must match preview_fast ({ref_mean:.1})"
         );
+        assert_eq!(video_preview_dispatch_groups(1080, 1920, 90), (120, 68));
+        assert!(!engine.is_raw_dmabuf_active());
+        engine.release_imported_raw_buffers();
+        assert!(!engine.is_raw_dmabuf_active());
     }
 }

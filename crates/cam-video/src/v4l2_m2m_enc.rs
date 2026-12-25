@@ -694,11 +694,21 @@ mod linux_impl {
             };
             let _ = ioctl_call(&dev, VIDIOC_S_SELECTION, &mut sel);
 
-            let mut parm: V4l2StreamParm = unsafe { std::mem::zeroed() };
-            parm.kind = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
-            parm.output.timeperframe_num = 1;
-            parm.output.timeperframe_den = opts.fps.max(1);
-            let _ = ioctl_call(&dev, VIDIOC_S_PARM, &mut parm);
+            let mut out_parm: V4l2StreamParm = unsafe { std::mem::zeroed() };
+            out_parm.kind = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+            out_parm.output.timeperframe_num = 1;
+            out_parm.output.timeperframe_den = opts.fps.max(1);
+            let _ = ioctl_call(&dev, VIDIOC_S_PARM, &mut out_parm);
+
+            // Qualcomm Iris VPU20 (`iris_venc_s_param`) maps OUTPUT_MPLANE -> operating_rate
+            // and CAPTURE_MPLANE -> frame_rate (which controls BOTH VPU clock/bus scaling
+            // AND rate-control bits-per-frame). Without CAPTURE_MPLANE S_PARM, 4K60 stays
+            // at DEFAULT_FPS=30, causing 30fps VPU clocks and 2x bitrate (135 Mbps vs 68 Mbps).
+            let mut cap_parm: V4l2StreamParm = unsafe { std::mem::zeroed() };
+            cap_parm.kind = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+            cap_parm.output.timeperframe_num = 1;
+            cap_parm.output.timeperframe_den = opts.fps.max(1);
+            let _ = ioctl_call(&dev, VIDIOC_S_PARM, &mut cap_parm);
 
             set_ctrl(&dev, V4L2_CID_MPEG_VIDEO_BITRATE_MODE, 0); // VBR
             set_ctrl(&dev, V4L2_CID_MPEG_VIDEO_BITRATE, opts.bitrate_bps as i32);

@@ -394,6 +394,29 @@ impl CameraBackend for V4l2McBackend {
             "live V4L2 DQBUF loop requires connected CAMSS hardware",
         ))
     }
+
+    #[cfg(unix)]
+    fn next_frame_with_dmabuf(
+        &mut self,
+        bind_dmabuf: &mut dyn FnMut(
+            usize,
+            std::os::fd::RawFd,
+            usize,
+            &[u8],
+        ) -> crate::DmabufBindOutcome,
+    ) -> Result<Option<(RawFrame, crate::DmabufBindOutcome)>, BackendError> {
+        if !self.streaming {
+            return Err(BackendError::NotStreaming);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(stream) = &mut self.live {
+                return stream.next_frame_with_dmabuf(bind_dmabuf);
+            }
+        }
+        let _ = bind_dmabuf;
+        Ok(None)
+    }
 }
 
 #[cfg(test)]

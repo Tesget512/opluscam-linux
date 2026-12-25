@@ -83,6 +83,21 @@ impl PreviewIspEngine {
         }
     }
 
+    pub fn release_imported_raw_buffers(&mut self) {
+        #[cfg(feature = "vulkan")]
+        if let Self::Vulkan(v) = self {
+            v.release_imported_raw_buffers();
+        }
+    }
+
+    pub fn is_raw_dmabuf_active(&self) -> bool {
+        #[cfg(feature = "vulkan")]
+        if let Self::Vulkan(v) = self {
+            return v.is_raw_dmabuf_active();
+        }
+        false
+    }
+
     /// Uploads the active sensor's calibrated OPLUS Photo (`photo_tone_points`)
     /// and BT.709 Video (`video_tone_points`) tone LUTs onto the GPU.
     pub fn upload_calibration_luts(&mut self, cal: &SensorCalibration) {
@@ -116,6 +131,44 @@ impl PreviewIspEngine {
         #[cfg(feature = "vulkan")]
         if let Self::Vulkan(v) = self {
             let mut zsl_dst = zsl_dst;
+            #[cfg(unix)]
+            {
+                let mut bound_len = 0usize;
+                if let Some((raw, outcome)) =
+                    backend.next_frame_with_dmabuf(&mut |slot, fd, buf_len, src| {
+                        if let Some(zbuf) = zsl_dst.as_deref_mut() {
+                            zbuf.clear();
+                            zbuf.extend_from_slice(src);
+                        }
+                        if v.bind_imported_raw_dmabuf(slot, fd, buf_len, src.len())
+                            .is_ok()
+                        {
+                            bound_len = src.len();
+                            cam_backend::DmabufBindOutcome::BoundZeroCopy
+                        } else if let Ok(dst) = v.map_raw_upload_slice(src.len()) {
+                            dst.copy_from_slice(src);
+                            bound_len = src.len();
+                            cam_backend::DmabufBindOutcome::ConsumedCopy
+                        } else {
+                            cam_backend::DmabufBindOutcome::FallbackAlloc
+                        }
+                    })?
+                {
+                    match outcome {
+                        cam_backend::DmabufBindOutcome::BoundZeroCopy
+                        | cam_backend::DmabufBindOutcome::ConsumedCopy => {
+                            v.commit_preuploaded_raw(&raw, bound_len);
+                        }
+                        cam_backend::DmabufBindOutcome::FallbackAlloc => {
+                            if let Some(zbuf) = zsl_dst {
+                                zbuf.clear();
+                                zbuf.extend_from_slice(&raw.data);
+                            }
+                        }
+                    }
+                    return Ok(raw);
+                }
+            }
             let mut copied_len = 0usize;
             let (raw, direct) = backend.next_frame_with_sink(&mut |src| {
                 if let Some(zbuf) = zsl_dst.as_deref_mut() {
@@ -678,6 +731,7 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
                     };
                     let desired_mode = cam.preferred_mode_for_intent(intent);
                     if active_vid_mode != Some(desired_mode) {
+                        isp.release_imported_raw_buffers();
                         let _ = backend.stop_stream();
                         let fmt = backend
                             .start_stream_for_intent(intent)
@@ -841,6 +895,7 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
         // On RearUltrawide: test true 50MP (8160x6144) hardware mode if declared.
         if role == CameraRole::RearUltrawide {
             if let (Some(hw), Some(hh)) = (cam.hires_width, cam.hires_height) {
+                isp.release_imported_raw_buffers();
                 let _ = backend.stop_stream();
                 match backend.start_stream(hw, hh) {
                     Ok(()) => match backend.next_frame() {
@@ -886,6 +941,7 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
 
         // On Front (IMX615): test native 1920x1080 60fps high-frame-rate hardware stream!
         if role == CameraRole::Front {
+            isp.release_imported_raw_buffers();
             let _ = backend.stop_stream();
             if backend.start_stream(1920, 1080).is_ok() {
                 let t60 = Instant::now();
@@ -913,6 +969,7 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
                 ..Default::default()
             });
         }
+        isp.release_imported_raw_buffers();
         let _ = backend.stop_stream();
     }
 

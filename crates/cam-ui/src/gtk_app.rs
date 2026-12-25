@@ -728,6 +728,7 @@ impl CameraRuntime {
         let supports_2x = Self::role_supports_2x_crop(&self.profile, role);
         let intent = Self::desired_stream_intent_for(&self.state, supports_2x);
         self.zsl_ring.clear();
+        isp.release_imported_raw_buffers();
         let _ = self.backend.stop_stream();
         if let Err(e) = self.backend.select_camera(role) {
             let _ = event_tx.send(WorkerEvent::Toast(format!("切换镜头失败: {e}")));
@@ -1396,6 +1397,7 @@ fn spawn_camera_worker(
                         }
                         isp.release_nv12_dmabuf_pool();
                         isp.release_preview_dmabuf_pool();
+                        isp.release_imported_raw_buffers();
                         let _ = rt.backend.apply_controls(&CaptureControls {
                             flash_mode: FlashMode::Off,
                             torch_ratio: 0.0,
@@ -1801,7 +1803,12 @@ fn spawn_camera_worker(
                 Some(_) => format!("AF:SCAN({})", rt.focus_pos.unwrap_or(0)),
             };
             #[cfg(unix)]
-            let vf_tag = if dmabuf_out.is_some() { "ZC" } else { "CPU" };
+            let vf_tag = match (dmabuf_out.is_some(), isp.is_raw_dmabuf_active()) {
+                (true, true) => "ZC+RAW",
+                (true, false) => "ZC",
+                (false, true) => "CPU+RAW",
+                (false, false) => "CPU",
+            };
             #[cfg(not(unix))]
             let vf_tag = "CPU";
             let hud = format!(

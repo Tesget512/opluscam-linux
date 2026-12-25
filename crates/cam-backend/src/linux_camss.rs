@@ -2,12 +2,12 @@
 //! Qualcomm SM8450 `qcom-camss` (and compatible Media Controller pipelines).
 
 use crate::v4l2_mc::bayer_to_mbus_code_10;
-use crate::{BackendError, CaptureControls, StreamFormat};
+use crate::{BackendError, CaptureControls, DmabufBindOutcome, StreamFormat};
 use cam_core::{CameraProfile, DeviceProfile, RawFrame, StreamIntent};
 use std::ffi::CStr;
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -334,6 +334,17 @@ struct V4l2Buffer {
     request_fd: i32,
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct V4l2ExportBuffer {
+    kind: u32,
+    index: u32,
+    plane: u32,
+    flags: u32,
+    fd: i32,
+    reserved: [u32; 11],
+}
+
 const MEDIA_IOC_DEVICE_INFO: libc::c_ulong =
     iowr(b'|', 0x00, std::mem::size_of::<MediaDeviceInfo>());
 const MEDIA_IOC_SETUP_LINK: libc::c_ulong = iowr(b'|', 0x03, std::mem::size_of::<MediaLinkDesc>());
@@ -349,6 +360,7 @@ const VIDIOC_S_FMT: libc::c_ulong = iowr(b'V', 5, std::mem::size_of::<V4l2Format
 const VIDIOC_REQBUFS: libc::c_ulong = iowr(b'V', 8, std::mem::size_of::<V4l2RequestBuffers>());
 const VIDIOC_QUERYBUF: libc::c_ulong = iowr(b'V', 9, std::mem::size_of::<V4l2Buffer>());
 const VIDIOC_QBUF: libc::c_ulong = iowr(b'V', 15, std::mem::size_of::<V4l2Buffer>());
+const VIDIOC_EXPBUF: libc::c_ulong = iowr(b'V', 16, std::mem::size_of::<V4l2ExportBuffer>());
 const VIDIOC_DQBUF: libc::c_ulong = iowr(b'V', 17, std::mem::size_of::<V4l2Buffer>());
 const VIDIOC_STREAMON: libc::c_ulong = iow(b'V', 18, std::mem::size_of::<i32>());
 const VIDIOC_STREAMOFF: libc::c_ulong = iow(b'V', 19, std::mem::size_of::<i32>());
@@ -369,6 +381,7 @@ const _: () = assert!(std::mem::size_of::<V4l2SubdevSelection>() == 64);
 const _: () = assert!(std::mem::size_of::<V4l2Format>() == 208);
 const _: () = assert!(std::mem::size_of::<V4l2Buffer>() == 88);
 const _: () = assert!(std::mem::size_of::<V4l2Plane>() == 64);
+const _: () = assert!(std::mem::size_of::<V4l2ExportBuffer>() == 64);
 
 fn cstr_text(bytes: &[u8]) -> String {
     CStr::from_bytes_until_nul(bytes)
@@ -791,6 +804,7 @@ fn set_ctrl(file: &File, id: u32, value: i32) -> io::Result<()> {
 struct MmapBuffer {
     ptr: *mut u8,
     len: usize,
+    dmabuf_fd: Option<OwnedFd>,
 }
 
 impl Drop for MmapBuffer {
@@ -807,6 +821,7 @@ pub struct LiveCamssStream {
     vcm: Option<File>,
     video: File,
     buffers: Vec<MmapBuffer>,
+    held_buf: Option<u32>,
     cam: CameraProfile,
     width: u32,
     height: u32,
@@ -1109,9 +1124,37 @@ impl LiveCamssStream {
             if ptr == libc::MAP_FAILED {
                 return Err(BackendError::Io(io::Error::last_os_error()));
             }
+            let dmabuf_fd = {
+                let mut exp = V4l2ExportBuffer {
+                    kind: BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+                    index,
+                    plane: 0,
+                    flags: (libc::O_CLOEXEC | libc::O_RDWR) as u32,
+                    fd: -1,
+                    reserved: [0; 11],
+                };
+                if ioctl_call(&video, VIDIOC_EXPBUF, &mut exp).is_ok() && exp.fd >= 0 {
+                    Some(unsafe { OwnedFd::from_raw_fd(exp.fd) })
+                } else {
+                    let mut exp_ro = V4l2ExportBuffer {
+                        kind: BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+                        index,
+                        plane: 0,
+                        flags: (libc::O_CLOEXEC | libc::O_RDONLY) as u32,
+                        fd: -1,
+                        reserved: [0; 11],
+                    };
+                    if ioctl_call(&video, VIDIOC_EXPBUF, &mut exp_ro).is_ok() && exp_ro.fd >= 0 {
+                        Some(unsafe { OwnedFd::from_raw_fd(exp_ro.fd) })
+                    } else {
+                        None
+                    }
+                }
+            };
             buffers.push(MmapBuffer {
                 ptr: ptr.cast(),
                 len: length,
+                dmabuf_fd,
             });
         }
 
@@ -1129,6 +1172,7 @@ impl LiveCamssStream {
             vcm,
             video,
             buffers,
+            held_buf: None,
             cam: cam.clone(),
             width,
             height,
@@ -1271,13 +1315,18 @@ impl LiveCamssStream {
         Ok(frame)
     }
 
-    /// Zero-allocation V4L2 DQBUF fast path: passes the CAMSS MMAP RAW10 slice
-    /// directly to `write_raw` (e.g. Vulkan persistently mapped `raw_buf`)
-    /// without allocating or freeing a 12 MiB heap `Vec<u8>` every frame.
-    pub fn next_frame_with_sink(
-        &mut self,
-        write_raw: &mut dyn FnMut(&[u8]) -> bool,
-    ) -> Result<(RawFrame, bool), BackendError> {
+    fn release_held_buf(&mut self) -> Result<(), BackendError> {
+        if let Some(prev_idx) = self.held_buf.take() {
+            let mut q_planes = [V4l2Plane::default(); 1];
+            let mut qbuf = Self::make_buffer(prev_idx, &mut q_planes);
+            ioctl_call(&self.video, VIDIOC_QBUF, &mut qbuf)?;
+        }
+        Ok(())
+    }
+
+    fn dequeue_latest_index(&mut self) -> Result<u32, BackendError> {
+        self.release_held_buf()?;
+
         let mut pfd = libc::pollfd {
             fd: self.video.as_raw_fd(),
             events: libc::POLLIN,
@@ -1313,7 +1362,41 @@ impl LiveCamssStream {
             ioctl_call(&self.video, VIDIOC_DQBUF, &mut next)?;
             idx = next.index;
         }
+        Ok(idx)
+    }
 
+    fn make_raw_frame(&mut self, data: Vec<u8>) -> RawFrame {
+        let ts_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let seq = self.sequence;
+        self.sequence += 1;
+
+        RawFrame {
+            width: self.width,
+            height: self.height,
+            stride: self.stride,
+            bayer: self.cam.bayer_order,
+            black_level: self.cam.black_level,
+            white_level: self.cam.white_level,
+            exposure_us: self.current_exposure_us,
+            analogue_gain: self.current_gain,
+            focus_position: self.current_focus,
+            sequence: seq,
+            timestamp_ns: ts_ns,
+            data,
+        }
+    }
+
+    /// Zero-allocation V4L2 DQBUF fast path: passes the CAMSS MMAP RAW10 slice
+    /// directly to `write_raw` (e.g. Vulkan persistently mapped `raw_buf`)
+    /// without allocating or freeing a 12 MiB heap `Vec<u8>` every frame.
+    pub fn next_frame_with_sink(
+        &mut self,
+        write_raw: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<(RawFrame, bool), BackendError> {
+        let idx = self.dequeue_latest_index()?;
         let copy_len = (self.stride * self.height as usize).min(self.buffers[idx as usize].len);
         let src = unsafe { std::slice::from_raw_parts(self.buffers[idx as usize].ptr, copy_len) };
         let (data, direct) = if write_raw(src) {
@@ -1327,35 +1410,57 @@ impl LiveCamssStream {
         let mut qbuf = Self::make_buffer(idx, &mut q_planes);
         ioctl_call(&self.video, VIDIOC_QBUF, &mut qbuf)?;
 
-        let ts_ns = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0);
-        let seq = self.sequence;
-        self.sequence += 1;
+        Ok((self.make_raw_frame(data), direct))
+    }
 
-        Ok((
-            RawFrame {
-                width: self.width,
-                height: self.height,
-                stride: self.stride,
-                bayer: self.cam.bayer_order,
-                black_level: self.cam.black_level,
-                white_level: self.cam.white_level,
-                exposure_us: self.current_exposure_us,
-                analogue_gain: self.current_gain,
-                focus_position: self.current_focus,
-                sequence: seq,
-                timestamp_ns: ts_ns,
-                data,
-            },
-            direct,
-        ))
+    /// Zero-copy V4L2 `VIDIOC_EXPBUF` -> Vulkan external DMA-BUF fast path:
+    /// keeps the dequeued capture buffer pinned (`held_buf = Some(idx)`) while GPU
+    /// compute reads RAW10 directly from CAMSS DMA memory, and re-queues it on the
+    /// next capture call once the GPU fence has completed (zero memcpy, zero tearing).
+    pub fn next_frame_with_dmabuf(
+        &mut self,
+        bind_dmabuf: &mut dyn FnMut(usize, RawFd, usize, &[u8]) -> DmabufBindOutcome,
+    ) -> Result<Option<(RawFrame, DmabufBindOutcome)>, BackendError> {
+        if self.buffers.iter().all(|b| b.dmabuf_fd.is_none()) {
+            return Ok(None);
+        }
+        let idx = self.dequeue_latest_index()?;
+        let buf = &self.buffers[idx as usize];
+        let copy_len = (self.stride * self.height as usize).min(buf.len);
+        let src = unsafe { std::slice::from_raw_parts(buf.ptr, copy_len) };
+        let outcome = if let Some(ref owned_fd) = buf.dmabuf_fd {
+            bind_dmabuf(idx as usize, owned_fd.as_raw_fd(), buf.len, src)
+        } else {
+            DmabufBindOutcome::FallbackAlloc
+        };
+
+        let data = match outcome {
+            DmabufBindOutcome::BoundZeroCopy => {
+                // Keep V4L2 buffer pinned until next capture call (after GPU fence).
+                self.held_buf = Some(idx);
+                Vec::new()
+            }
+            DmabufBindOutcome::ConsumedCopy => {
+                let mut q_planes = [V4l2Plane::default(); 1];
+                let mut qbuf = Self::make_buffer(idx, &mut q_planes);
+                ioctl_call(&self.video, VIDIOC_QBUF, &mut qbuf)?;
+                Vec::new()
+            }
+            DmabufBindOutcome::FallbackAlloc => {
+                let cloned = src.to_vec();
+                let mut q_planes = [V4l2Plane::default(); 1];
+                let mut qbuf = Self::make_buffer(idx, &mut q_planes);
+                ioctl_call(&self.video, VIDIOC_QBUF, &mut qbuf)?;
+                cloned
+            }
+        };
+        Ok(Some((self.make_raw_frame(data), outcome)))
     }
 }
 
 impl Drop for LiveCamssStream {
     fn drop(&mut self) {
+        self.held_buf = None;
         let mut kind = BUF_TYPE_VIDEO_CAPTURE_MPLANE as i32;
         let _ = ioctl_call(&self.video, VIDIOC_STREAMOFF, &mut kind);
         self.buffers.clear();
