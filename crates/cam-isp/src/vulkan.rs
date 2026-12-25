@@ -3028,9 +3028,9 @@ mod tests {
             "dual-tap Pass 1 must populate 3A stats from NV12 pass"
         );
         // Verify non-black RGB pixels came out of BT.709 NV12 -> RGBA8 secondary tap.
-        let sum_rgb: u64 = dual_preview
-            .rgba8
-            .chunks_exact(4)
+        let (chunks, _) = dual_preview.rgba8.as_chunks::<4>();
+        let sum_rgb: u64 = chunks
+            .iter()
             .map(|p| p[0] as u64 + p[1] as u64 + p[2] as u64)
             .sum();
         assert!(sum_rgb > 0, "dual-tap preview RGBA8 must be non-black");
