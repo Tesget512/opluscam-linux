@@ -111,10 +111,11 @@ impl PreviewIspEngine {
     pub fn capture_raw_into_isp_with_zsl(
         &mut self,
         backend: &mut dyn CameraBackend,
-        mut zsl_dst: Option<&mut Vec<u8>>,
+        zsl_dst: Option<&mut Vec<u8>>,
     ) -> Result<RawFrame, cam_backend::BackendError> {
         #[cfg(feature = "vulkan")]
         if let Self::Vulkan(v) = self {
+            let mut zsl_dst = zsl_dst;
             let mut copied_len = 0usize;
             let (raw, direct) = backend.next_frame_with_sink(&mut |src| {
                 if let Some(zbuf) = zsl_dst.as_deref_mut() {

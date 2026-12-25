@@ -1913,8 +1913,8 @@ mod quad_bayer_tests {
             }
         }
         let region_contrast = |buf: &[u8], x0: usize, y0: usize, x1: usize, y1: usize| -> f64 {
-            let mut sum = 0.0;
-            let mut cnt = 0.0;
+            let mut sum: f64 = 0.0;
+            let mut cnt: f64 = 0.0;
             for y in y0..y1 {
                 for x in x0..x1 {
                     let a = buf[(y * w + x) * 3] as f64;
