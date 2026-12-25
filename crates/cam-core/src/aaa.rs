@@ -869,6 +869,15 @@ impl HybridAfController {
     }
 
     fn begin_fine_bracket(&mut self, center: u32, half_window: u32) -> u32 {
+        self.begin_fine_bracket_seeded(center, half_window, None)
+    }
+
+    fn begin_fine_bracket_seeded(
+        &mut self,
+        center: u32,
+        half_window: u32,
+        seed_sharpness: Option<f64>,
+    ) -> u32 {
         const PHI_INV: f64 = 0.618_033_988_749_895;
         let lo = center.saturating_sub(half_window).max(self.range_lo);
         let hi = (center + half_window).min(self.range_hi);
@@ -876,8 +885,14 @@ impl HybridAfController {
         self.fine_samples.clear();
         self.fine_lo = lo;
         self.fine_hi = hi;
-        self.best_pos = center.clamp(lo, hi);
-        self.best_sharpness = -1.0;
+        let clamped_center = center.clamp(lo, hi);
+        self.best_pos = clamped_center;
+        if let Some(s) = seed_sharpness.filter(|&s| s > 0.0) {
+            self.fine_samples.push((clamped_center, s));
+            self.best_sharpness = s;
+        } else {
+            self.best_sharpness = -1.0;
+        }
         let span = hi.saturating_sub(lo);
         let x1 = hi.saturating_sub(((span as f64) * PHI_INV).round() as u32);
         let x2 = (lo + ((span as f64) * PHI_INV).round() as u32).min(hi);
@@ -989,6 +1004,25 @@ impl HybridAfController {
                     self.probe_idx = 2;
                 }
                 if self.probe_idx == 2 {
+                    let (_, s_c) = self.probe_scores[0];
+                    let (p_p, s_p) = self.probe_scores[1];
+                    if s_p > s_c * 1.03 {
+                        // Plus probe is already clearly uphill: skip backward probe and climb immediately.
+                        self.phase = HybridAfPhase::HillClimb;
+                        self.climb_step = delta;
+                        self.climb_dir = 1;
+                        self.decline_count = 0;
+                        self.best_pos = p_p;
+                        self.best_sharpness = s_p;
+                        self.prev_sharpness = s_p;
+                        let next = (p_p + delta).min(self.range_hi);
+                        if next == p_p {
+                            return Some(self.begin_fine_bracket_seeded(p_p, delta, Some(s_p)));
+                        }
+                        self.settle_remaining = self.settle_for_jump(next);
+                        self.current_pos = next;
+                        return Some(self.current_pos);
+                    }
                     let minus = self.probe_center.saturating_sub(delta).max(self.range_lo);
                     if minus != self.probe_center {
                         self.settle_remaining = self.settle_for_jump(minus);
@@ -1085,7 +1119,11 @@ impl HybridAfController {
                 };
                 if early_stop || self.decline_count >= 2 || hit_bound {
                     let half_w = self.climb_step.min(self.cal.coarse_step * 2);
-                    return Some(self.begin_fine_bracket(self.best_pos, half_w));
+                    return Some(self.begin_fine_bracket_seeded(
+                        self.best_pos,
+                        half_w,
+                        Some(self.best_sharpness),
+                    ));
                 }
                 let next = next_i as u32;
                 self.settle_remaining = self.settle_for_jump(next);
@@ -1106,7 +1144,11 @@ impl HybridAfController {
                     || self.decline_count >= 2
                     || self.current_pos + self.climb_step > self.range_hi
                 {
-                    return Some(self.begin_fine_bracket(self.best_pos, self.climb_step));
+                    return Some(self.begin_fine_bracket_seeded(
+                        self.best_pos,
+                        self.climb_step,
+                        Some(self.best_sharpness),
+                    ));
                 }
                 let next = self.current_pos + self.climb_step;
                 self.settle_remaining = self.settle_for_jump(next);
@@ -1115,7 +1157,7 @@ impl HybridAfController {
             }
             HybridAfPhase::PdafJump => {
                 let half_win = (self.cal.fine_step * 3).max(28);
-                Some(self.begin_fine_bracket(self.current_pos, half_win))
+                Some(self.begin_fine_bracket_seeded(self.current_pos, half_win, Some(sharpness)))
             }
             HybridAfPhase::FineBracket => {
                 const PHI_INV: f64 = 0.618_033_988_749_895;
@@ -1135,8 +1177,15 @@ impl HybridAfController {
 
                 // Golden-section interval contraction once both interior points are scored.
                 let tol = (self.cal.fine_step * 2).max(16);
+                let tight_bracket = (self.cal.fine_step * 4).max(32);
                 if let (Some(s1), Some(s2)) = (self.fine_s1, self.fine_s2) {
-                    if self.fine_hi.saturating_sub(self.fine_lo) <= tol
+                    let center_brackets_peak = self.best_pos > self.fine_x1
+                        && self.best_pos < self.fine_x2
+                        && self.best_sharpness >= s1
+                        && self.best_sharpness >= s2
+                        && self.fine_x2.saturating_sub(self.fine_x1) <= tight_bracket;
+                    if center_brackets_peak
+                        || self.fine_hi.saturating_sub(self.fine_lo) <= tol
                         || self.fine_samples.len() >= 8
                     {
                         return self.finish_lock(luma);
