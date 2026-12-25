@@ -4,7 +4,8 @@
 use cam_backend::{CameraBackend, CaptureControls, V4l2McBackend};
 use cam_core::{
     AeState, AspectRatio, AwbController, CameraMode, CameraRole, CdafController, ColorFilter,
-    DeviceProfile, FlashMode, RawFrame, SensorCalibration, StillFormat, VideoCodec, VideoProfile,
+    DeviceProfile, FlashMode, RawFrame, SensorCalibration, StillFormat, StreamIntent, VideoCodec,
+    VideoProfile,
 };
 use cam_isp::{
     process_preview_cpu, process_preview_exact, IspConfig, IspError, IspOutput, LensShadingGrid,
@@ -64,6 +65,82 @@ impl PreviewIspEngine {
             #[cfg(feature = "vulkan")]
             Self::Vulkan(v) => v.supports_nv12_dmabuf(),
             Self::Cpu => false,
+        }
+    }
+
+    pub fn supports_preview_dmabuf(&self) -> bool {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(v) => v.supports_preview_dmabuf(),
+            Self::Cpu => false,
+        }
+    }
+
+    pub fn release_preview_dmabuf_pool(&mut self) {
+        #[cfg(feature = "vulkan")]
+        if let Self::Vulkan(v) = self {
+            v.release_preview_dmabuf_pool();
+        }
+    }
+
+    #[cfg(all(unix, feature = "vulkan"))]
+    pub fn process_preview_dmabuf(
+        &mut self,
+        raw: &RawFrame,
+        cfg: &IspConfig,
+        dst_w: u32,
+        dst_h: u32,
+    ) -> Result<cam_isp::vulkan::DmabufPreviewOutput, IspError> {
+        match self {
+            Self::Vulkan(v) => v.process_preview_dmabuf(raw, cfg, dst_w, dst_h),
+            Self::Cpu => Err(IspError::VulkanUnavailable(
+                "DMA-BUF preview requires Vulkan backend".into(),
+            )),
+        }
+    }
+
+    #[cfg(all(unix, feature = "vulkan"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_preview_dmabuf_and_nv12_dmabuf(
+        &mut self,
+        raw: &RawFrame,
+        preview_cfg: &IspConfig,
+        pw: u32,
+        ph: u32,
+        video_cfg: &IspConfig,
+        nv12_slot_index: usize,
+    ) -> Result<(cam_isp::vulkan::DmabufPreviewOutput, usize), IspError> {
+        match self {
+            Self::Vulkan(v) => v.process_preview_dmabuf_and_nv12_dmabuf(
+                raw,
+                preview_cfg,
+                pw,
+                ph,
+                video_cfg,
+                nv12_slot_index,
+            ),
+            Self::Cpu => Err(IspError::VulkanUnavailable(
+                "DMA-BUF dual dispatch requires Vulkan backend".into(),
+            )),
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn process_nv12_dmabuf(
+        &mut self,
+        raw: &RawFrame,
+        video_cfg: &IspConfig,
+        slot_index: usize,
+    ) -> Result<usize, IspError> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(v) => v.process_nv12_dmabuf(raw, video_cfg, slot_index),
+            Self::Cpu => {
+                let _ = (raw, video_cfg, slot_index);
+                Err(IspError::VulkanUnavailable(
+                    "DMA-BUF NV12 dispatch requires Vulkan backend".into(),
+                ))
+            }
         }
     }
 
@@ -511,20 +588,6 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
             }
 
             if !probe_ffmpeg_encoders().is_empty() {
-                // Switch AE back to 30fps video shutter ceiling so dynamic VBLANK shrinks
-                // from 66ms (15fps dim-photo) back to full 30fps sensor cadence before recording.
-                ae.configure_pipeline(true, 30);
-                let _ = backend.apply_controls(&CaptureControls {
-                    exposure_us: Some(ae.exposure_us),
-                    analogue_gain: Some(ae.analogue_gain),
-                    focus_position: focus_pos,
-                    flash_mode: FlashMode::Off,
-                    torch_ratio,
-                });
-                for _ in 0..3 {
-                    let _ = backend.next_frame();
-                }
-
                 let video_tiers = [
                     ("vid_720p30.mp4", VideoProfile::hd_720_30(VideoCodec::Hevc)),
                     ("vid_720p60.mp4", VideoProfile::hd_720_60(VideoCodec::Hevc)),
@@ -543,7 +606,33 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
                         VideoProfile::cinema_21x9_24(VideoCodec::Hevc),
                     ),
                 ];
+                let mut active_vid_mode: Option<(u32, u32, u32)> = None;
                 for (fname, vp) in video_tiers {
+                    let intent = StreamIntent::Video {
+                        target_width: vp.width,
+                        target_height: vp.height,
+                        target_fps: vp.fps,
+                    };
+                    let desired_mode = cam.preferred_mode_for_intent(intent);
+                    if active_vid_mode != Some(desired_mode) {
+                        let _ = backend.stop_stream();
+                        let fmt = backend
+                            .start_stream_for_intent(intent)
+                            .map_err(|e| format!("start video stream {fname}: {e}"))?;
+                        ae.configure_pipeline(true, vp.fps.max(fmt.fps));
+                        let _ = backend.apply_controls(&CaptureControls {
+                            exposure_us: Some(ae.exposure_us),
+                            analogue_gain: Some(ae.analogue_gain),
+                            focus_position: focus_pos,
+                            flash_mode: FlashMode::Off,
+                            torch_ratio,
+                        });
+                        for _ in 0..4 {
+                            let _ = backend.next_frame();
+                        }
+                        active_vid_mode = Some(desired_mode);
+                    }
+
                     let mp4_path = out_dir.join(fname);
                     let opts = LiveVideoOptions {
                         width: vp.width,
@@ -554,8 +643,6 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
                         with_audio: false,
                         rotation_deg: 90,
                     };
-                    let mut rec = LiveVideoRecorder::start_with_options(&mp4_path, &opts)
-                        .map_err(|e| format!("start video {fname}: {e}"))?;
                     let lsc_nodes = awb.calibration.shading_at(awb.shown_ct, ae.digital_gain);
                     let vcfg = IspConfig {
                         wb_gains: wb,
@@ -567,32 +654,119 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
                         color_filter: ColorFilter::Original,
                         ..IspConfig::default()
                     };
-                    let t_vid = Instant::now();
-                    let n_frames = 15usize;
-                    for i in 0..n_frames {
-                        let raw = backend
-                            .next_frame()
-                            .map_err(|e| format!("{fname} frame {i}: {e}"))?;
-                        let nv12 = isp
-                            .process_nv12_exact(&raw, &vcfg, vp.width, vp.height)
-                            .map_err(|e| format!("{fname} nv12 {i}: {e}"))?;
-                        rec.push_nv12(&nv12)
-                            .map_err(|e| format!("{fname} push {i}: {e}"))?;
+                    let n_frames: usize = if vp.fps >= 60 { 60 } else { 30 };
+
+                    // Prefer zero-copy Vulkan DMA-BUF -> Iris VPU20 (/dev/video1) V4L2 M2M!
+                    let mut dmabuf_done = false;
+                    #[cfg(target_os = "linux")]
+                    if isp.supports_nv12_dmabuf() {
+                        if let Ok(mut enc) = cam_video::V4l2M2mEncoder::open(&mp4_path, &opts, true)
+                        {
+                            let g = enc.geometry();
+                            if let Ok(dmabuf_fds) = isp.prepare_nv12_dmabuf_pool(
+                                g.visible_width,
+                                g.visible_height,
+                                g.stride_bytes,
+                                g.aligned_height,
+                                g.slot_count,
+                            ) {
+                                let t_vid = Instant::now();
+                                let mut failed: Option<String> = None;
+                                for i in 0..n_frames {
+                                    let raw = match backend.next_frame() {
+                                        Ok(r) => r,
+                                        Err(e) => {
+                                            failed = Some(format!("frame {i}: {e}"));
+                                            break;
+                                        }
+                                    };
+                                    let slot = match enc.acquire_output_slot() {
+                                        Ok(s) => s,
+                                        Err(e) => {
+                                            failed = Some(format!("slot {i}: {e}"));
+                                            break;
+                                        }
+                                    };
+                                    let bytesused = match isp.process_nv12_dmabuf(&raw, &vcfg, slot)
+                                    {
+                                        Ok(b) => b,
+                                        Err(e) => {
+                                            failed = Some(format!("isp dmabuf {i}: {e}"));
+                                            break;
+                                        }
+                                    };
+                                    let fd = dmabuf_fds[slot].0;
+                                    let pts_us = t_vid.elapsed().as_micros() as u64;
+                                    if let Err(e) =
+                                        enc.submit_dmabuf_slot(slot, fd, bytesused, pts_us)
+                                    {
+                                        failed = Some(format!("submit dmabuf {i}: {e}"));
+                                        break;
+                                    }
+                                }
+                                let vid_sec = t_vid.elapsed().as_secs_f64();
+                                let sum_res = enc.finish();
+                                isp.release_nv12_dmabuf_pool();
+                                match (failed, sum_res) {
+                                    (None, Ok(summary)) => {
+                                        println!(
+                                            "  Video {:22} {}x{}@{}fps (V4L2_MEMORY_DMABUF {:?}): {} B, {}f in {:.2}s ({:.1} fps)",
+                                            fname,
+                                            vp.width,
+                                            vp.height,
+                                            vp.fps,
+                                            summary.encoder,
+                                            summary.bytes_on_disk,
+                                            summary.frames_written,
+                                            vid_sec,
+                                            n_frames as f64 / vid_sec.max(1e-6)
+                                        );
+                                        dmabuf_done = true;
+                                    }
+                                    (Some(err), _) => {
+                                        eprintln!(
+                                            "  [fallback] {fname} V4L2_MEMORY_DMABUF failed ({err}), retrying MMAP/ffmpeg"
+                                        );
+                                    }
+                                    (None, Err(e)) => {
+                                        eprintln!(
+                                            "  [fallback] {fname} V4L2_MEMORY_DMABUF finish failed ({e}), retrying MMAP/ffmpeg"
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     }
-                    let vid_sec = t_vid.elapsed().as_secs_f64();
-                    let summary = rec.finish().map_err(|e| format!("finish {fname}: {e}"))?;
-                    println!(
-                        "  Video {:22} {}x{}@{}fps ({:?}): {} B, {}f in {:.2}s ({:.1} fps)",
-                        fname,
-                        vp.width,
-                        vp.height,
-                        vp.fps,
-                        summary.encoder,
-                        summary.bytes_on_disk,
-                        summary.frames_written,
-                        vid_sec,
-                        n_frames as f64 / vid_sec.max(1e-6)
-                    );
+
+                    if !dmabuf_done {
+                        let mut rec = LiveVideoRecorder::start_with_options(&mp4_path, &opts)
+                            .map_err(|e| format!("start video {fname}: {e}"))?;
+                        let t_vid = Instant::now();
+                        for i in 0..n_frames {
+                            let raw = backend
+                                .next_frame()
+                                .map_err(|e| format!("{fname} frame {i}: {e}"))?;
+                            let nv12 = isp
+                                .process_nv12_exact(&raw, &vcfg, vp.width, vp.height)
+                                .map_err(|e| format!("{fname} nv12 {i}: {e}"))?;
+                            rec.push_nv12(&nv12)
+                                .map_err(|e| format!("{fname} push {i}: {e}"))?;
+                        }
+                        let vid_sec = t_vid.elapsed().as_secs_f64();
+                        let summary = rec.finish().map_err(|e| format!("finish {fname}: {e}"))?;
+                        println!(
+                            "  Video {:22} {}x{}@{}fps ({:?}): {} B, {}f in {:.2}s ({:.1} fps)",
+                            fname,
+                            vp.width,
+                            vp.height,
+                            vp.fps,
+                            summary.encoder,
+                            summary.bytes_on_disk,
+                            summary.frames_written,
+                            vid_sec,
+                            n_frames as f64 / vid_sec.max(1e-6)
+                        );
+                    }
                 }
             }
         }
@@ -604,8 +778,13 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
                 match backend.start_stream(hw, hh) {
                     Ok(()) => match backend.next_frame() {
                         Ok(raw50) => {
+                            let lsc50 = awb.calibration.shading_at(awb.shown_ct, ae.digital_gain);
                             let cfg50 = IspConfig {
                                 wb_gains: wb,
+                                ccm: awb.ccm,
+                                lsc: LensShadingGrid::from_nodes(lsc50),
+                                digital_gain: ae.digital_gain,
+                                is_quad_bayer: cam.is_quad_bayer_mode(raw50.width, raw50.height),
                                 rotation_cw: cam.upright_rotation_cw(),
                                 undistort: cam.distortion.clone(),
                                 ..IspConfig::default()
@@ -620,7 +799,8 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
                                     let p = out_dir.join("rear_ultrawide_50mp.jpg");
                                     let _ = fs::write(&p, &jb);
                                     println!(
-                                        "  50MP S5KJN1 OK: raw={}x{} ({} B) -> JPEG {} ({} B)",
+                                        "  50MP S5KJN1 OK (quad_bayer={}): raw={}x{} ({} B) -> JPEG {} ({} B)",
+                                        cfg50.is_quad_bayer,
                                         raw50.width,
                                         raw50.height,
                                         raw50.data.len(),

@@ -134,6 +134,7 @@ width = 8160
 height = 6144
 fps = 10
 is_video = false
+is_quad_bayer = true
 
 [cameras.analogue_gain]
 m0 = 1

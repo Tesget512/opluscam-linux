@@ -858,6 +858,7 @@ impl GalleryOverlay {
                 for (i, item) in list.iter().take(48).enumerate() {
                     let btn = gtk4::Button::new();
                     btn.add_css_class("gallery-thumb-btn");
+                    btn.set_overflow(gtk4::Overflow::Hidden);
                     if i == active {
                         btn.add_css_class("active");
                     }

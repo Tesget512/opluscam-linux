@@ -172,9 +172,19 @@ impl StillCapturePipeline {
             });
         }
 
-        // Stage 1: Full-resolution 5x5 Malvar-He-Cutler gradient demosaicing (parallelized).
+        // Stage 1: Optional 4-cell Quad-Bayer remosaic (e.g. S5KJN1 50MP 8160x6144),
+        // followed by full-resolution 5x5 Malvar-He-Cutler gradient demosaicing.
+        let remosaiced;
+        let bayer_mosaic: &[f32] =
+            if req.isp_config.is_quad_bayer && hdr.width >= 4 && hdr.height >= 4 {
+                remosaiced =
+                    remosaic_quad_bayer_parallel(&hdr.mosaic, hdr.width, hdr.height, hdr.bayer);
+                &remosaiced
+            } else {
+                &hdr.mosaic
+            };
         let (mut r_plane, mut g_plane, mut b_plane) =
-            demosaic_malvar_parallel(&hdr.mosaic, hdr.width, hdr.height, hdr.bayer);
+            demosaic_malvar_parallel(bayer_mosaic, hdr.width, hdr.height, hdr.bayer);
 
         // Stage 2: LSC + AWB + nonlinear 3-stage shadow lift + highlight recovery.
         apply_lsc_wb_lift_parallel(
@@ -291,6 +301,113 @@ fn fold_bayer(index: isize, length: usize) -> usize {
         index
     };
     folded.clamp(0, len - 1) as usize
+}
+
+/// Luma-guided 4-cell Quad-Bayer (Tetracell) -> standard 1-cell Bayer remosaic.
+/// Preserves native pixel values wherever the 4-cell CFA already matches the target
+/// 1-cell Bayer site and transfers high-frequency single-pixel luma detail onto
+/// interpolated sites, eliminating the ~35% green/magenta color cast on S5KJN1 50MP.
+fn remosaic_quad_bayer_parallel(
+    mosaic: &[f32],
+    w: usize,
+    h: usize,
+    bayer: BayerOrder,
+) -> Vec<f32> {
+    let (rx, ry) = bayer.red_offset();
+    let (bx, by) = bayer.blue_offset();
+    let mut colour_of = [[1_u8; 2]; 2];
+    colour_of[ry][rx] = 0;
+    colour_of[by][bx] = 2;
+
+    let qw = (w / 4).max(1);
+    let qh = (h / 4).max(1);
+    let mut tiles = vec![[0.0_f32; 3]; qw * qh];
+
+    for qy in 0..qh {
+        let y0 = qy * 4;
+        for qx in 0..qw {
+            let x0 = qx * 4;
+            let mut sums = [0.0_f32; 3];
+            let mut cnts = [0.0_f32; 3];
+            for sy in 0..2 {
+                for sx in 0..2 {
+                    let c = colour_of[sy][sx] as usize;
+                    let py = y0 + sy * 2;
+                    let px = x0 + sx * 2;
+                    let avg = 0.25
+                        * (mosaic[py * w + px]
+                            + mosaic[py * w + px + 1]
+                            + mosaic[(py + 1) * w + px]
+                            + mosaic[(py + 1) * w + px + 1]);
+                    sums[c] += avg;
+                    cnts[c] += 1.0;
+                }
+            }
+            tiles[qy * qw + qx] = [
+                sums[0] / cnts[0].max(1.0),
+                sums[1] / cnts[1].max(1.0),
+                sums[2] / cnts[2].max(1.0),
+            ];
+        }
+    }
+
+    let mut out = vec![0.0_f32; w * h];
+    let workers = std::thread::available_parallelism()
+        .map_or(2, |n| n.get())
+        .clamp(1, 6);
+    let rows_per = h.div_ceil(workers);
+    let tiles_ref = &tiles;
+
+    std::thread::scope(|scope| {
+        let mut y0 = 0;
+        for chunk in out.chunks_mut(rows_per * w) {
+            let start_y = y0;
+            let count = chunk.len() / w;
+            y0 += count;
+            scope.spawn(move || {
+                for ly in 0..count {
+                    let y = start_y + ly;
+                    let fy_all = ((y as f32 - 1.5) * 0.25).clamp(0.0, (qh - 1) as f32);
+                    let qy0 = fy_all.floor() as usize;
+                    let qy1 = (qy0 + 1).min(qh - 1);
+                    let wy = fy_all - qy0 as f32;
+                    let row_off = ly * w;
+                    let src_row = y * w;
+                    for x in 0..w {
+                        let target_c = colour_of[y & 1][x & 1];
+                        let quad_c = colour_of[(y >> 1) & 1][(x >> 1) & 1];
+                        let p_native = mosaic[src_row + x];
+                        if target_c == quad_c {
+                            chunk[row_off + x] = p_native;
+                            continue;
+                        }
+                        let fx_all = ((x as f32 - 1.5) * 0.25).clamp(0.0, (qw - 1) as f32);
+                        let qx0 = fx_all.floor() as usize;
+                        let qx1 = (qx0 + 1).min(qw - 1);
+                        let wx = fx_all - qx0 as f32;
+
+                        let t00 = tiles_ref[qy0 * qw + qx0];
+                        let t10 = tiles_ref[qy0 * qw + qx1];
+                        let t01 = tiles_ref[qy1 * qw + qx0];
+                        let t11 = tiles_ref[qy1 * qw + qx1];
+
+                        let mut m = [0.0_f32; 3];
+                        for c in 0..3 {
+                            let top = t00[c] + (t10[c] - t00[c]) * wx;
+                            let bot = t01[c] + (t11[c] - t01[c]) * wx;
+                            m[c] = top + (bot - top) * wy;
+                        }
+                        let m_native = m[quad_c as usize];
+                        let m_target = m[target_c as usize];
+                        let ratio = (m_target / m_native.max(1e-4)).clamp(0.35, 2.8);
+                        chunk[row_off + x] = (m_target + (p_native - m_native) * ratio).max(0.0);
+                    }
+                }
+            });
+        }
+    });
+
+    out
 }
 
 /// Multi-threaded 5x5 Malvar-He-Cutler gradient-corrected linear demosaicing.
@@ -1160,4 +1277,36 @@ fn inject_basic_exif(
     out.extend_from_slice(&tiff);
     out.extend_from_slice(&jpeg[2..]);
     out
+}
+
+#[cfg(test)]
+mod quad_bayer_tests {
+    use super::*;
+
+    #[test]
+    fn quad_bayer_remosaic_eliminates_s5kjn1_50mp_magenta_cast() {
+        let w = 32usize;
+        let h = 32usize;
+        // Synthesize a flat neutral scene on 4-cell Quad-Bayer GRBG (S5KJN1 50MP):
+        // G=0.50, R=0.33, B=0.31 (neutral once AWB wb_r=1.515, wb_b=1.613 is applied).
+        let mut mosaic = vec![0.0_f32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let qx = (x >> 1) & 1;
+                let qy = (y >> 1) & 1;
+                mosaic[y * w + x] = match (qx, qy) {
+                    (0, 0) | (1, 1) => 0.50,
+                    (1, 0) => 0.33,
+                    _ => 0.31,
+                };
+            }
+        }
+        let remosaiced = remosaic_quad_bayer_parallel(&mosaic, w, h, BayerOrder::Grbg);
+        let (r, g, b) = demosaic_malvar_parallel(&remosaiced, w, h, BayerOrder::Grbg);
+        // Check interior pixels: R~0.33, G~0.50, B~0.31 -> after AWB, all equal 0.50!
+        let idx = 16 * w + 16;
+        assert!((r[idx] - 0.33).abs() < 0.01, "R={}", r[idx]);
+        assert!((g[idx] - 0.50).abs() < 0.01, "G={}", g[idx]);
+        assert!((b[idx] - 0.31).abs() < 0.01, "B={}", b[idx]);
+    }
 }

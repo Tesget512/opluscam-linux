@@ -169,15 +169,42 @@ pub fn process_preview_exact(
             let in_bounds = (0.0..=1.0).contains(&u_raw) && (0.0..=1.0).contains(&v_raw);
             let u = u_raw.clamp(0.0, 1.0);
             let v = v_raw.clamp(0.0, 1.0);
-            let sx =
-                ((u * src_w.saturating_sub(1) as f32) as usize).min(src_w.saturating_sub(2)) & !1;
-            let sy =
-                ((v * src_h.saturating_sub(1) as f32) as usize).min(src_h.saturating_sub(2)) & !1;
-
-            let p00 = read_raw10_packed(raw, sx, sy, black, inv_span);
-            let p10 = read_raw10_packed(raw, sx + 1, sy, black, inv_span);
-            let p01 = read_raw10_packed(raw, sx, sy + 1, black, inv_span);
-            let p11 = read_raw10_packed(raw, sx + 1, sy + 1, black, inv_span);
+            let (sx, sy, p00, p10, p01, p11) = if cfg.is_quad_bayer && src_w >= 4 && src_h >= 4 {
+                let qx = ((u * src_w.saturating_sub(1) as f32) as usize)
+                    .min(src_w.saturating_sub(4))
+                    & !3;
+                let qy = ((v * src_h.saturating_sub(1) as f32) as usize)
+                    .min(src_h.saturating_sub(4))
+                    & !3;
+                let b00 = 0.5
+                    * (read_raw10_packed(raw, qx, qy, black, inv_span)
+                        + read_raw10_packed(raw, qx + 1, qy + 1, black, inv_span));
+                let b10 = 0.5
+                    * (read_raw10_packed(raw, qx + 2, qy, black, inv_span)
+                        + read_raw10_packed(raw, qx + 3, qy + 1, black, inv_span));
+                let b01 = 0.5
+                    * (read_raw10_packed(raw, qx, qy + 2, black, inv_span)
+                        + read_raw10_packed(raw, qx + 1, qy + 3, black, inv_span));
+                let b11 = 0.5
+                    * (read_raw10_packed(raw, qx + 2, qy + 2, black, inv_span)
+                        + read_raw10_packed(raw, qx + 3, qy + 3, black, inv_span));
+                (qx, qy, b00, b10, b01, b11)
+            } else {
+                let bx = ((u * src_w.saturating_sub(1) as f32) as usize)
+                    .min(src_w.saturating_sub(2))
+                    & !1;
+                let by = ((v * src_h.saturating_sub(1) as f32) as usize)
+                    .min(src_h.saturating_sub(2))
+                    & !1;
+                (
+                    bx,
+                    by,
+                    read_raw10_packed(raw, bx, by, black, inv_span),
+                    read_raw10_packed(raw, bx + 1, by, black, inv_span),
+                    read_raw10_packed(raw, bx, by + 1, black, inv_span),
+                    read_raw10_packed(raw, bx + 1, by + 1, black, inv_span),
+                )
+            };
             let mut linear_rgb = if in_bounds {
                 let mut rgb = match raw.bayer {
                     BayerOrder::Rggb => [p00, 0.5 * (p10 + p01), p11],

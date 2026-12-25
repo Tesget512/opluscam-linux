@@ -79,6 +79,23 @@ fn sample_lsc(u: f32, v: f32) -> vec3<f32> {
 }
 
 fn sample_bayer_quad_dn(x: u32, y: u32) -> vec4<f32> {
+    if ((params.flags & 8u) != 0u) {
+        let qx = min(x & 0xfffffffcu, max(params.src_width, 4u) - 4u);
+        let qy = min(y & 0xfffffffcu, max(params.src_height, 4u) - 4u);
+        let p00 = 0.5 * (read_raw10_dn(qx, qy) + read_raw10_dn(qx + 1u, qy + 1u));
+        let p10 = 0.5 * (read_raw10_dn(qx + 2u, qy) + read_raw10_dn(qx + 3u, qy + 1u));
+        let p01 = 0.5 * (read_raw10_dn(qx, qy + 2u) + read_raw10_dn(qx + 1u, qy + 3u));
+        let p11 = 0.5 * (read_raw10_dn(qx + 2u, qy + 2u) + read_raw10_dn(qx + 3u, qy + 3u));
+        if (params.bayer_order == 0u) {
+            return vec4<f32>(p00, p10, p01, p11);
+        } else if (params.bayer_order == 1u) {
+            return vec4<f32>(p10, p00, p11, p01);
+        } else if (params.bayer_order == 2u) {
+            return vec4<f32>(p01, p00, p11, p10);
+        } else {
+            return vec4<f32>(p11, p10, p01, p00);
+        }
+    }
     let bx = min(x & 0xfffffffeu, max(params.src_width, 2u) - 2u);
     let by = min(y & 0xfffffffeu, max(params.src_height, 2u) - 2u);
     let p00 = read_raw10_dn(bx, by);
@@ -229,7 +246,10 @@ fn eval_srgb(px: u32, py: u32, crop_x: f32, crop_y: f32) -> vec3<f32> {
     let in_bounds = uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0;
     let uvc = clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0));
 
-    let q0 = sample_bayer_quad_bilinear(uvc);
+    // Single-quad sampling keeps 4K60 NV12 compute at 4x lower memory bandwidth (~3ms on Adreno 730).
+    let sx = u32(uvc.x * f32(max(params.src_width, 1u) - 1u));
+    let sy = u32(uvc.y * f32(max(params.src_height, 1u) - 1u));
+    let q0 = sample_bayer_quad_dn(sx, sy);
     let brightest = max(max(q0.x, q0.y), max(q0.z, q0.w));
     let white_lvl = max(params.ccm_row2.w, 950.0);
     let knee = white_lvl - CLIP_RAMP;

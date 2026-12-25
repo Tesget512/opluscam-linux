@@ -115,6 +115,8 @@ pub struct SensorModeProfile {
     pub is_video: bool,
     #[serde(default)]
     pub supports_pdaf: bool,
+    #[serde(default)]
+    pub is_quad_bayer: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -165,6 +167,14 @@ impl CameraProfile {
         (360 - (self.rotation_ccw % 360)) % 360
     }
 
+    /// Returns true if the active sensor dimensions `(width, height)` correspond to
+    /// an un-remosaiced 4-cell Quad-Bayer / Tetracell mode (e.g. S5KJN1 50MP 8160x6144).
+    pub fn is_quad_bayer_mode(&self, width: u32, height: u32) -> bool {
+        self.modes
+            .iter()
+            .any(|m| m.is_quad_bayer && m.width == width && m.height == height)
+    }
+
     /// Selects the preferred `(width, height, fps)` sensor readout mode for a
     /// `StreamIntent`, keeping Photo, HiRes, and Video pipelines distinct while
     /// falling back cleanly to `default_width x default_height` when no dedicated
@@ -195,13 +205,20 @@ impl CameraProfile {
                 let req_long = target_width.max(target_height);
                 let req_short = target_width.min(target_height);
                 // Prefer a dedicated video mode meeting both resolution and FPS with minimal readout cost.
+                // Reserve high-speed (>60fps, e.g. 4x4-binned 1920x1088@240) modes for slow-motion
+                // (>60fps) requests so standard 30/60fps video uses superior 2x2-binned 4K60 readout.
                 let best_video = self
                     .modes
                     .iter()
                     .filter(|m| {
                         let ml = m.width.max(m.height);
                         let ms = m.width.min(m.height);
-                        m.is_video && ml >= req_long && ms >= req_short && m.fps >= target_fps
+                        let high_speed_ok = target_fps > 60 || m.fps <= 60;
+                        m.is_video
+                            && high_speed_ok
+                            && ml >= req_long
+                            && ms >= req_short
+                            && m.fps >= target_fps
                     })
                     .min_by_key(|m| (m.width as u64) * (m.height as u64));
                 if let Some(m) = best_video {
@@ -378,7 +395,15 @@ mod tests {
                 target_height: 1080,
                 target_fps: 60,
             }),
-            (1920, 1088, 60)
+            (4096, 2304, 60)
+        );
+        assert_eq!(
+            main.preferred_mode_for_intent(StreamIntent::Video {
+                target_width: 1920,
+                target_height: 1080,
+                target_fps: 120,
+            }),
+            (1920, 1088, 120)
         );
         assert_eq!(
             main.preferred_mode_for_intent(StreamIntent::Video {
@@ -408,5 +433,7 @@ mod tests {
             uw.preferred_mode_for_intent(StreamIntent::HiRes),
             (8160, 6144, 10)
         );
+        assert!(uw.is_quad_bayer_mode(8160, 6144));
+        assert!(!uw.is_quad_bayer_mode(4080, 3072));
     }
 }

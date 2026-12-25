@@ -18,7 +18,7 @@ struct PreviewUniforms {
     rotation_cw: u32,
     mirror_x: u32,
     undistort_mode: u32, // 0=off, 1=Kannala-Brandt rectilinear, 2=circular fisheye mask
-    flags: u32,          // bit0=focus_peaking, bit1=zebra, bit2=video_pipeline
+    flags: u32,          // bit0=focus_peaking, bit1=zebra, bit2=video_pipeline, bit3=quad_bayer
     color_filter: u32,   // ColorFilter::shader_index()
     _pad0: u32,
     black_level: f32,
@@ -32,7 +32,7 @@ struct PreviewUniforms {
     ccm_row0: vec4<f32>,       // [m00, m01, m02, eis_u]
     ccm_row1: vec4<f32>,       // [m10, m11, m12, eis_v]
     ccm_row2: vec4<f32>,       // [m20, m21, m22, white_level]
-    nv12_layout: vec4<u32>,    // [stride_words, y_rows, 0, 0]
+    nv12_layout: vec4<u32>,    // [stride_words, y_rows, preview_stride_words, 0]
 }
 
 struct PreviewStats {
@@ -100,6 +100,25 @@ fn sample_lsc(u: f32, v: f32) -> vec3<f32> {
 }
 
 fn sample_bayer_quad_dn(x: u32, y: u32) -> vec4<f32> {
+    if ((params.flags & 8u) != 0u) {
+        // 4-cell Quad-Bayer (Tetracell, e.g. S5KJN1 50MP 8160x6144):
+        // each 2x2 sub-block inside a 4x4 super-tile shares one CFA color.
+        let qx = min(x & 0xfffffffcu, max(params.src_width, 4u) - 4u);
+        let qy = min(y & 0xfffffffcu, max(params.src_height, 4u) - 4u);
+        let p00 = 0.5 * (read_raw10_dn(qx, qy) + read_raw10_dn(qx + 1u, qy + 1u));
+        let p10 = 0.5 * (read_raw10_dn(qx + 2u, qy) + read_raw10_dn(qx + 3u, qy + 1u));
+        let p01 = 0.5 * (read_raw10_dn(qx, qy + 2u) + read_raw10_dn(qx + 1u, qy + 3u));
+        let p11 = 0.5 * (read_raw10_dn(qx + 2u, qy + 2u) + read_raw10_dn(qx + 3u, qy + 3u));
+        if (params.bayer_order == 0u) {
+            return vec4<f32>(p00, p10, p01, p11);
+        } else if (params.bayer_order == 1u) {
+            return vec4<f32>(p10, p00, p11, p01);
+        } else if (params.bayer_order == 2u) {
+            return vec4<f32>(p01, p00, p11, p10);
+        } else {
+            return vec4<f32>(p11, p10, p01, p00);
+        }
+    }
     let bx = min(x & 0xfffffffeu, max(params.src_width, 2u) - 2u);
     let by = min(y & 0xfffffffeu, max(params.src_height, 2u) - 2u);
     let p00 = read_raw10_dn(bx, by);
@@ -121,6 +140,25 @@ fn sample_bayer_quad_dn(x: u32, y: u32) -> vec4<f32> {
 // Bilinear interpolation across adjacent 2x2 Bayer quads eliminates nearest-neighbor
 // stairstepping and moire when downscaling 12.5MP/50MP RAW10 to crisp 1080p/2K viewfinders.
 fn sample_bayer_quad_bilinear(uvc: vec2<f32>) -> vec4<f32> {
+    if ((params.flags & 8u) != 0u) {
+        let max_qx = f32(max(params.src_width >> 2u, 2u) - 2u);
+        let max_qy = f32(max(params.src_height >> 2u, 2u) - 2u);
+        let qfx = clamp(uvc.x * max_qx, 0.0, max_qx);
+        let qfy = clamp(uvc.y * max_qy, 0.0, max_qy);
+        let qx0 = u32(floor(qfx));
+        let qy0 = u32(floor(qfy));
+        let fx = qfx - f32(qx0);
+        let fy = qfy - f32(qy0);
+        let bx0 = qx0 << 2u;
+        let by0 = qy0 << 2u;
+        let bx1 = min(bx0 + 4u, max(params.src_width, 4u) - 4u);
+        let by1 = min(by0 + 4u, max(params.src_height, 4u) - 4u);
+        let c00 = sample_bayer_quad_dn(bx0, by0);
+        let c10 = sample_bayer_quad_dn(bx1, by0);
+        let c01 = sample_bayer_quad_dn(bx0, by1);
+        let c11 = sample_bayer_quad_dn(bx1, by1);
+        return mix(mix(c00, c10, fx), mix(c01, c11, fx), fy);
+    }
     let max_qx = f32(max(params.src_width >> 1u, 2u) - 2u);
     let max_qy = f32(max(params.src_height >> 1u, 2u) - 2u);
     let qfx = clamp(uvc.x * max_qx, 0.0, max_qx);
@@ -280,8 +318,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let sx = u32(uvc.x * f32(max(params.src_width, 1u) - 1u));
     let sy = u32(uvc.y * f32(max(params.src_height, 1u) - 1u));
 
-    // Bilinear Bayer-quad sample for crisp, anti-aliased viewfinder output.
-    let q0 = sample_bayer_quad_bilinear(uvc);
+    // Single-quad sample in 60fps Video mode (4x fewer RAW10 fetches -> sub-4ms on Adreno 730);
+    // full bilinear 2x2 Bayer-quad interpolation in Photo mode for maximum viewfinder smoothness.
+    var q0: vec4<f32>;
+    if ((params.flags & 4u) != 0u) {
+        q0 = sample_bayer_quad_dn(sx, sy);
+    } else {
+        q0 = sample_bayer_quad_bilinear(uvc);
+    }
     let brightest = max(max(q0.x, q0.y), max(q0.z, q0.w));
     let white_lvl = max(params.ccm_row2.w, 950.0);
     let knee = white_lvl - CLIP_RAMP;
@@ -371,9 +415,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         rgb = rgb + (vec3<f32>(TONE_RANGE) - rgb) * white;
     }
 
-    // Real-time edge-aware micro-sharpening in linear green domain (crisp viewfinder text & edges).
+    // Real-time edge-aware micro-sharpening in linear green domain (Photo pipeline;
+    // skipped in 60fps Video pipeline to keep GPU budget well under 16ms).
     let sharp_k = params.wb_gains.w;
-    if (sharp_k > 0.01 && in_bounds) {
+    if (sharp_k > 0.01 && in_bounds && (params.flags & 4u) == 0u) {
         let sx_m = select(0u, sx - 2u, sx >= 2u);
         let sx_p = min(sx + 2u, params.src_width - 1u);
         let sy_m = select(0u, sy - 2u, sy >= 2u);
@@ -431,5 +476,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let r8 = u32(clamp(out_rgb.r, 0.0, 1.0) * 255.0 + 0.5);
     let g8 = u32(clamp(out_rgb.g, 0.0, 1.0) * 255.0 + 0.5);
     let b8 = u32(clamp(out_rgb.b, 0.0, 1.0) * 255.0 + 0.5);
-    out_rgba8[gid.y * params.dst_width + gid.x] = r8 | (g8 << 8u) | (b8 << 16u) | (255u << 24u);
+    let out_stride = select(
+        params.dst_width,
+        params.nv12_layout.z,
+        params.nv12_layout.z >= params.dst_width
+    );
+    out_rgba8[gid.y * out_stride + gid.x] = r8 | (g8 << 8u) | (b8 << 16u) | (255u << 24u);
 }

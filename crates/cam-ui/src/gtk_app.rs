@@ -31,7 +31,7 @@ use cam_core::{
     DeviceProfile, FlashMode, FocalPreset, GridStyle, HybridAfController, HybridAfPhase,
     SensorCalibration, StillFormat, StreamIntent, VideoCodec, VideoProfile,
 };
-use cam_isp::{IspConfig, LensShadingGrid};
+use cam_isp::{IspConfig, LensShadingGrid, DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR};
 use cam_photo::capture::encode_rgba8_to_jpeg;
 use cam_photo::{CaptureRequest, StillCapturePipeline};
 use cam_video::{LiveVideoOptions, LiveVideoRecorder};
@@ -46,6 +46,7 @@ use std::cell::{Cell, RefCell};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -61,6 +62,29 @@ pub fn build_viewfinder_texture(
     width: u32,
     height: u32,
 ) -> gdk::Texture {
+    if let Some(tex) =
+        try_build_viewfinder_texture(transport, dmabuf, rgba8_fallback, width, height)
+    {
+        return tex;
+    }
+    let empty = glib::Bytes::from_owned(vec![0u8; (width * height * 4) as usize]);
+    gdk::MemoryTexture::new(
+        width as i32,
+        height as i32,
+        gdk::MemoryFormat::R8g8b8a8,
+        &empty,
+        (width * 4) as usize,
+    )
+    .upcast()
+}
+
+fn try_build_viewfinder_texture(
+    transport: &mut ViewfinderTransport,
+    dmabuf: Option<&DmabufFrameDesc>,
+    rgba8_fallback: &[u8],
+    width: u32,
+    height: u32,
+) -> Option<gdk::Texture> {
     if let (ViewfinderTransport::DmabufZeroCopy { .. }, Some(desc)) = (*transport, dmabuf) {
         let builder = gdk::DmabufTextureBuilder::new();
         builder.set_display(&gdk::Display::default().expect("Wayland/X11 display must exist"));
@@ -72,21 +96,31 @@ pub fn build_viewfinder_texture(
         builder.set_fd(0, desc.fd);
         builder.set_stride(0, desc.stride);
         builder.set_offset(0, desc.offset);
-        if let Ok(tex) = unsafe { builder.build() } {
-            return tex;
+        match unsafe { builder.build() } {
+            Ok(tex) => return Some(tex),
+            Err(e) => {
+                eprintln!(
+                    "opluscam: GdkDmabufTextureBuilder failed ({e}), falling back to CPU texture"
+                );
+                transport.fallback_to_cpu();
+            }
         }
-        transport.fallback_to_cpu();
     }
 
+    if rgba8_fallback.len() < (width as usize) * (height as usize) * 4 {
+        return None;
+    }
     let bytes = glib::Bytes::from(rgba8_fallback);
-    gdk::MemoryTexture::new(
-        width as i32,
-        height as i32,
-        gdk::MemoryFormat::R8g8b8a8,
-        &bytes,
-        (width * 4) as usize,
+    Some(
+        gdk::MemoryTexture::new(
+            width as i32,
+            height as i32,
+            gdk::MemoryFormat::R8g8b8a8,
+            &bytes,
+            (width * 4) as usize,
+        )
+        .upcast(),
     )
-    .upcast()
 }
 
 // ============================================================================
@@ -120,10 +154,36 @@ enum WorkerCommand {
     Shutdown,
 }
 
+#[cfg(unix)]
+struct OwnedDmabufFrame {
+    fd: std::os::fd::OwnedFd,
+    width: u32,
+    height: u32,
+    stride: u32,
+}
+
+#[cfg(unix)]
+impl OwnedDmabufFrame {
+    fn as_desc(&self) -> DmabufFrameDesc {
+        use std::os::fd::AsRawFd;
+        DmabufFrameDesc {
+            fd: self.fd.as_raw_fd(),
+            width: self.width,
+            height: self.height,
+            stride: self.stride,
+            offset: 0,
+            drm_fourcc: DRM_FORMAT_ABGR8888,
+            drm_modifier: DRM_FORMAT_MOD_LINEAR,
+        }
+    }
+}
+
 struct LiveFrame {
     width: u32,
     height: u32,
     rgba8: Vec<u8>,
+    #[cfg(unix)]
+    dmabuf: Option<OwnedDmabufFrame>,
     histogram: [u32; 256],
     hud: String,
     recording: bool,
@@ -516,6 +576,9 @@ impl CameraRuntime {
             lsc: LensShadingGrid::from_nodes(lsc_nodes),
             digital_gain,
             is_video_pipeline: is_video_pipe,
+            is_quad_bayer: cam.is_some_and(|c| {
+                c.is_quad_bayer_mode(self.active_stream_fmt.width, self.active_stream_fmt.height)
+            }),
             eis_offset,
             sharpen_strength: if is_video_pipe { 0.22 } else { 0.36 },
             rotation_cw,
@@ -830,6 +893,7 @@ fn spawn_camera_worker(
     cmd_rx: mpsc::Receiver<WorkerCommand>,
     event_tx: mpsc::Sender<WorkerEvent>,
     latest_frame: Arc<Mutex<Option<LiveFrame>>>,
+    use_dmabuf_vf: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
         let backend: Box<dyn CameraBackend> = if V4l2McBackend::is_hardware_available(&profile) {
@@ -938,6 +1002,7 @@ fn spawn_camera_worker(
                             let _ = rec.finish();
                         }
                         isp.release_nv12_dmabuf_pool();
+                        isp.release_preview_dmabuf_pool();
                         let _ = rt.backend.apply_controls(&CaptureControls {
                             flash_mode: FlashMode::Off,
                             torch_ratio: 0.0,
@@ -983,8 +1048,23 @@ fn spawn_camera_worker(
             let t0 = Instant::now();
             let mut rec_push_err: Option<cam_video::VideoError> = None;
             let mut rec_pushed = false;
+            let need_cpu_rgba = rt.recorder.is_some()
+                && (rt.pending_video_snap || rt.rec_first_thumb.is_none());
+            #[cfg(unix)]
+            let mut dmabuf_out: Option<OwnedDmabufFrame> = None;
 
-            // Zero-copy Vulkan DMA-BUF -> Iris VPU20 OR single-upload dual-dispatch NV12 fallback.
+            // Zero-copy Vulkan DMA-BUF viewfinder + zero-copy Vulkan DMA-BUF -> Iris VPU20
+            // video encoder (0 bytes GPU->CPU readback on Turnip Adreno 730!).
+            #[cfg(all(unix, feature = "vulkan"))]
+            let want_zc_vf = !need_cpu_rgba
+                && use_dmabuf_vf.load(Ordering::Relaxed)
+                && isp.supports_preview_dmabuf();
+            #[cfg(not(all(unix, feature = "vulkan")))]
+            let want_zc_vf = {
+                let _ = (&use_dmabuf_vf, need_cpu_rgba);
+                false
+            };
+
             let out = if should_push_video {
                 let vcfg = rt.build_isp_config(0, true);
                 match rt.recorder.as_mut() {
@@ -994,21 +1074,76 @@ fn spawn_camera_worker(
                         dmabuf_fds,
                         started_at,
                     }) => match encoder.acquire_output_slot() {
-                        Ok(slot) => match isp
-                            .process_preview_and_nv12_dmabuf(&raw, &cfg, pw, ph, &vcfg, slot)
-                        {
-                            Ok((o, bytesused)) => {
-                                if let Some(&(fd, _)) = dmabuf_fds.get(slot) {
-                                    let pts_us = started_at.elapsed().as_micros() as u64;
-                                    match encoder.submit_dmabuf_slot(slot, fd, bytesused, pts_us) {
-                                        Ok(()) => rec_pushed = true,
-                                        Err(e) => rec_push_err = Some(e),
+                        Ok(slot) => {
+                            #[cfg(feature = "vulkan")]
+                            if want_zc_vf {
+                                match isp.process_preview_dmabuf_and_nv12_dmabuf(
+                                    &raw, &cfg, pw, ph, &vcfg, slot,
+                                ) {
+                                    Ok((zc, bytesused)) => {
+                                        if let Some(&(fd, _)) = dmabuf_fds.get(slot) {
+                                            let pts_us = started_at.elapsed().as_micros() as u64;
+                                            match encoder
+                                                .submit_dmabuf_slot(slot, fd, bytesused, pts_us)
+                                            {
+                                                Ok(()) => rec_pushed = true,
+                                                Err(e) => rec_push_err = Some(e),
+                                            }
+                                        }
+                                        dmabuf_out = Some(OwnedDmabufFrame {
+                                            fd: zc.fd,
+                                            width: zc.width,
+                                            height: zc.height,
+                                            stride: zc.stride_bytes,
+                                        });
+                                        cam_isp::IspOutput {
+                                            width: zc.width,
+                                            height: zc.height,
+                                            rgba8: Vec::new(),
+                                            stats: zc.stats,
+                                            nv12: None,
+                                        }
                                     }
+                                    Err(_) => continue,
                                 }
-                                o
+                            } else {
+                                match isp.process_preview_and_nv12_dmabuf(
+                                    &raw, &cfg, pw, ph, &vcfg, slot,
+                                ) {
+                                    Ok((o, bytesused)) => {
+                                        if let Some(&(fd, _)) = dmabuf_fds.get(slot) {
+                                            let pts_us = started_at.elapsed().as_micros() as u64;
+                                            match encoder
+                                                .submit_dmabuf_slot(slot, fd, bytesused, pts_us)
+                                            {
+                                                Ok(()) => rec_pushed = true,
+                                                Err(e) => rec_push_err = Some(e),
+                                            }
+                                        }
+                                        o
+                                    }
+                                    Err(_) => continue,
+                                }
                             }
-                            Err(_) => continue,
-                        },
+                            #[cfg(not(feature = "vulkan"))]
+                            match isp
+                                .process_preview_and_nv12_dmabuf(&raw, &cfg, pw, ph, &vcfg, slot)
+                            {
+                                Ok((o, bytesused)) => {
+                                    if let Some(&(fd, _)) = dmabuf_fds.get(slot) {
+                                        let pts_us = started_at.elapsed().as_micros() as u64;
+                                        match encoder
+                                            .submit_dmabuf_slot(slot, fd, bytesused, pts_us)
+                                        {
+                                            Ok(()) => rec_pushed = true,
+                                            Err(e) => rec_push_err = Some(e),
+                                        }
+                                    }
+                                    o
+                                }
+                                Err(_) => continue,
+                            }
+                        }
                         Err(e) => {
                             rec_push_err = Some(e);
                             match isp.process_preview_exact(&raw, &cfg, pw, ph) {
@@ -1062,6 +1197,42 @@ fn spawn_camera_worker(
                     },
                 }
             } else {
+                #[cfg(all(unix, feature = "vulkan"))]
+                if want_zc_vf {
+                    match isp.process_preview_dmabuf(&raw, &cfg, pw, ph) {
+                        Ok(zc) => {
+                            dmabuf_out = Some(OwnedDmabufFrame {
+                                fd: zc.fd,
+                                width: zc.width,
+                                height: zc.height,
+                                stride: zc.stride_bytes,
+                            });
+                            cam_isp::IspOutput {
+                                width: zc.width,
+                                height: zc.height,
+                                rgba8: Vec::new(),
+                                stats: zc.stats,
+                                nv12: None,
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "opluscam: Vulkan DMA-BUF preview unavailable ({e}), using CPU readback"
+                            );
+                            use_dmabuf_vf.store(false, Ordering::Relaxed);
+                            match isp.process_preview_exact(&raw, &cfg, pw, ph) {
+                                Ok(o) => o,
+                                Err(_) => continue,
+                            }
+                        }
+                    }
+                } else {
+                    match isp.process_preview_exact(&raw, &cfg, pw, ph) {
+                        Ok(o) => o,
+                        Err(_) => continue,
+                    }
+                }
+                #[cfg(not(all(unix, feature = "vulkan")))]
                 match isp.process_preview_exact(&raw, &cfg, pw, ph) {
                     Ok(o) => o,
                     Err(_) => continue,
@@ -1138,8 +1309,12 @@ fn spawn_camera_worker(
                 Some(HybridAfPhase::Idle) | None => "AF:FF".into(),
                 Some(_) => format!("AF:SCAN({})", rt.focus_pos.unwrap_or(0)),
             };
+            #[cfg(unix)]
+            let vf_tag = if dmabuf_out.is_some() { "ZC" } else { "CPU" };
+            #[cfg(not(unix))]
+            let vf_tag = "CPU";
             let hud = format!(
-                "{} | {} {}x{}@{} | VF {}x{} {:.1}fps ({:.1}ms) | ISO {} {} {:.0}K | {}",
+                "{} | {} {}x{}@{} | VF {}x{} {} {:.1}fps ({:.1}ms) | ISO {} {} {:.0}K | {}",
                 backend_label,
                 rt.state.mode.label(),
                 rt.active_stream_fmt.width,
@@ -1147,6 +1322,7 @@ fn spawn_camera_worker(
                 rt.active_stream_fmt.fps,
                 out.width,
                 out.height,
+                vf_tag,
                 rt.measured_fps,
                 isp_ms,
                 iso,
@@ -1158,6 +1334,8 @@ fn spawn_camera_worker(
                 width: out.width,
                 height: out.height,
                 rgba8: out.rgba8,
+                #[cfg(unix)]
+                dmabuf: dmabuf_out,
                 histogram: out.stats.histogram,
                 hud,
                 recording: rt.recorder.is_some(),
@@ -1328,6 +1506,7 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCommand>();
         let (event_tx, event_rx) = mpsc::channel::<WorkerEvent>();
         let latest_frame: Arc<Mutex<Option<LiveFrame>>> = Arc::new(Mutex::new(None));
+        let use_dmabuf_vf = Arc::new(AtomicBool::new(cfg!(all(unix, feature = "vulkan"))));
 
         let worker_handle: Rc<RefCell<Option<JoinHandle<()>>>> = if is_audit {
             Rc::new(RefCell::new(None))
@@ -1338,6 +1517,7 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
                 cmd_rx,
                 event_tx,
                 Arc::clone(&latest_frame),
+                Arc::clone(&use_dmabuf_vf),
             ))))
         };
 
@@ -1784,7 +1964,7 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
         shutter_row.set_margin_start(32);
         shutter_row.set_margin_end(32);
 
-        // Left: Custom 66x66 Cairo Circular Thumbnail (physically CANNOT expand!)
+        // Left: Custom 66x66 Cairo Circular Thumbnail wrapped in accessible Button
         let thumb_area = gtk4::DrawingArea::new();
         thumb_area.set_content_width(66);
         thumb_area.set_content_height(66);
@@ -1799,8 +1979,17 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
                 draw_circular_thumb(cr, w as f64, h as f64, guard.as_ref());
             });
         }
+        let btn_thumb = gtk4::Button::new();
+        btn_thumb.add_css_class("cairo-icon-btn");
+        btn_thumb.set_widget_name("gallery-thumb-btn");
+        btn_thumb.update_property(&[gtk4::accessible::Property::Label("相册预览")]);
+        btn_thumb.set_hexpand(false);
+        btn_thumb.set_vexpand(false);
+        btn_thumb.set_halign(gtk4::Align::Center);
+        btn_thumb.set_valign(gtk4::Align::Center);
+        btn_thumb.set_child(Some(&thumb_area));
 
-        // Center: Custom 108x108 Cairo Iconic Realme Shutter
+        // Center: Custom 108x108 Cairo Iconic Realme Shutter wrapped in accessible Button
         let shutter_area = gtk4::DrawingArea::new();
         shutter_area.set_content_width(108);
         shutter_area.set_content_height(108);
@@ -1815,20 +2004,31 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
                 draw_realme_shutter(cr, w as f64, h as f64, st);
             });
         }
+        let btn_shutter = gtk4::Button::new();
+        btn_shutter.add_css_class("cairo-icon-btn");
+        btn_shutter.set_widget_name("shutter-btn");
+        btn_shutter.update_property(&[gtk4::accessible::Property::Label("快门")]);
+        btn_shutter.set_hexpand(false);
+        btn_shutter.set_vexpand(false);
+        btn_shutter.set_halign(gtk4::Align::Center);
+        btn_shutter.set_valign(gtk4::Align::Center);
+        btn_shutter.set_child(Some(&shutter_area));
 
         // Right: 66x66 Circular Flip Camera / Video Snapshot Button
         let img_flip = make_svg_image(&svg_flip_camera(), 32);
         let btn_flip = gtk4::Button::new();
         btn_flip.add_css_class("side-circle-btn");
+        btn_flip.set_widget_name("flip-camera-btn");
+        btn_flip.update_property(&[gtk4::accessible::Property::Label("切换镜头")]);
         btn_flip.set_size_request(66, 66);
         btn_flip.set_hexpand(false);
         btn_flip.set_vexpand(false);
         btn_flip.set_valign(gtk4::Align::Center);
         btn_flip.set_child(Some(&img_flip));
 
-        shutter_row.append(&thumb_area);
+        shutter_row.append(&btn_thumb);
         shutter_row.append(&mk_spacer());
-        shutter_row.append(&shutter_area);
+        shutter_row.append(&btn_shutter);
         shutter_row.append(&mk_spacer());
         shutter_row.append(&btn_flip);
         bottom_deck.append(&shutter_row);
@@ -2980,9 +3180,10 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
             });
         }
 
-        // Custom Cairo Shutter Gesture (Pressed / Released)
+        // Accessible Shutter Button (Touch, Mouse, Keyboard Space/Return, AT-SPI2 Click)
         {
             let gesture = gtk4::GestureClick::new();
+            gesture.set_propagation_phase(gtk4::PropagationPhase::Capture);
             let shutter_vis_p = Rc::clone(&shutter_vis);
             let shutter_area_p = shutter_area.clone();
             gesture.connect_pressed(move |_, _, _, _| {
@@ -2991,14 +3192,22 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
             });
             let shutter_vis_r = Rc::clone(&shutter_vis);
             let shutter_area_r = shutter_area.clone();
+            gesture.connect_released(move |_, _, _, _| {
+                shutter_vis_r.borrow_mut().pressed = false;
+                shutter_area_r.queue_draw();
+            });
+            btn_shutter.add_controller(gesture);
+
+            let shutter_vis_c = Rc::clone(&shutter_vis);
+            let shutter_area_c = shutter_area.clone();
             let ui_state = Rc::clone(&ui_state);
             let hud_state = Rc::clone(&hud_state);
             let hud_area = hud_area.clone();
             let attitude = Rc::clone(&attitude);
             let cmd_tx = cmd_tx.clone();
-            gesture.connect_released(move |_, _, _, _| {
-                shutter_vis_r.borrow_mut().pressed = false;
-                shutter_area_r.queue_draw();
+            btn_shutter.connect_clicked(move |_| {
+                shutter_vis_c.borrow_mut().pressed = false;
+                shutter_area_c.queue_draw();
                 let (is_vid, timer_sec) = {
                     let st = ui_state.borrow();
                     (st.is_video_shutter(), st.timer_sec)
@@ -3040,7 +3249,6 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
                     });
                 }
             });
-            shutter_area.add_controller(gesture);
         }
 
         // Flip Camera / Video Snapshot Button
@@ -3154,14 +3362,12 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
             vf_overlay.add_controller(pinch);
         }
 
-        // Interactive Mobile Media Viewer (Opened from Fixed 66x66 Circular Thumbnail)
+        // Interactive Mobile Media Viewer (Opened from Accessible 66x66 Circular Thumbnail Button)
         {
-            let tap_thumb = gtk4::GestureClick::new();
             let viewer = gallery_viewer.clone();
-            tap_thumb.connect_released(move |_, _, _, _| {
+            btn_thumb.connect_clicked(move |_| {
                 viewer.open();
             });
-            thumb_area.add_controller(tap_thumb);
         }
 
         // =====================================================================
@@ -3276,8 +3482,15 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
             return;
         }
 
-        // Live 60Hz Viewfinder & Event Pump (STRICTLY ZERO RE-ENTRANT REFCELL BORROWS!)
-        let transport = Rc::new(RefCell::new(ViewfinderTransport::CpuMemoryTexture));
+        // Live 120Hz-ready Zero-Copy Viewfinder & Event Pump (STRICTLY ZERO RE-ENTRANT REFCELL BORROWS!)
+        let initial_transport = if cfg!(all(unix, feature = "vulkan")) {
+            ViewfinderTransport::DmabufZeroCopy {
+                modifier: DRM_FORMAT_MOD_LINEAR,
+            }
+        } else {
+            ViewfinderTransport::CpuMemoryTexture
+        };
+        let transport = Rc::new(RefCell::new(initial_transport));
         {
             let picture = picture.clone();
             let hud_area = hud_area.clone();
@@ -3293,12 +3506,13 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
             let show_toast = Rc::clone(&show_toast);
             let attitude = Rc::clone(&attitude);
             let latest_frame = Arc::clone(&latest_frame);
+            let use_dmabuf_vf = Arc::clone(&use_dmabuf_vf);
             let transport = Rc::clone(&transport);
             let btn_p_iso = btn_p_iso.clone();
             let btn_p_shutter = btn_p_shutter.clone();
             let btn_p_focus = btn_p_focus.clone();
 
-            glib::timeout_add_local(Duration::from_millis(16), move || {
+            glib::timeout_add_local(Duration::from_millis(8), move || {
                 while let Ok(ev) = event_rx.try_recv() {
                     match ev {
                         WorkerEvent::Toast(msg) => show_toast(msg),
@@ -3336,14 +3550,25 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
 
                 let frame_opt = latest_frame.lock().ok().and_then(|mut g| g.take());
                 if let Some(frame) = frame_opt {
-                    let tex = build_viewfinder_texture(
-                        &mut transport.borrow_mut(),
-                        None,
+                    #[cfg(unix)]
+                    let dmabuf_desc = frame.dmabuf.as_ref().map(OwnedDmabufFrame::as_desc);
+                    #[cfg(not(unix))]
+                    let dmabuf_desc: Option<DmabufFrameDesc> = None;
+
+                    let mut tr = transport.borrow_mut();
+                    if let Some(tex) = try_build_viewfinder_texture(
+                        &mut tr,
+                        dmabuf_desc.as_ref(),
                         &frame.rgba8,
                         frame.width,
                         frame.height,
-                    );
-                    picture.set_paintable(Some(&tex));
+                    ) {
+                        picture.set_paintable(Some(&tex));
+                    }
+                    if *tr == ViewfinderTransport::CpuMemoryTexture {
+                        use_dmabuf_vf.store(false, Ordering::Relaxed);
+                    }
+                    drop(tr);
                     {
                         let mut hs = hud_state.borrow_mut();
                         hs.histogram = frame.histogram;
@@ -3405,6 +3630,8 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
             let pro_slider_b = pro_slider_row.clone();
             let refresh_b = Rc::clone(&refresh_ui);
             let win_b = window.clone();
+            let btn_shutter_k = btn_shutter.clone();
+            let btn_thumb_k = btn_thumb.clone();
             back_ctrl.connect_key_pressed(move |_, key, _, _| {
                 if matches!(key, gdk::Key::Back | gdk::Key::Escape) {
                     if viewer_b.handle_back() {
@@ -3423,6 +3650,16 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
                     }
                     win_b.close();
                     return glib::Propagation::Stop;
+                }
+                if !viewer_b.is_open() {
+                    if matches!(key, gdk::Key::space | gdk::Key::Return) {
+                        btn_shutter_k.emit_clicked();
+                        return glib::Propagation::Stop;
+                    }
+                    if matches!(key, gdk::Key::g | gdk::Key::G) {
+                        btn_thumb_k.emit_clicked();
+                        return glib::Propagation::Stop;
+                    }
                 }
                 glib::Propagation::Proceed
             });

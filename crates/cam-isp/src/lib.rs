@@ -91,6 +91,8 @@ pub struct IspConfig {
     pub digital_gain: f32,
     /// Selects Rec.709 video tone curve & video-tuned micro-sharpening when true.
     pub is_video_pipeline: bool,
+    /// True when the raw sensor buffer uses 4-cell Quad-Bayer / Tetracell CFA (e.g. S5KJN1 50MP).
+    pub is_quad_bayer: bool,
     /// Real-time EIS translational stabilization offset in normalized sensor UV (`[-0.06, 0.06]`).
     pub eis_offset: (f32, f32),
     /// Edge-aware micro-sharpening strength (`0.0 ..= 0.8`).
@@ -126,6 +128,7 @@ impl Default for IspConfig {
             lsc_attenuation: 1.0,
             digital_gain: 1.0,
             is_video_pipeline: false,
+            is_quad_bayer: false,
             eis_offset: (0.0, 0.0),
             sharpen_strength: 0.30,
             rotation_cw: 0,
