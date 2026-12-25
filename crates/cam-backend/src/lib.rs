@@ -46,6 +46,12 @@ pub enum DmabufBindOutcome {
     FallbackAlloc,
 }
 
+/// Callback invoked on a dequeued V4L2 DMA-BUF capture buffer during
+/// `CameraBackend::next_frame_with_dmabuf`.
+#[cfg(unix)]
+pub type DmabufBindFn<'a> =
+    dyn FnMut(usize, std::os::fd::RawFd, usize, &[u8]) -> DmabufBindOutcome + 'a;
+
 /// Runtime exposure, gain, focus, and illumination controls applied to an open camera.
 #[derive(Clone, Debug, Default)]
 pub struct CaptureControls {
@@ -111,7 +117,7 @@ pub trait CameraBackend: Send {
     #[cfg(unix)]
     fn next_frame_with_dmabuf(
         &mut self,
-        _bind_dmabuf: &mut dyn FnMut(usize, std::os::fd::RawFd, usize, &[u8]) -> DmabufBindOutcome,
+        _bind_dmabuf: &mut DmabufBindFn<'_>,
     ) -> Result<Option<(RawFrame, DmabufBindOutcome)>, BackendError> {
         Ok(None)
     }

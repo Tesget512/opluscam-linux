@@ -2,12 +2,12 @@
 //! Qualcomm SM8450 `qcom-camss` (and compatible Media Controller pipelines).
 
 use crate::v4l2_mc::bayer_to_mbus_code_10;
-use crate::{BackendError, CaptureControls, DmabufBindOutcome, StreamFormat};
+use crate::{BackendError, CaptureControls, DmabufBindFn, DmabufBindOutcome, StreamFormat};
 use cam_core::{CameraProfile, DeviceProfile, RawFrame, StreamIntent};
 use std::ffi::CStr;
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1419,7 +1419,7 @@ impl LiveCamssStream {
     /// next capture call once the GPU fence has completed (zero memcpy, zero tearing).
     pub fn next_frame_with_dmabuf(
         &mut self,
-        bind_dmabuf: &mut dyn FnMut(usize, RawFd, usize, &[u8]) -> DmabufBindOutcome,
+        bind_dmabuf: &mut DmabufBindFn<'_>,
     ) -> Result<Option<(RawFrame, DmabufBindOutcome)>, BackendError> {
         if self.buffers.iter().all(|b| b.dmabuf_fd.is_none()) {
             return Ok(None);

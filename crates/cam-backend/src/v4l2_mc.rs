@@ -398,12 +398,7 @@ impl CameraBackend for V4l2McBackend {
     #[cfg(unix)]
     fn next_frame_with_dmabuf(
         &mut self,
-        bind_dmabuf: &mut dyn FnMut(
-            usize,
-            std::os::fd::RawFd,
-            usize,
-            &[u8],
-        ) -> crate::DmabufBindOutcome,
+        bind_dmabuf: &mut crate::DmabufBindFn<'_>,
     ) -> Result<Option<(RawFrame, crate::DmabufBindOutcome)>, BackendError> {
         if !self.streaming {
             return Err(BackendError::NotStreaming);
