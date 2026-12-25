@@ -64,7 +64,7 @@ fn pb_varint(out: &mut Vec<u8>, mut v: u64) {
 }
 
 fn pb_field_varint(out: &mut Vec<u8>, field_num: u32, val: u64) {
-    pb_varint(out, ((field_num as u64) << 3) | 0);
+    pb_varint(out, (field_num as u64) << 3);
     pb_varint(out, val);
 }
 
@@ -151,13 +151,9 @@ fn read_pb_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
 fn skip_pb_field(buf: &[u8], pos: &mut usize, wire: u32) -> bool {
     match wire {
         0 => read_pb_varint(buf, pos).is_some(),
-        1 => {
-            if *pos + 8 <= buf.len() {
-                *pos += 8;
-                true
-            } else {
-                false
-            }
+        1 if *pos + 8 <= buf.len() => {
+            *pos += 8;
+            true
         }
         2 => {
             if let Some(len) = read_pb_varint(buf, pos) {
@@ -169,13 +165,9 @@ fn skip_pb_field(buf: &[u8], pos: &mut usize, wire: u32) -> bool {
             }
             false
         }
-        5 => {
-            if *pos + 4 <= buf.len() {
-                *pos += 4;
-                true
-            } else {
-                false
-            }
+        5 if *pos + 4 <= buf.len() => {
+            *pos += 4;
+            true
         }
         _ => false,
     }
