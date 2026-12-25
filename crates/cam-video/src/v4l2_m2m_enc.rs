@@ -996,9 +996,8 @@ mod linux_impl {
                                             }
                                         }
                                         Err(TrySendError::Disconnected(_)) => {
-                                            let err = self
-                                                .take_remux_writer_err()
-                                                .unwrap_or_else(|| {
+                                            let err =
+                                                self.take_remux_writer_err().unwrap_or_else(|| {
                                                     io::Error::new(
                                                         io::ErrorKind::BrokenPipe,
                                                         "remuxer writer thread disconnected",
@@ -1344,7 +1343,11 @@ mod tests {
             .enumerate()
             .filter_map(|(i, a)| (a == "-i").then_some(i))
             .collect();
-        assert_eq!(wc_positions.len(), 2, "both inputs need wallclock ts: {args:?}");
+        assert_eq!(
+            wc_positions.len(),
+            2,
+            "both inputs need wallclock ts: {args:?}"
+        );
         assert_eq!(input_positions.len(), 2);
         assert!(wc_positions[0] < input_positions[0]);
         assert!(wc_positions[1] > input_positions[0] && wc_positions[1] < input_positions[1]);
