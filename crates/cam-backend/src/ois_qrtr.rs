@@ -419,7 +419,8 @@ mod linux_impl {
     const AF_QIPCRTR: libc::c_int = 42;
     const QRTR_PORT_CTRL: u32 = 0xffff_fffe;
     const QRTR_TYPE_NEW_SERVER: u32 = 4;
-    const QRTR_TYPE_NEW_LOOKUP: u32 = 5;
+    const QRTR_TYPE_NEW_LOOKUP: u32 = 10;
+    const QRTR_TYPE_DEL_LOOKUP: u32 = 11;
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -500,6 +501,20 @@ mod linux_impl {
                 let node = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]);
                 let port = u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]);
                 if cmd == QRTR_TYPE_NEW_SERVER && svc == QMI_SNS_CLIENT_SERVICE_ID && port != 0 {
+                    // Unregister lookup so the control plane stops sending future announcements.
+                    let mut del_pkt = [0u8; 20];
+                    del_pkt[0..4].copy_from_slice(&QRTR_TYPE_DEL_LOOKUP.to_le_bytes());
+                    del_pkt[4..8].copy_from_slice(&QMI_SNS_CLIENT_SERVICE_ID.to_le_bytes());
+                    unsafe {
+                        let _ = libc::sendto(
+                            fd,
+                            del_pkt.as_ptr().cast::<libc::c_void>(),
+                            del_pkt.len(),
+                            0,
+                            (&ctrl_addr as *const SockAddrQrtr).cast::<libc::sockaddr>(),
+                            mem::size_of::<SockAddrQrtr>() as libc::socklen_t,
+                        );
+                    }
                     return (node, port);
                 }
             }
