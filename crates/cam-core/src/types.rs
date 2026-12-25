@@ -486,12 +486,13 @@ pub struct ProControls {
     pub still_format: StillFormat,
 }
 
-/// Distinguishes sensor stream negotiation for Photo, HiRes (50MP), and
-/// high-frame-rate Video pipelines so the backend can choose independent
-/// V4L2 sensor modes and frame intervals.
+/// Distinguishes sensor stream negotiation for Photo, 2x lossless center-crop,
+/// HiRes (50MP/32MP), and high-frame-rate Video pipelines so the backend can
+/// choose independent V4L2 sensor modes, active crop rectangles, and frame intervals.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum StreamIntent {
     Photo,
+    Photo2xCrop,
     HiRes,
     Video {
         target_width: u32,
@@ -507,7 +508,7 @@ impl StreamIntent {
 
     pub const fn target_fps(self) -> u32 {
         match self {
-            Self::Photo => 30,
+            Self::Photo | Self::Photo2xCrop => 30,
             Self::HiRes => 15,
             Self::Video { target_fps, .. } => target_fps,
         }

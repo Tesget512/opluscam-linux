@@ -284,7 +284,7 @@ impl CameraProfile {
                     target_fps.min(self.max_fps.max(30)),
                 )
             }
-            StreamIntent::Photo => {
+            StreamIntent::Photo | StreamIntent::Photo2xCrop => {
                 if let Some(m) = self.modes.iter().find(|m| {
                     !m.is_video && m.width == self.default_width && m.height == self.default_height
                 }) {
@@ -292,6 +292,19 @@ impl CameraProfile {
                 }
                 (self.default_width, self.default_height, self.max_fps)
             }
+        }
+    }
+
+    /// Returns the safe maximum analogue gain for the requested `StreamIntent`.
+    /// On IMX766 (`supports_2x_crop`), 1x binned modes reach 64x (code 1008) while
+    /// full-res / 2x remosaic center-crop modes cap at 16x (code 960).
+    pub fn max_analogue_gain_for_intent(&self, intent: StreamIntent) -> f32 {
+        if self.supports_2x_crop
+            && matches!(intent, StreamIntent::Photo2xCrop | StreamIntent::HiRes)
+        {
+            self.analogue_gain.max_gain.min(16.0)
+        } else {
+            self.analogue_gain.max_gain
         }
     }
 }
@@ -398,10 +411,17 @@ mod tests {
         let main = profile.camera_by_role(CameraRole::RearMain).unwrap();
         assert_eq!(main.sensor_entity, "imx766");
         assert_eq!(main.upright_rotation_cw(), 90);
-        // Sony 1024/(1024-c): code=512 -> 2.0x, code=960 -> 16.0x
+        // Sony 1024/(1024-c): code=512 -> 2.0x, code=960 -> 16.0x, code=1008 -> 64.0x
         assert!((main.analogue_gain.code_to_gain(512) - 2.0).abs() < 1e-4);
         assert!((main.analogue_gain.code_to_gain(960) - 16.0).abs() < 1e-4);
+        assert!((main.analogue_gain.code_to_gain(1008) - 64.0).abs() < 1e-4);
         assert_eq!(main.analogue_gain.gain_to_code(2.0), 512);
+        assert_eq!(main.max_analogue_gain_for_intent(StreamIntent::Photo), 64.0);
+        assert_eq!(
+            main.max_analogue_gain_for_intent(StreamIntent::Photo2xCrop),
+            16.0
+        );
+        assert_eq!(profile.video.as_ref().unwrap().max_bitrate_bps, 245_000_000);
 
         let uw = profile.camera_by_role(CameraRole::RearUltrawide).unwrap();
         assert_eq!(uw.bayer_order, BayerOrder::Grbg);
@@ -446,9 +466,19 @@ mod tests {
             (4096, 2304, 60)
         );
         assert_eq!(
+            main.preferred_mode_for_intent(StreamIntent::Photo2xCrop),
+            (4096, 3072, 30)
+        );
+        assert_eq!(
             main.preferred_mode_for_intent(StreamIntent::HiRes),
             (8192, 6144, 24)
         );
+        assert_eq!(
+            front.preferred_mode_for_intent(StreamIntent::HiRes),
+            (6560, 4928, 15)
+        );
+        assert!(front.is_quad_bayer_mode(6560, 4928));
+        assert!(!front.is_quad_bayer_mode(3280, 2464));
         assert_eq!(
             uw.preferred_mode_for_intent(StreamIntent::Photo),
             (4080, 3072, 30)

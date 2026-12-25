@@ -67,8 +67,10 @@ const CLIP_RAMP: f32 = 120.0;
 @group(0) @binding(5) var<storage, read> tone_lut: array<u32>;
 
 // Shared tile buffers:
+// - smem_tone: packed 1921-byte tone curve (481 u32 words) in zero-latency SRAM
 // - tile_luma: 16x16 linear green luma for zero-extra-RAW-load unsharp masking
 // - tile_out: 16x17 padded RGBA8 tile for bank-conflict-free coalesced 90/270 transpose
+var<workgroup> smem_tone: array<u32, 481>;
 var<workgroup> tile_luma: array<f32, 256>;
 var<workgroup> tile_out: array<u32, 272>;
 var<workgroup> wg_sum_r: atomic<u32>;
@@ -184,14 +186,15 @@ fn lift_rgb(v: vec3<f32>, digital: f32) -> vec3<f32> {
 
 fn tone_lookup_f(v: f32) -> f32 {
     if !(v > 0.0) {
-        return f32(tone_lut[0u]) / 255.0;
+        return f32(smem_tone[0u] & 0xffu) * (1.0 / 255.0);
     }
     let bits = bitcast<u32>(min(v, TONE_RANGE));
     if (bits <= TONE_BIT_BASE) {
-        return f32(tone_lut[0u]) / 255.0;
+        return f32(smem_tone[0u] & 0xffu) * (1.0 / 255.0);
     }
     let idx = min((bits - TONE_BIT_BASE) >> TONE_BIT_SHIFT, 1920u);
-    return f32(tone_lut[idx]) / 255.0;
+    let w = smem_tone[idx >> 2u];
+    return f32((w >> ((idx & 3u) * 8u)) & 0xffu) * (1.0 / 255.0);
 }
 
 fn apply_tone_lut(rgb: vec3<f32>) -> vec3<f32> {
@@ -238,8 +241,9 @@ fn main(
     @builtin(workgroup_id) wg_id: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
-    // Initialize workgroup-local 3A accumulators before barrier.
-    if (lid.x == 0u && lid.y == 0u) {
+    // Initialize workgroup-local 3A accumulators and preload packed tone LUT into SRAM.
+    let lidx = lid.y * 16u + lid.x;
+    if (lidx == 0u) {
         atomicStore(&wg_sum_r, 0u);
         atomicStore(&wg_sum_g, 0u);
         atomicStore(&wg_sum_b, 0u);
@@ -249,6 +253,11 @@ fn main(
         atomicStore(&wg_sharp, 0u);
         atomicStore(&wg_sluma, 0u);
     }
+    smem_tone[lidx] = tone_lut[lidx];
+    if (lidx < 225u) {
+        smem_tone[lidx + 256u] = tone_lut[lidx + 256u];
+    }
+    workgroupBarrier();
 
     // For 90/270-degree portrait rotation, dispatch is transposed so `lid.x` sweeps
     // horizontally along sensor scanlines (100% coalesced RAW10 storage reads!).
@@ -458,7 +467,7 @@ fn main(
             rgb = rgb * (shadow_lift * hi_comp);
         } else if (is_video && in_bounds) {
             let lin_y = max(dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-4);
-            let movie_lift = 1.0 + 0.14 * exp(-lin_y * 5.0);
+            let movie_lift = 1.0 + 0.14 / (1.0 + lin_y * (5.0 + 12.5 * lin_y));
             let movie_knee = 1.0 / (1.0 + 0.12 * max(lin_y - 0.75, 0.0));
             rgb = rgb * (movie_lift * movie_knee);
         }

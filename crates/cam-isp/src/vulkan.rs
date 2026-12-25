@@ -1,12 +1,24 @@
 use crate::cpu::{preview_dimensions, rgba8_to_nv12_bt709};
 use crate::shaders::{
     compile_wgsl_to_spirv, NV12_TO_PREVIEW_RGBA_WGSL, PASS1_WGSL, PASS2_WGSL, PREVIEW_FAST_WGSL,
-    PREVIEW_NV12_WGSL,
+    PREVIEW_NV12_WGSL, PREVIEW_VIDEO_FAST_WGSL,
 };
 use crate::{align_up, IspConfig, IspError, IspOutput, DRM_FORMAT_MOD_LINEAR};
 use ash::vk;
 use cam_core::{BayerOrder, FrameStats, RawFrame, ToneCurveLut, STAT_ZONES_TOTAL, TONE_LUT_LEN};
 use std::ffi::CStr;
+
+/// Packed 4-bytes-per-u32 tone LUT length (`1921.div_ceil(4) = 481` u32 words)
+/// preloaded into workgroup SRAM (`smem_tone[481]`) by all GPU preview/NV12 shaders.
+const PACKED_TONE_WORDS: usize = TONE_LUT_LEN.div_ceil(4);
+
+fn pack_tone_lut_u32(srgb_u8: &[u8]) -> [u32; PACKED_TONE_WORDS] {
+    let mut words = [0u32; PACKED_TONE_WORDS];
+    for (i, &b) in srgb_u8.iter().take(TONE_LUT_LEN).enumerate() {
+        words[i >> 2] |= u32::from(b) << ((i & 3) * 8);
+    }
+    words
+}
 
 /// Runtime capabilities probed from the system Vulkan 1.1+ compute device
 /// (e.g. Mesa Turnip on Adreno A730, Panfrost, or Lavapipe in CI).
@@ -72,6 +84,7 @@ pub fn probe_vulkan_isp() -> Result<VulkanIspCapabilities, IspError> {
         let spv1 = compile_wgsl_to_spirv(PASS1_WGSL)?;
         let spv2 = compile_wgsl_to_spirv(PASS2_WGSL)?;
         let spv_fast = compile_wgsl_to_spirv(PREVIEW_FAST_WGSL)?;
+        let spv_video_fast = compile_wgsl_to_spirv(PREVIEW_VIDEO_FAST_WGSL)?;
         let spv_nv12 = compile_wgsl_to_spirv(PREVIEW_NV12_WGSL)?;
         let spv_tap = compile_wgsl_to_spirv(NV12_TO_PREVIEW_RGBA_WGSL)?;
         let m1 = unsafe {
@@ -83,6 +96,12 @@ pub fn probe_vulkan_isp() -> Result<VulkanIspCapabilities, IspError> {
         let m3 = unsafe {
             device
                 .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&spv_fast), None)
+        };
+        let m3v = unsafe {
+            device.create_shader_module(
+                &vk::ShaderModuleCreateInfo::default().code(&spv_video_fast),
+                None,
+            )
         };
         let m4 = unsafe {
             device
@@ -101,6 +120,9 @@ pub fn probe_vulkan_isp() -> Result<VulkanIspCapabilities, IspError> {
         if let Ok(module) = m3 {
             unsafe { device.destroy_shader_module(module, None) };
         }
+        if let Ok(module) = m3v {
+            unsafe { device.destroy_shader_module(module, None) };
+        }
         if let Ok(module) = m4 {
             unsafe { device.destroy_shader_module(module, None) };
         }
@@ -112,6 +134,7 @@ pub fn probe_vulkan_isp() -> Result<VulkanIspCapabilities, IspError> {
         m1.map_err(|e| IspError::Shader(format!("pass1 vkCreateShaderModule: {e}")))?;
         m2.map_err(|e| IspError::Shader(format!("pass2 vkCreateShaderModule: {e}")))?;
         m3.map_err(|e| IspError::Shader(format!("preview_fast vkCreateShaderModule: {e}")))?;
+        m3v.map_err(|e| IspError::Shader(format!("preview_video_fast vkCreateShaderModule: {e}")))?;
         m4.map_err(|e| IspError::Shader(format!("preview_nv12 vkCreateShaderModule: {e}")))?;
         m5.map_err(|e| IspError::Shader(format!("nv12_to_preview vkCreateShaderModule: {e}")))?;
 
@@ -372,6 +395,7 @@ pub struct VulkanPreviewIsp {
     nv12_desc_set: vk::DescriptorSet,
     pipeline_layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
+    video_preview_pipeline: vk::Pipeline,
     nv12_pipeline: vk::Pipeline,
     tap_desc_set_layout: vk::DescriptorSetLayout,
     tap_pipeline_layout: vk::PipelineLayout,
@@ -506,6 +530,28 @@ fn preview_dispatch_groups(dst_w: u32, dst_h: u32, rotation_cw: u32) -> (u32, u3
     } else {
         (dst_w.div_ceil(16), dst_h.div_ceil(16))
     }
+}
+
+/// Computes coalesced 2x2-block Vulkan workgroup dispatch `(gx, gy)` for
+/// `preview_video_fast.wgsl` (1 thread per 2x2 output block = 32x32 pixels/WG).
+#[inline]
+fn video_preview_dispatch_groups(dst_w: u32, dst_h: u32, rotation_cw: u32) -> (u32, u32) {
+    let bw = dst_w.div_ceil(2);
+    let bh = dst_h.div_ceil(2);
+    let rot = rotation_cw % 360;
+    if rot == 90 || rot == 270 {
+        (bh.div_ceil(16), bw.div_ceil(16))
+    } else {
+        (bw.div_ceil(16), bh.div_ceil(16))
+    }
+}
+
+/// Routes high-resolution (>= 1 MP) Video-pipeline viewfinder previews through
+/// the 2x2-block-deduplicated `preview_video_fast.wgsl` shader for locked 60fps
+/// unrecording 1080x1920 preview, while keeping Photo mode on per-pixel `preview_fast`.
+#[inline]
+fn use_fast_video_preview(cfg: &IspConfig, dst_w: u32, dst_h: u32) -> bool {
+    cfg.is_video_pipeline && (dst_w as u64) * (dst_h as u64) >= 1_000_000
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -704,6 +750,30 @@ impl VulkanPreviewIsp {
             })?[0];
         unsafe { device.destroy_shader_module(shader_module, None) };
 
+        let spv_video_fast = compile_wgsl_to_spirv(PREVIEW_VIDEO_FAST_WGSL)?;
+        let video_fast_module = unsafe {
+            device.create_shader_module(
+                &vk::ShaderModuleCreateInfo::default().code(&spv_video_fast),
+                None,
+            )
+        }
+        .map_err(|e| IspError::Shader(format!("preview_video_fast vkCreateShaderModule: {e}")))?;
+        let video_fast_stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(video_fast_module)
+            .name(c"main");
+        let video_fast_cp_info = [vk::ComputePipelineCreateInfo::default()
+            .stage(video_fast_stage)
+            .layout(pipeline_layout)];
+        let video_preview_pipeline = unsafe {
+            device.create_compute_pipelines(vk::PipelineCache::null(), &video_fast_cp_info, None)
+        }
+        .map_err(|(_, e)| {
+            unsafe { device.destroy_shader_module(video_fast_module, None) };
+            IspError::VulkanUnavailable(format!("create video_preview compute pipeline: {e}"))
+        })?[0];
+        unsafe { device.destroy_shader_module(video_fast_module, None) };
+
         let spv_nv12 = compile_wgsl_to_spirv(PREVIEW_NV12_WGSL)?;
         let nv12_module = unsafe {
             device
@@ -884,7 +954,7 @@ impl VulkanPreviewIsp {
             vk::BufferUsageFlags::STORAGE_BUFFER,
         )?;
 
-        let lut_bytes = (TONE_LUT_LEN * std::mem::size_of::<u32>()) as u64;
+        let lut_bytes = (PACKED_TONE_WORDS * std::mem::size_of::<u32>()) as u64;
         let photo_tone_buf = MappedGpuBuffer::create(
             &device,
             &mem_props,
@@ -897,16 +967,8 @@ impl VulkanPreviewIsp {
             lut_bytes,
             vk::BufferUsageFlags::STORAGE_BUFFER,
         )?;
-        let photo_lut: Vec<u32> = ToneCurveLut::photo()
-            .srgb_u8
-            .into_iter()
-            .map(u32::from)
-            .collect();
-        let video_lut: Vec<u32> = ToneCurveLut::video()
-            .srgb_u8
-            .into_iter()
-            .map(u32::from)
-            .collect();
+        let photo_lut = pack_tone_lut_u32(&ToneCurveLut::photo().srgb_u8);
+        let video_lut = pack_tone_lut_u32(&ToneCurveLut::video().srgb_u8);
         unsafe {
             std::ptr::copy_nonoverlapping(
                 photo_lut.as_ptr().cast::<u8>(),
@@ -935,6 +997,7 @@ impl VulkanPreviewIsp {
             nv12_desc_set,
             pipeline_layout,
             pipeline,
+            video_preview_pipeline,
             nv12_pipeline,
             tap_desc_set_layout,
             tap_pipeline_layout,
@@ -974,9 +1037,9 @@ impl VulkanPreviewIsp {
     /// (`video_tone_points`) 14-point Tone LUTs into the GPU storage buffers so live
     /// Chromatix curves run directly on Adreno 730 instead of static defaults.
     pub fn upload_tone_luts(&mut self, photo: &ToneCurveLut, video: &ToneCurveLut) {
-        let lut_bytes = TONE_LUT_LEN * std::mem::size_of::<u32>();
-        let photo_u32: Vec<u32> = photo.srgb_u8.iter().copied().map(u32::from).collect();
-        let video_u32: Vec<u32> = video.srgb_u8.iter().copied().map(u32::from).collect();
+        let lut_bytes = PACKED_TONE_WORDS * std::mem::size_of::<u32>();
+        let photo_u32 = pack_tone_lut_u32(&photo.srgb_u8);
+        let video_u32 = pack_tone_lut_u32(&video.srgb_u8);
         unsafe {
             std::ptr::copy_nonoverlapping(
                 photo_u32.as_ptr().cast::<u8>(),
@@ -1825,6 +1888,18 @@ impl VulkanPreviewIsp {
         dst_w: u32,
         dst_h: u32,
     ) -> Result<IspOutput, IspError> {
+        let fast_video = use_fast_video_preview(cfg, dst_w, dst_h);
+        self.run_preview_exact(raw, cfg, dst_w, dst_h, fast_video)
+    }
+
+    fn run_preview_exact(
+        &mut self,
+        raw: &RawFrame,
+        cfg: &IspConfig,
+        dst_w: u32,
+        dst_h: u32,
+        fast_video: bool,
+    ) -> Result<IspOutput, IspError> {
         let out_bytes = (dst_w as u64) * (dst_h as u64) * 4;
         let mut dirty = self.ensure_raw_uploaded(raw)?;
         if out_bytes > self.out_buf.size {
@@ -1863,6 +1938,18 @@ impl VulkanPreviewIsp {
             }
         }
 
+        let (selected_pipe, (gx, gy)) = if fast_video {
+            (
+                self.video_preview_pipeline,
+                video_preview_dispatch_groups(dst_w, dst_h, cfg.rotation_cw),
+            )
+        } else {
+            (
+                self.pipeline,
+                preview_dispatch_groups(dst_w, dst_h, cfg.rotation_cw),
+            )
+        };
+
         unsafe {
             self.device
                 .reset_command_buffer(self.command_buffer, vk::CommandBufferResetFlags::empty())
@@ -1877,7 +1964,7 @@ impl VulkanPreviewIsp {
             self.device.cmd_bind_pipeline(
                 self.command_buffer,
                 vk::PipelineBindPoint::COMPUTE,
-                self.pipeline,
+                selected_pipe,
             );
             self.device.cmd_bind_descriptor_sets(
                 self.command_buffer,
@@ -1887,7 +1974,6 @@ impl VulkanPreviewIsp {
                 &[self.preview_desc_set],
                 &[],
             );
-            let (gx, gy) = preview_dispatch_groups(dst_w, dst_h, cfg.rotation_cw);
             self.device.cmd_dispatch(self.command_buffer, gx, gy, 1);
             self.device
                 .end_command_buffer(self.command_buffer)
@@ -2395,6 +2481,18 @@ impl VulkanPreviewIsp {
             }
         }
 
+        let (selected_pipe, (gx, gy)) = if use_fast_video_preview(cfg, dst_w, dst_h) {
+            (
+                self.video_preview_pipeline,
+                video_preview_dispatch_groups(dst_w, dst_h, cfg.rotation_cw),
+            )
+        } else {
+            (
+                self.pipeline,
+                preview_dispatch_groups(dst_w, dst_h, cfg.rotation_cw),
+            )
+        };
+
         unsafe {
             self.device
                 .reset_command_buffer(self.command_buffer, vk::CommandBufferResetFlags::empty())
@@ -2409,7 +2507,7 @@ impl VulkanPreviewIsp {
             self.device.cmd_bind_pipeline(
                 self.command_buffer,
                 vk::PipelineBindPoint::COMPUTE,
-                self.pipeline,
+                selected_pipe,
             );
             self.device.cmd_bind_descriptor_sets(
                 self.command_buffer,
@@ -2419,7 +2517,6 @@ impl VulkanPreviewIsp {
                 &[desc_set],
                 &[],
             );
-            let (gx, gy) = preview_dispatch_groups(dst_w, dst_h, cfg.rotation_cw);
             self.device.cmd_dispatch(self.command_buffer, gx, gy, 1);
             self.device
                 .end_command_buffer(self.command_buffer)
@@ -2878,6 +2975,8 @@ impl Drop for VulkanPreviewIsp {
             self.device.destroy_command_pool(self.command_pool, None);
             self.device.destroy_pipeline(self.tap_pipeline, None);
             self.device.destroy_pipeline(self.nv12_pipeline, None);
+            self.device
+                .destroy_pipeline(self.video_preview_pipeline, None);
             self.device.destroy_pipeline(self.pipeline, None);
             self.device
                 .destroy_pipeline_layout(self.tap_pipeline_layout, None);
@@ -3045,5 +3144,51 @@ mod tests {
             .map(|p| p[0] as u64 + p[1] as u64 + p[2] as u64)
             .sum();
         assert!(sum_rgb > 0, "dual-tap preview RGBA8 must be non-black");
+
+        // Verify 2x2-block-deduplicated preview_video_fast.wgsl routing & color parity.
+        let vid_cfg = IspConfig {
+            rotation_cw: 90,
+            digital_gain: 1.5,
+            is_video_pipeline: true,
+            sharpen_strength: 0.24,
+            ..Default::default()
+        };
+        assert!(use_fast_video_preview(&vid_cfg, 1080, 1920));
+        assert!(!use_fast_video_preview(
+            &IspConfig {
+                is_video_pipeline: false,
+                ..vid_cfg.clone()
+            },
+            1080,
+            1440
+        ));
+        let fast_vid = engine
+            .run_preview_exact(&header, &vid_cfg, 48, 64, true)
+            .expect("preview_video_fast.wgsl must execute cleanly");
+        assert_eq!(fast_vid.rgba8.len(), 48 * 64 * 4);
+        assert!(
+            fast_vid.stats.mean_luma > 0.0,
+            "preview_video_fast must populate 3A stats"
+        );
+        let fast_mean: f64 = fast_vid
+            .rgba8
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| (p[0] as f64 + p[1] as f64 + p[2] as f64) / 3.0)
+            .sum::<f64>()
+            / (48.0 * 64.0);
+        let ref_mean: f64 = video_out
+            .rgba8
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| (p[0] as f64 + p[1] as f64 + p[2] as f64) / 3.0)
+            .sum::<f64>()
+            / (48.0 * 64.0);
+        assert!(
+            (fast_mean - ref_mean).abs() < 12.0,
+            "preview_video_fast mean ({fast_mean:.1}) must match preview_fast ({ref_mean:.1})"
+        );
     }
 }

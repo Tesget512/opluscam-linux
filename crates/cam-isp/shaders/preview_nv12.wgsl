@@ -77,6 +77,9 @@ const CLIP_RAMP: f32 = 120.0;
 @group(0) @binding(4) var<storage, read_write> stats: PreviewStats;
 @group(0) @binding(5) var<storage, read> tone_lut: array<u32>;
 
+// Workgroup-preloaded packed 1921-entry BT.709 tone LUT (481 u32 words -> zero-latency SRAM).
+var<workgroup> smem_tone: array<u32, 481>;
+
 fn read_u8(byte_offset: u32) -> u32 {
     let word = raw_bytes[byte_offset >> 2u];
     let shift = (byte_offset & 3u) * 8u;
@@ -116,6 +119,44 @@ fn read_raw10_pair_dn(bx_even: u32, y: u32) -> vec2<f32> {
     let l0 = (lsb_byte >> (lane * 2u)) & 3u;
     let l1 = (lsb_byte >> ((lane + 1u) * 2u)) & 3u;
     return vec2<f32>(f32((m0 << 2u) | l0), f32((m1 << 2u) | l1));
+}
+
+// Reads 4 consecutive MIPI RAW10 pixels `(bx_quad .. bx_quad+3)` from a SINGLE
+// 5-byte group (`bx_quad & 3u == 0u`) using only 2 u32 storage loads instead of 4.
+fn read_raw10_quad4_dn(bx_quad: u32, y: u32) -> vec4<f32> {
+    let cx = min(bx_quad & 0xfffffffcu, max(params.src_width, 4u) - 4u);
+    let cy = min(y, params.src_height - 1u);
+    let base = cy * params.src_stride + (cx >> 2u) * 5u;
+    let widx = base >> 2u;
+    let off = base & 3u;
+    let w0 = raw_bytes[widx];
+    let w1 = raw_bytes[widx + 1u];
+    let sh = off * 8u;
+    let hi_sh = (32u - sh) & 31u;
+    let msbs = select((w0 >> sh) | (w1 << hi_sh), w0, off == 0u);
+    let lsb_byte = (w1 >> sh) & 0xffu;
+    let m0 = msbs & 0xffu;
+    let m1 = (msbs >> 8u) & 0xffu;
+    let m2 = (msbs >> 16u) & 0xffu;
+    let m3 = (msbs >> 24u) & 0xffu;
+    return vec4<f32>(
+        f32((m0 << 2u) | (lsb_byte & 3u)),
+        f32((m1 << 2u) | ((lsb_byte >> 2u) & 3u)),
+        f32((m2 << 2u) | ((lsb_byte >> 4u) & 3u)),
+        f32((m3 << 2u) | ((lsb_byte >> 6u) & 3u))
+    );
+}
+
+fn reorder_bayer_quad(p00: f32, p10: f32, p01: f32, p11: f32) -> vec4<f32> {
+    if (params.bayer_order == 0u) {
+        return vec4<f32>(p00, p10, p01, p11); // R, G1(top-right), G2(bot-left), B
+    } else if (params.bayer_order == 1u) {
+        return vec4<f32>(p10, p00, p11, p01); // R, G1(top-left), G2(bot-right), B
+    } else if (params.bayer_order == 2u) {
+        return vec4<f32>(p01, p00, p11, p10); // R, G1(top-left), G2(bot-right), B
+    } else {
+        return vec4<f32>(p11, p10, p01, p00); // R, G1(top-right), G2(bot-left), B
+    }
 }
 
 fn sample_lsc(u: f32, v: f32) -> vec3<f32> {
@@ -181,14 +222,15 @@ fn lift_rgb(v: vec3<f32>, digital: f32) -> vec3<f32> {
 
 fn tone_lookup_f(v: f32) -> f32 {
     if !(v > 0.0) {
-        return f32(tone_lut[0u]) / 255.0;
+        return f32(smem_tone[0u] & 0xffu) * (1.0 / 255.0);
     }
     let bits = bitcast<u32>(min(v, TONE_RANGE));
     if (bits <= TONE_BIT_BASE) {
-        return f32(tone_lut[0u]) / 255.0;
+        return f32(smem_tone[0u] & 0xffu) * (1.0 / 255.0);
     }
     let idx = min((bits - TONE_BIT_BASE) >> TONE_BIT_SHIFT, 1920u);
-    return f32(tone_lut[idx]) / 255.0;
+    let w = smem_tone[idx >> 2u];
+    return f32((w >> ((idx & 3u) * 8u)) & 0xffu) * (1.0 / 255.0);
 }
 
 fn apply_color_filter(rgb_in: vec3<f32>, du_orig: f32, dv_orig: f32) -> vec3<f32> {
@@ -297,21 +339,18 @@ fn map_sensor_uv(px_f: f32, py_f: f32, crop_x: f32, crop_y: f32) -> vec3<f32> {
     return vec3<f32>(uv.x, uv.y, fisheye_mask);
 }
 
-// Evaluates ONE 2x2 output block (1 Bayer quad fetch -> LSC -> AWB -> Movie-HDR ->
-// highlight rolloff -> CCM -> Video Tone LUT -> filter + zipper-free diagonal G detail).
-fn eval_block_2x2(px_c: f32, py_c: f32, crop_x: f32, crop_y: f32, lsc: vec3<f32>) -> BlockEval {
-    let du_orig = px_c / f32(params.dst_width);
-    let dv_orig = py_c / f32(params.dst_height);
-    let mapped_uv = map_sensor_uv(px_c, py_c, crop_x, crop_y);
-    let uv = mapped_uv.xy;
-    let fisheye_mask = mapped_uv.z;
-
-    let in_bounds = uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0;
-    let uvc = clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0));
-
-    let sx = u32(uvc.x * f32(max(params.src_width, 1u) - 1u));
-    let sy = u32(uvc.y * f32(max(params.src_height, 1u) - 1u));
-    let q0 = sample_bayer_quad_dn(sx, sy);
+// Evaluates ONE 2x2 output block from a pre-fetched Bayer quad `q0` -> LSC -> AWB ->
+// fast rational Movie-HDR -> highlight rolloff -> CCM -> SRAM Tone LUT -> filter.
+fn eval_block_from_quad(
+    q0: vec4<f32>,
+    sx: u32,
+    sy: u32,
+    in_bounds: bool,
+    fisheye_mask: f32,
+    du_orig: f32,
+    dv_orig: f32,
+    lsc: vec3<f32>,
+) -> BlockEval {
     let brightest = max(max(q0.x, q0.y), max(q0.z, q0.w));
     let white_lvl = max(params.ccm_row2.w, 950.0);
     let knee = white_lvl - CLIP_RAMP;
@@ -352,10 +391,10 @@ fn eval_block_2x2(px_c: f32, py_c: f32, crop_x: f32, crop_y: f32, lsc: vec3<f32>
         rgb = rgb + (vec3<f32>(TONE_RANGE) - rgb) * white;
     }
 
-    // BT.709 Movie-HDR smooth shadow detail lift & highlight knee compression.
+    // Fast rational BT.709 Movie-HDR shadow detail lift & highlight knee (zero SFU exp()).
     if (in_bounds) {
         let lin_y = max(dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-4);
-        let movie_lift = 1.0 + 0.14 * exp(-lin_y * 5.0);
+        let movie_lift = 1.0 + 0.14 / (1.0 + lin_y * (5.0 + 12.5 * lin_y));
         let movie_knee = 1.0 / (1.0 + 0.12 * max(lin_y - 0.75, 0.0));
         rgb = rgb * (movie_lift * movie_knee);
     }
@@ -397,7 +436,19 @@ fn rgb_to_v(rgb: vec3<f32>) -> u32 {
 }
 
 @compute @workgroup_size(16, 16, 1)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    // Preload packed 1921-byte tone LUT (481 u32 words) into zero-latency on-chip SRAM
+    // BEFORE any early return so all 256 threads hit the barrier uniformly!
+    let lidx = lid.y * 16u + lid.x;
+    smem_tone[lidx] = tone_lut[lidx];
+    if (lidx < 225u) {
+        smem_tone[lidx + 256u] = tone_lut[lidx + 256u];
+    }
+    workgroupBarrier();
+
     let tiles_x = params.dst_width >> 2u;
     let tiles_y = params.dst_height >> 1u;
     if (gid.x >= tiles_x || gid.y >= tiles_y) {
@@ -422,22 +473,125 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let x0 = gid.x << 2u;
     let y0 = gid.y << 1u;
+    let inv_dw = 1.0 / f32(params.dst_width);
+    let inv_dh = 1.0 / f32(params.dst_height);
+    let du_orig_l = (f32(x0) + 1.0) * inv_dw;
+    let du_orig_r = (f32(x0) + 3.0) * inv_dw;
+    let dv_orig = (f32(y0) + 1.0) * inv_dh;
+
+    var uv_l = vec2<f32>(0.0);
+    var uv_r = vec2<f32>(0.0);
+    var mask_l = 1.0;
+    var mask_r = 1.0;
+
+    if (params.undistort_mode == 0u) {
+        // Hoisted affine UV mapping: compute ONCE per 4x2 tile (zero redundant trig/divs!).
+        let mirror_s = select(1.0, -1.0, params.mirror_x != 0u);
+        var du_l = 0.5 + (du_orig_l - 0.5) * crop_x;
+        let dv_c = 0.5 + (dv_orig - 0.5) * crop_y;
+        if (params.mirror_x != 0u) {
+            du_l = 1.0 - du_l;
+        }
+        let ddu = 2.0 * inv_dw * crop_x * mirror_s;
+
+        var su_l = du_l;
+        var sv_l = dv_c;
+        var dsu = ddu;
+        var dsv = 0.0;
+        if (params.rotation_cw == 90u) {
+            su_l = dv_c;
+            sv_l = 1.0 - du_l;
+            dsu = 0.0;
+            dsv = -ddu;
+        } else if (params.rotation_cw == 180u) {
+            su_l = 1.0 - du_l;
+            sv_l = 1.0 - dv_c;
+            dsu = -ddu;
+            dsv = 0.0;
+        } else if (params.rotation_cw == 270u) {
+            su_l = 1.0 - dv_c;
+            sv_l = du_l;
+            dsu = 0.0;
+            dsv = ddu;
+        }
+
+        let roll = params.tuning_params.w;
+        var su_r_l = su_l;
+        var sv_r_l = sv_l;
+        var dsu_r = dsu;
+        var dsv_r = dsv;
+        if (abs(roll) > 1e-4) {
+            let aspect_s = f32(params.src_width) / max(f32(params.src_height), 1.0);
+            let inv_aspect_s = 1.0 / aspect_s;
+            let cr = cos(roll);
+            let sr = sin(roll);
+            let dx_s = (su_l - 0.5) * aspect_s;
+            let dy_s = sv_l - 0.5;
+            su_r_l = (dx_s * cr - dy_s * sr) * inv_aspect_s + 0.5;
+            sv_r_l = dx_s * sr + dy_s * cr + 0.5;
+            let ddx_s = dsu * aspect_s;
+            let ddy_s = dsv;
+            dsu_r = (ddx_s * cr - ddy_s * sr) * inv_aspect_s;
+            dsv_r = ddx_s * sr + ddy_s * cr;
+        }
+
+        let inv_zoom = 1.0 / max(params.digital_zoom, 1.0);
+        let eis_off = vec2<f32>(params.ccm_row0.w, params.ccm_row1.w);
+        uv_l = vec2<f32>((su_r_l - 0.5) * inv_zoom + 0.5, (sv_r_l - 0.5) * inv_zoom + 0.5) + eis_off;
+        uv_r = uv_l + vec2<f32>(dsu_r * inv_zoom, dsv_r * inv_zoom);
+    } else {
+        let ml = map_sensor_uv(f32(x0) + 1.0, f32(y0) + 1.0, crop_x, crop_y);
+        let mr = map_sensor_uv(f32(x0) + 3.0, f32(y0) + 1.0, crop_x, crop_y);
+        uv_l = ml.xy;
+        uv_r = mr.xy;
+        mask_l = ml.z;
+        mask_r = mr.z;
+    }
 
     // Sample the smooth 17x13 LSC grid ONCE per 4x2 tile.
-    let tile_uv = clamp(
-        map_sensor_uv(f32(x0) + 2.0, f32(y0) + 1.0, crop_x, crop_y).xy,
-        vec2<f32>(0.0),
-        vec2<f32>(1.0)
-    );
+    let tile_uv = clamp(0.5 * (uv_l + uv_r), vec2<f32>(0.0), vec2<f32>(1.0));
     let tile_lsc = sample_lsc(tile_uv.x, tile_uv.y);
 
-    // 2x2-Quad Deduplication: evaluate ONLY left & right 2x2 blocks (4x fewer RAW10 fetches!).
-    let bl = eval_block_2x2(f32(x0) + 1.0, f32(y0) + 1.0, crop_x, crop_y, tile_lsc);
-    let br = eval_block_2x2(f32(x0) + 3.0, f32(y0) + 1.0, crop_x, crop_y, tile_lsc);
+    let in_l = uv_l.x >= 0.0 && uv_l.x <= 1.0 && uv_l.y >= 0.0 && uv_l.y <= 1.0;
+    let in_r = uv_r.x >= 0.0 && uv_r.x <= 1.0 && uv_r.y >= 0.0 && uv_r.y <= 1.0;
+    let uvc_l = clamp(uv_l, vec2<f32>(0.0), vec2<f32>(1.0));
+    let uvc_r = clamp(uv_r, vec2<f32>(0.0), vec2<f32>(1.0));
+    let max_sx = f32(max(params.src_width, 1u) - 1u);
+    let max_sy = f32(max(params.src_height, 1u) - 1u);
+    let sx_l = u32(uvc_l.x * max_sx);
+    let sy_l = u32(uvc_l.y * max_sy);
+    let sx_r = u32(uvc_r.x * max_sx);
+    let sy_r = u32(uvc_r.y * max_sy);
+
+    // Fast coalesced 4-pixel RAW10 row fetch when left & right 2x2 Bayer blocks share ONE
+    // 5-byte MIPI RAW10 group (4 u32 loads total for BOTH blocks instead of 8!).
+    let bx_l = sx_l & 0xfffffffeu;
+    let by_l = sy_l & 0xfffffffeu;
+    let bx_r = sx_r & 0xfffffffeu;
+    let by_r = sy_r & 0xfffffffeu;
+    var q_l = vec4<f32>(0.0);
+    var q_r = vec4<f32>(0.0);
+    if ((params.flags & 8u) == 0u
+        && bx_r == bx_l + 2u
+        && by_r == by_l
+        && (bx_l & 3u) == 0u
+        && bx_l + 4u <= params.src_width
+        && by_l + 2u <= params.src_height) {
+        let row0 = read_raw10_quad4_dn(bx_l, by_l);
+        let row1 = read_raw10_quad4_dn(bx_l, by_l + 1u);
+        q_l = reorder_bayer_quad(row0.x, row0.y, row1.x, row1.y);
+        q_r = reorder_bayer_quad(row0.z, row0.w, row1.z, row1.w);
+    } else {
+        q_l = sample_bayer_quad_dn(sx_l, sy_l);
+        q_r = sample_bayer_quad_dn(sx_r, sy_r);
+    }
+
+    let bl = eval_block_from_quad(q_l, sx_l, sy_l, in_l, mask_l, du_orig_l, dv_orig, tile_lsc);
+    let br = eval_block_from_quad(q_r, sx_r, sy_r, in_r, mask_r, du_orig_r, dv_orig, tile_lsc);
 
     // Optional lightweight 3A/AWB/CAF stats during single-ISP dual-tap recording
-    // (16x16 pixel stride at <=1080p, 32x32 pixel stride at 4K -> ~8,100 samples, zero contention).
-    let x_mask = select(3u, 7u, params.dst_width >= 2560u);
+    // (16x16 pixel stride at <=1080p, 64x32 pixel stride at 4K -> ~4,080 samples, zero contention).
+    let x_mask = select(3u, 15u, params.dst_width >= 2560u);
     let y_mask = select(7u, 15u, params.dst_width >= 2560u);
     if ((params.flags & 16u) == 0u
         && (gid.x & x_mask) == 0u

@@ -105,12 +105,30 @@ fn main(
         let sx_f = clamp(su, 0.0, 1.0) * f32(max(params.src_width, 1u) - 1u);
         let sy_f = clamp(sv, 0.0, 1.0) * f32(max(params.src_height, 1u) - 1u);
 
-        let y_raw = sample_y_bilinear(sx_f, sy_f);
+        // When downscaling >= 1.5x (e.g. 4K 3840x2160 -> 1080x1920), a single aligned u32
+        // word read averages two adjacent Y pixels cleanly (2 global reads/px vs 6!).
+        let downscale = up_w / max(f32(params.dst_width), 1.0);
+        var y_raw = 16.0;
+        if (downscale >= 1.5) {
+            let yx_even = min(u32(sx_f) & 0xfffffffeu, max(params.src_width, 2u) - 2u);
+            let yy = min(u32(sy_f + 0.5), max(params.src_height, 1u) - 1u);
+            let y_off = yy * params.src_stride_bytes + yx_even;
+            let y_word = src_nv12[y_off >> 2u];
+            let y_sh = (y_off & 2u) * 8u;
+            let y0 = f32((y_word >> y_sh) & 0xffu);
+            let y1 = f32((y_word >> (y_sh + 8u)) & 0xffu);
+            y_raw = 0.5 * (y0 + y1);
+        } else {
+            y_raw = sample_y_bilinear(sx_f, sy_f);
+        }
         let uv_x = min(u32(sx_f) & 0xfffffffeu, max(params.src_width, 2u) - 2u);
         let uv_y = min(u32(sy_f) >> 1u, max(params.src_height >> 1u, 1u) - 1u);
         let uv_off = params.src_y_rows * params.src_stride_bytes + uv_y * params.src_stride_bytes + uv_x;
-        let u_raw = read_nv12_u8(uv_off);
-        let v_raw = read_nv12_u8(uv_off + 1u);
+        // Single u32 load extracts BOTH U and V (uv_off is always even on 4-byte-aligned stride).
+        let uv_word = src_nv12[uv_off >> 2u];
+        let uv_sh = (uv_off & 2u) * 8u;
+        let u_raw = f32((uv_word >> uv_sh) & 0xffu);
+        let v_raw = f32((uv_word >> (uv_sh + 8u)) & 0xffu);
 
         // Exact inverse BT.709 limited-range NV12 -> sRGB.
         let y_n = (y_raw - 16.0) * (1.0 / 219.0);

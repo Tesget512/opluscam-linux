@@ -19,6 +19,7 @@ const LNK_FL_DATA_LINK: u32 = 0;
 const LNK_FL_INTERFACE_LINK: u32 = 1 << 28;
 
 const SUBDEV_FORMAT_ACTIVE: u32 = 1;
+const V4L2_SEL_TGT_CROP: u32 = 0x0000;
 const FIELD_NONE: u32 = 1;
 const BUF_TYPE_VIDEO_CAPTURE_MPLANE: u32 = 9;
 const MEMORY_MMAP: u32 = 1;
@@ -185,6 +186,27 @@ struct V4l2SubdevFormat {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct V4l2Rect {
+    left: i32,
+    top: i32,
+    width: u32,
+    height: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct V4l2SubdevSelection {
+    which: u32,
+    pad: u32,
+    target: u32,
+    flags: u32,
+    r: V4l2Rect,
+    stream: u32,
+    reserved: [u32; 7],
+}
+
+#[repr(C)]
 #[derive(Default)]
 struct V4l2SubdevFrameSizeEnum {
     index: u32,
@@ -319,6 +341,8 @@ const MEDIA_IOC_G_TOPOLOGY: libc::c_ulong = iowr(b'|', 0x04, std::mem::size_of::
 
 const VIDIOC_SUBDEV_G_FMT: libc::c_ulong = iowr(b'V', 4, std::mem::size_of::<V4l2SubdevFormat>());
 const VIDIOC_SUBDEV_S_FMT: libc::c_ulong = iowr(b'V', 5, std::mem::size_of::<V4l2SubdevFormat>());
+const VIDIOC_SUBDEV_S_SELECTION: libc::c_ulong =
+    iowr(b'V', 62, std::mem::size_of::<V4l2SubdevSelection>());
 const VIDIOC_SUBDEV_ENUM_FRAME_SIZE: libc::c_ulong =
     iowr(b'V', 74, std::mem::size_of::<V4l2SubdevFrameSizeEnum>());
 const VIDIOC_S_FMT: libc::c_ulong = iowr(b'V', 5, std::mem::size_of::<V4l2Format>());
@@ -341,6 +365,7 @@ const _: () = assert!(std::mem::size_of::<MediaV2Pad>() == 32);
 const _: () = assert!(std::mem::size_of::<MediaV2Link>() == 40);
 const _: () = assert!(std::mem::size_of::<MediaLinkDesc>() == 52);
 const _: () = assert!(std::mem::size_of::<V4l2SubdevFormat>() == 88);
+const _: () = assert!(std::mem::size_of::<V4l2SubdevSelection>() == 64);
 const _: () = assert!(std::mem::size_of::<V4l2Format>() == 208);
 const _: () = assert!(std::mem::size_of::<V4l2Buffer>() == 88);
 const _: () = assert!(std::mem::size_of::<V4l2Plane>() == 64);
@@ -626,6 +651,31 @@ fn set_subdev_format(file: &File, pad: u32, width: u32, height: u32, code: u32) 
     ioctl_call(file, VIDIOC_SUBDEV_S_FMT, &mut fmt)
 }
 
+fn set_subdev_crop(
+    file: &File,
+    pad: u32,
+    left: i32,
+    top: i32,
+    width: u32,
+    height: u32,
+) -> io::Result<()> {
+    let mut sel = V4l2SubdevSelection {
+        which: SUBDEV_FORMAT_ACTIVE,
+        pad,
+        target: V4L2_SEL_TGT_CROP,
+        flags: 0,
+        r: V4l2Rect {
+            left,
+            top,
+            width,
+            height,
+        },
+        stream: 0,
+        reserved: [0; 7],
+    };
+    ioctl_call(file, VIDIOC_SUBDEV_S_SELECTION, &mut sel)
+}
+
 fn enum_subdev_frame_sizes(file: &File, pad: u32, code: u32) -> Vec<(u32, u32)> {
     let mut modes = Vec::new();
     for index in 0..16u32 {
@@ -693,7 +743,7 @@ fn select_enumerated_sensor_mode(
                         .unwrap_or((cam.default_width, cam.default_height))
                 })
         }
-        StreamIntent::Photo => enumerated
+        StreamIntent::Photo | StreamIntent::Photo2xCrop => enumerated
             .iter()
             .copied()
             .find(|&(w, h)| w == cam.default_width && h == cam.default_height)
@@ -874,6 +924,37 @@ impl LiveCamssStream {
                 select_enumerated_sensor_mode(&enumerated, intent, cam)
             }
         };
+
+        // Program active sensor crop rectangle BEFORE S_FMT on sensors supporting
+        // hardware 2x lossless center-crop (e.g. IMX766 2048,1536,4096x3072 Mode[13]),
+        // and explicitly reset to full sensor array on 1x/Video/HiRes to guarantee
+        // switching 2x -> 1x always restores full FOV.
+        if cam.supports_2x_crop {
+            let full_w = cam
+                .hires_width
+                .unwrap_or(cam.default_width.saturating_mul(2));
+            let full_h = cam
+                .hires_height
+                .unwrap_or(cam.default_height.saturating_mul(2));
+            let crop_res = if intent == StreamIntent::Photo2xCrop {
+                let crop_w = cam.default_width.min(full_w);
+                let crop_h = cam.default_height.min(full_h);
+                let left = ((full_w.saturating_sub(crop_w)) / 2) as i32;
+                let top = ((full_h.saturating_sub(crop_h)) / 2) as i32;
+                set_subdev_crop(&sensor, 0, left, top, crop_w, crop_h)
+            } else {
+                set_subdev_crop(&sensor, 0, 0, 0, full_w, full_h)
+            };
+            if let Err(e) = crop_res {
+                let ignorable = matches!(
+                    e.raw_os_error(),
+                    Some(libc::ENOTTY) | Some(libc::EINVAL) | Some(libc::EOPNOTSUPP)
+                );
+                if !ignorable {
+                    return Err(BackendError::Io(e));
+                }
+            }
+        }
 
         // Apply sensor mode first; then read back active dimensions in case
         // the sensor driver clamps to a fixed mode.

@@ -28,8 +28,8 @@ use cam_backend::{
     MockReplayBackend, MockSceneConfig, StreamFormat, V4l2McBackend,
 };
 use cam_core::{
-    AeState, AspectRatio, AwbController, AwbGains, CameraMode, CameraRole, ColorFilter,
-    DeviceProfile, FlashMode, FocalPreset, FrameStats, GridStyle, HybridAfController,
+    AeState, AspectRatio, AwbController, AwbGains, CameraMode, CameraProfile, CameraRole,
+    ColorFilter, DeviceProfile, FlashMode, FocalPreset, FrameStats, GridStyle, HybridAfController,
     HybridAfPhase, RawFrame, SensorCalibration, StillFormat, StreamIntent, VideoCodec,
     VideoProfile,
 };
@@ -657,8 +657,39 @@ struct CameraRuntime {
     measured_fps: f32,
 }
 
+fn hires_mp_label(focal: FocalPreset) -> &'static str {
+    if focal == FocalPreset::Front1x {
+        "32MP"
+    } else {
+        "50MP"
+    }
+}
+
+fn shader_digital_zoom_for_intent(state: &CameraUiState, intent: StreamIntent) -> f32 {
+    let raw_zoom = state.effective_digital_zoom();
+    if intent == StreamIntent::Photo2xCrop {
+        (raw_zoom / 2.0).max(1.0)
+    } else {
+        raw_zoom
+    }
+}
+
+fn exif_camera_profile_for_intent(cam: &CameraProfile, intent: StreamIntent) -> CameraProfile {
+    let mut effective = cam.clone();
+    if intent == StreamIntent::Photo2xCrop {
+        effective.equiv_35mm_mm = (cam.equiv_35mm_mm * 2.0).round();
+    }
+    effective
+}
+
 impl CameraRuntime {
-    fn desired_stream_intent_for(state: &CameraUiState) -> StreamIntent {
+    fn role_supports_2x_crop(profile: &DeviceProfile, role: CameraRole) -> bool {
+        profile
+            .camera_by_role(role)
+            .is_some_and(|c| c.supports_2x_crop)
+    }
+
+    fn desired_stream_intent_for(state: &CameraUiState, supports_2x_crop: bool) -> StreamIntent {
         if state.mode == CameraMode::HiRes {
             StreamIntent::HiRes
         } else if state.is_video_shutter() {
@@ -674,6 +705,15 @@ impl CameraRuntime {
                 target_height: vp.height,
                 target_fps: vp.fps,
             }
+        } else if supports_2x_crop
+            && state.focal.target_role() == CameraRole::RearMain
+            && matches!(
+                state.mode,
+                CameraMode::Photo | CameraMode::Portrait | CameraMode::Street | CameraMode::Pro
+            )
+            && (state.focal == FocalPreset::Crop2x || state.continuous_zoom >= 2.0)
+        {
+            StreamIntent::Photo2xCrop
         } else {
             StreamIntent::Photo
         }
@@ -685,7 +725,8 @@ impl CameraRuntime {
         event_tx: &mpsc::Sender<WorkerEvent>,
     ) {
         let role = self.state.focal.target_role();
-        let intent = Self::desired_stream_intent_for(&self.state);
+        let supports_2x = Self::role_supports_2x_crop(&self.profile, role);
+        let intent = Self::desired_stream_intent_for(&self.state, supports_2x);
         self.zsl_ring.clear();
         let _ = self.backend.stop_stream();
         if let Err(e) = self.backend.select_camera(role) {
@@ -695,12 +736,16 @@ impl CameraRuntime {
         let Some(cam) = self.backend.active_camera().cloned() else {
             return;
         };
+        let mut actual_intent = intent;
         let fmt = match self.backend.start_stream_for_intent(intent) {
             Ok(f) => f,
             Err(e) => {
                 if intent != StreamIntent::Photo {
                     match self.backend.start_stream_for_intent(StreamIntent::Photo) {
-                        Ok(f) => f,
+                        Ok(f) => {
+                            actual_intent = StreamIntent::Photo;
+                            f
+                        }
                         Err(e2) => {
                             let _ =
                                 event_tx.send(WorkerEvent::Toast(format!("启动预览流失败: {e2}")));
@@ -714,9 +759,9 @@ impl CameraRuntime {
             }
         };
         self.active_role = role;
-        self.active_intent = intent;
+        self.active_intent = actual_intent;
         self.active_stream_fmt = fmt;
-        self.ae = AeState::new(cam.analogue_gain.max_gain);
+        self.ae = AeState::new(cam.max_analogue_gain_for_intent(actual_intent));
         if self.state.mode == CameraMode::Night {
             self.ae.configure_night_mode();
         } else {
@@ -789,10 +834,11 @@ impl CameraRuntime {
             .exposure_us
             .unwrap_or(self.ae.exposure_us)
             .clamp(100, 1_000_000);
+        let max_g = self.ae.max_analogue_gain.max(1.0);
         let gain = if let Some(iso) = self.state.pro.iso {
-            (iso as f32 / 100.0).clamp(1.0, 16.0)
+            (iso as f32 / 100.0).clamp(1.0, max_g)
         } else {
-            self.ae.analogue_gain.clamp(1.0, 16.0)
+            self.ae.analogue_gain.clamp(1.0, max_g)
         };
         let focus = self.effective_focus_pos();
         let micro_torch =
@@ -887,7 +933,8 @@ impl CameraRuntime {
             chroma_nr_strength: tuning.chroma_nr_strength,
             rotation_cw,
             mirror_x: is_front && self.state.mirror_front,
-            digital_zoom: self.state.effective_digital_zoom() * eis_zoom,
+            digital_zoom: shader_digital_zoom_for_intent(&self.state, self.active_intent)
+                * eis_zoom,
             undistort,
             circular_fisheye_mask: is_uw && self.state.mode == CameraMode::FisheyeCircle,
             color_filter: self.state.effective_color_filter(),
@@ -907,9 +954,11 @@ impl CameraRuntime {
     /// fusion, 5x5 Malvar-He-Cutler demosaic, Local Tone Mapping, chroma denoising, CAS
     /// sharpening, EXIF injection) onto a background worker thread so preview never stalls.
     fn capture_still(&mut self, event_tx: &mpsc::Sender<WorkerEvent>) {
-        let Some(cam) = self.backend.active_camera().cloned() else {
+        let Some(raw_cam) = self.backend.active_camera().cloned() else {
             return;
         };
+        let cam = exif_camera_profile_for_intent(&raw_cam, self.active_intent);
+        let hires_tag = hires_mp_label(self.state.focal);
         let rot = cam.upright_rotation_cw();
         let cfg = self.build_isp_config(rot, false);
         let out_dir = media_dir();
@@ -1050,7 +1099,7 @@ impl CameraRuntime {
                     if let Some(p) = saved_jpg {
                         let tag = match mode {
                             CameraMode::Night => format!("夜景 {}帧HDR 已保存", art.frames_merged),
-                            CameraMode::HiRes => "50MP 超清已保存".into(),
+                            CameraMode::HiRes => format!("{hires_tag} 超清已保存"),
                             _ if want_dng => "RAW+JPG 已保存".into(),
                             _ if art.frames_merged > 1 => {
                                 format!("HDR {}帧融合已保存", art.frames_merged)
@@ -1240,7 +1289,9 @@ fn spawn_camera_worker(
         let backend_label = isp.backend_label();
         let is_vulkan_isp = isp.is_vulkan();
         let initial_role = initial_state.focal.target_role();
-        let initial_intent = CameraRuntime::desired_stream_intent_for(&initial_state);
+        let initial_supports_2x = CameraRuntime::role_supports_2x_crop(&profile, initial_role);
+        let initial_intent =
+            CameraRuntime::desired_stream_intent_for(&initial_state, initial_supports_2x);
 
         let mut rt = CameraRuntime {
             profile,
@@ -1279,10 +1330,13 @@ fn spawn_camera_worker(
             while let Ok(cmd) = cmd_rx.try_recv() {
                 match cmd {
                     WorkerCommand::SyncState(new_st) => {
-                        let new_intent = CameraRuntime::desired_stream_intent_for(&new_st);
+                        let next_role = new_st.focal.target_role();
+                        let next_supports_2x =
+                            CameraRuntime::role_supports_2x_crop(&rt.profile, next_role);
+                        let new_intent =
+                            CameraRuntime::desired_stream_intent_for(&new_st, next_supports_2x);
                         let need_reopen = rt.recorder.is_none()
-                            && (new_st.focal.target_role() != rt.active_role
-                                || new_intent != rt.active_intent);
+                            && (next_role != rt.active_role || new_intent != rt.active_intent);
                         let entered_macro =
                             new_st.mode == CameraMode::Macro && rt.state.mode != CameraMode::Macro;
                         let mode_changed = new_st.is_video_shutter() != rt.state.is_video_shutter()
@@ -2534,7 +2588,7 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
             (CameraMode::Movie, "movie", "电影 21:9"),
             (CameraMode::Timelapse, "timelapse", "延时摄影"),
         ];
-        let mut more_tiles: Vec<(gtk4::Button, gtk4::Box, CameraMode)> = Vec::new();
+        let mut more_tiles: Vec<(gtk4::Button, gtk4::Box, gtk4::Label, CameraMode)> = Vec::new();
         for (idx, (mode, icon_key, title)) in more_items.into_iter().enumerate() {
             let tile_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
             tile_box.set_halign(gtk4::Align::Center);
@@ -2566,7 +2620,7 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
             btn.set_valign(gtk4::Align::Start);
             btn.set_child(Some(&tile_box));
             more_grid.attach(&btn, (idx % 3) as i32, (idx / 3) as i32, 1, 1);
-            more_tiles.push((btn, icon_box, mode));
+            more_tiles.push((btn, icon_box, lbl, mode));
         }
         more_drawer_overlay.append(&more_grid);
         app_overlay.add_overlay(&more_drawer_overlay);
@@ -2690,6 +2744,7 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
                 let is_macro = st.mode == CameraMode::Macro;
                 let is_street = st.mode == CameraMode::Street;
                 let is_portrait = st.mode == CameraMode::Portrait;
+                let is_hires = st.mode == CameraMode::HiRes;
                 let is_front = st.focal == FocalPreset::Front1x;
                 let is_fisheye =
                     matches!(st.mode, CameraMode::Fisheye150 | CameraMode::FisheyeCircle);
@@ -2888,9 +2943,16 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
                     !is_front && !is_micro && !is_macro && !is_portrait && !is_fisheye,
                 );
                 btn_z_1x.set_visible(!is_front && !is_micro && !is_macro && !is_fisheye);
-                btn_z_2x.set_visible(!is_front && !is_micro && !is_macro && !is_fisheye);
+                btn_z_2x.set_visible(
+                    !is_front && !is_micro && !is_macro && !is_fisheye && !is_hires,
+                );
                 btn_z_5x.set_visible(
-                    !is_front && !is_micro && !is_macro && !is_portrait && !is_fisheye,
+                    !is_front
+                        && !is_micro
+                        && !is_macro
+                        && !is_portrait
+                        && !is_fisheye
+                        && !is_hires,
                 );
                 btn_z_20x.set_visible(is_micro);
                 btn_z_40x.set_visible(is_micro);
@@ -2991,13 +3053,20 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
                     }
                     if m_opt.is_none() {
                         b.set_label(if is_more_mode {
-                            st.mode.label()
+                            if st.mode == CameraMode::HiRes {
+                                hires_mp_label(st.focal)
+                            } else {
+                                st.mode.label()
+                            }
                         } else {
                             "更多"
                         });
                     }
                 }
-                for (_, icon_box, mode) in more_tiles_rc.iter() {
+                for (_, icon_box, lbl, mode) in more_tiles_rc.iter() {
+                    if *mode == CameraMode::HiRes {
+                        lbl.set_text(if is_front { "超清 32MP" } else { "超清 50MP" });
+                    }
                     if st.mode == *mode {
                         icon_box.add_css_class("active");
                     } else {
@@ -3600,7 +3669,7 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
                 refresh_ui();
             });
         }
-        for (btn, _, mode) in more_tiles_rc.iter() {
+        for (btn, _, _, mode) in more_tiles_rc.iter() {
             let target_mode = *mode;
             let ui_state = Rc::clone(&ui_state);
             let active_drawer = Rc::clone(&active_drawer);
@@ -3608,23 +3677,25 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
             let refresh_ui = Rc::clone(&refresh_ui);
             let show_toast = Rc::clone(&show_toast);
             btn.connect_clicked(move |_| {
-                {
-                    ui_state.borrow_mut().set_mode(target_mode);
-                }
+                let active_focal = {
+                    let mut st = ui_state.borrow_mut();
+                    st.set_mode(target_mode);
+                    st.focal
+                };
                 *active_drawer.borrow_mut() = ActiveDrawer::None;
                 sync_worker();
                 let tip = match target_mode {
-                    CameraMode::HiRes => Some("50MP 超清画质模式"),
-                    CameraMode::Fisheye150 => Some("150° 超广角模式"),
-                    CameraMode::FisheyeCircle => Some("圆形鱼眼模式"),
-                    CameraMode::Microscope => Some("显微镜模式 · 请贴近被摄物 2-4mm"),
-                    CameraMode::Macro => Some("超级微距近焦模式"),
-                    CameraMode::Movie => Some("电影 21:9 · 24fps 宽银幕"),
-                    CameraMode::Timelapse => Some("延时摄影模式"),
+                    CameraMode::HiRes => Some(format!("{} 超清画质模式", hires_mp_label(active_focal))),
+                    CameraMode::Fisheye150 => Some("150° 超广角模式".into()),
+                    CameraMode::FisheyeCircle => Some("圆形鱼眼模式".into()),
+                    CameraMode::Microscope => Some("显微镜模式 · 请贴近被摄物 2-4mm".into()),
+                    CameraMode::Macro => Some("超级微距近焦模式".into()),
+                    CameraMode::Movie => Some("电影 21:9 · 24fps 宽银幕".into()),
+                    CameraMode::Timelapse => Some("延时摄影模式".into()),
                     _ => None,
                 };
                 if let Some(t) = tip {
-                    show_toast(t.into());
+                    show_toast(t);
                 }
                 refresh_ui();
             });
@@ -3726,15 +3797,22 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
             let cmd_tx = cmd_tx.clone();
             let sync_worker = Rc::clone(&sync_worker);
             let refresh_ui = Rc::clone(&refresh_ui);
+            let show_toast = Rc::clone(&show_toast);
             btn_flip.connect_clicked(move |_| {
                 let rec = ui_state.borrow().recording;
                 if rec {
                     let _ = cmd_tx.send(WorkerCommand::VideoSnapshot);
                 } else {
-                    {
-                        ui_state.borrow_mut().toggle_front_rear();
-                    }
+                    let hires_tip = {
+                        let mut st = ui_state.borrow_mut();
+                        st.toggle_front_rear();
+                        (st.mode == CameraMode::HiRes)
+                            .then(|| format!("{} 超清画质模式", hires_mp_label(st.focal)))
+                    };
                     sync_worker();
+                    if let Some(tip) = hires_tip {
+                        show_toast(tip);
+                    }
                     refresh_ui();
                 }
             });
@@ -4046,6 +4124,8 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
             }
 
             // Synced 1:1 to Wayland's 120Hz OLED vblank frame clock (eliminates 8ms timer beat jitter!).
+            let last_rec_secs = Cell::new(u64::MAX);
+            let last_hud_tick = Cell::new(Instant::now() - Duration::from_secs(1));
             picture.add_tick_callback(move |pic, _clock| {
                 let mut hud_dirty = false;
                 if let Some(att_mon) = attitude.as_ref() {
@@ -4060,7 +4140,6 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
 
                 let frame_opt = latest_frame.lock().ok().and_then(|mut g| g.take());
                 if let Some(frame) = frame_opt {
-                    hud_dirty = true;
                     #[cfg(unix)]
                     let dmabuf_desc = frame.dmabuf.as_ref().map(OwnedDmabufFrame::as_desc);
                     #[cfg(not(unix))]
@@ -4082,14 +4161,34 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
                     drop(tr);
                     {
                         let mut hs = hud_state.borrow_mut();
+                        let af_changed = hs.af_locked != frame.af_locked;
                         hs.histogram = frame.histogram;
                         hs.af_locked = frame.af_locked;
+                        // Avoid full-screen Cairo HUD redraws at 60fps when no dynamic overlay is active.
+                        if hs.show_histogram
+                            || hs.focus_at.is_some()
+                            || hs.shutter_flash_at.is_some()
+                            || hs.countdown_value.is_some()
+                            || af_changed
+                        {
+                            hud_dirty = true;
+                        }
                     }
-                    debug_hud_lbl.set_text(&frame.hud);
+                    if debug_hud_lbl.is_visible()
+                        && last_hud_tick.get().elapsed() >= Duration::from_millis(200)
+                    {
+                        last_hud_tick.set(Instant::now());
+                        debug_hud_lbl.set_text(&frame.hud);
+                    }
 
                     if frame.recording {
                         let s = frame.rec_elapsed_secs;
-                        rec_timer_lbl.set_text(&format!("● {:02}:{:02}", s / 60, s % 60));
+                        if s != last_rec_secs.get() {
+                            last_rec_secs.set(s);
+                            rec_timer_lbl.set_text(&format!("● {:02}:{:02}", s / 60, s % 60));
+                        }
+                    } else if last_rec_secs.get() != u64::MAX {
+                        last_rec_secs.set(u64::MAX);
                     }
 
                     let pro_readout = {
@@ -4301,5 +4400,67 @@ mod tests {
             (0.01, 0.02)
         );
         assert_eq!(map_portrait_eis_to_sensor_uv(0.02, -0.01, 0), (0.02, -0.01));
+    }
+
+    #[test]
+    fn lossless_2x_crop_intent_avoids_double_zoom_and_reports_48mm_exif() {
+        let toml_text = include_str!("../../../configs/profiles/realme-gt2-pro-ferrari.toml");
+        let profile = DeviceProfile::from_toml_str(toml_text).unwrap();
+        let main = profile.camera_by_role(CameraRole::RearMain).unwrap();
+        let mut st = CameraUiState::from_profile(&profile);
+
+        // 1x Photo stays on full binned StreamIntent::Photo.
+        assert_eq!(
+            CameraRuntime::desired_stream_intent_for(&st, main.supports_2x_crop),
+            StreamIntent::Photo
+        );
+        assert!((shader_digital_zoom_for_intent(&st, StreamIntent::Photo) - 1.0).abs() < 1e-5);
+
+        // 2x Photo selects hardware StreamIntent::Photo2xCrop with shader zoom = 1.0 (no double-crop!).
+        assert!(st.set_focal(FocalPreset::Crop2x));
+        let intent_2x = CameraRuntime::desired_stream_intent_for(&st, main.supports_2x_crop);
+        assert_eq!(intent_2x, StreamIntent::Photo2xCrop);
+        assert!((shader_digital_zoom_for_intent(&st, intent_2x) - 1.0).abs() < 1e-5);
+        // Fallback to StreamIntent::Photo preserves 2.0x digital zoom cleanly.
+        assert!((shader_digital_zoom_for_intent(&st, StreamIntent::Photo) - 2.0).abs() < 1e-5);
+
+        // 5x Photo runs 2.5x digital zoom on top of lossless 2x hardware crop.
+        assert!(st.set_focal(FocalPreset::Zoom5x));
+        let intent_5x = CameraRuntime::desired_stream_intent_for(&st, main.supports_2x_crop);
+        assert_eq!(intent_5x, StreamIntent::Photo2xCrop);
+        assert!((shader_digital_zoom_for_intent(&st, intent_5x) - 2.5).abs() < 1e-5);
+
+        // EXIF reports 48mm equivalent focal length for IMX766 2x lossless crop.
+        let exif_cam = exif_camera_profile_for_intent(main, StreamIntent::Photo2xCrop);
+        assert!((exif_cam.equiv_35mm_mm - 48.0).abs() < 1e-5);
+        assert!((exif_cam.focal_length_mm - main.focal_length_mm).abs() < 1e-5);
+
+        // Video mode at 2x keeps StreamIntent::Video (never forces 30fps Photo2xCrop).
+        st.set_mode(CameraMode::Video);
+        assert!(st.set_focal(FocalPreset::Crop2x));
+        assert!(CameraRuntime::desired_stream_intent_for(&st, main.supports_2x_crop).is_video());
+    }
+
+    #[test]
+    fn front_32mp_hires_intent_and_dynamic_mp_labels() {
+        let toml_text = include_str!("../../../configs/profiles/realme-gt2-pro-ferrari.toml");
+        let profile = DeviceProfile::from_toml_str(toml_text).unwrap();
+        let mut st = CameraUiState::from_profile(&profile);
+
+        st.set_mode(CameraMode::HiRes);
+        assert_eq!(hires_mp_label(st.focal), "50MP");
+        assert_eq!(
+            CameraRuntime::desired_stream_intent_for(&st, true),
+            StreamIntent::HiRes
+        );
+
+        st.toggle_front_rear();
+        assert_eq!(st.mode, CameraMode::HiRes);
+        assert_eq!(st.focal, FocalPreset::Front1x);
+        assert_eq!(hires_mp_label(st.focal), "32MP");
+        assert_eq!(
+            CameraRuntime::desired_stream_intent_for(&st, false),
+            StreamIntent::HiRes
+        );
     }
 }

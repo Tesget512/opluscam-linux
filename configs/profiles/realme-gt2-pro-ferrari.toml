@@ -23,7 +23,7 @@ microscope_torch_ratio = 0.35
 v4l2_encoder_name = "qcom-iris-encoder"
 nv12_width_align = 128
 nv12_height_align = 32
-max_bitrate_bps = 100000000
+max_bitrate_bps = 245000000
 supported_codecs = ["h264", "hevc"]
 
 [[cameras]]
@@ -84,7 +84,7 @@ m0 = 0
 c0 = 1024
 m1 = -1
 c1 = 1024
-max_gain = 16.0
+max_gain = 64.0
 
 [cameras.focus]
 min_position = 0
@@ -213,6 +213,8 @@ black_level = 64
 white_level = 1000
 default_width = 3280
 default_height = 2464
+hires_width = 6560
+hires_height = 4928
 max_fps = 60
 focal_length_mm = 3.23
 equiv_35mm_mm = 26.0
@@ -235,6 +237,13 @@ width = 1920
 height = 1080
 fps = 60
 is_video = true
+
+[[cameras.modes]]
+width = 6560
+height = 4928
+fps = 15
+is_video = false
+is_quad_bayer = true
 
 [cameras.analogue_gain]
 m0 = 0

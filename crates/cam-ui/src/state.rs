@@ -212,6 +212,19 @@ impl CameraUiState {
                     self.flash = FlashMode::Off;
                 }
             }
+            CameraMode::HiRes => {
+                // Allow 50MP RearMain (1x), 50MP RearUltrawide (0.6x), and 32MP Front (IMX615).
+                if !matches!(
+                    self.focal,
+                    FocalPreset::Wide1x | FocalPreset::Ultrawide06x | FocalPreset::Front1x
+                ) {
+                    self.focal = FocalPreset::Wide1x;
+                }
+                self.continuous_zoom = 1.0;
+                if self.flash == FlashMode::Torch {
+                    self.flash = FlashMode::Off;
+                }
+            }
             _ => {
                 self.leave_specialized_lens();
             }
@@ -378,5 +391,17 @@ mod tests {
         assert_eq!(ui.focal, FocalPreset::Wide1x);
         ui.set_pinch_zoom(2.1);
         assert_eq!(ui.focal, FocalPreset::Crop2x);
+
+        // Front 32MP HiRes stays on Front1x when entered from Front or toggled via flip.
+        ui.set_focal(FocalPreset::Front1x);
+        ui.set_mode(CameraMode::HiRes);
+        assert_eq!(ui.focal, FocalPreset::Front1x);
+        assert_eq!(ui.continuous_zoom, 1.0);
+        ui.toggle_front_rear();
+        assert_eq!(ui.mode, CameraMode::HiRes);
+        assert_eq!(ui.focal, FocalPreset::Wide1x);
+        ui.toggle_front_rear();
+        assert_eq!(ui.mode, CameraMode::HiRes);
+        assert_eq!(ui.focal, FocalPreset::Front1x);
     }
 }
