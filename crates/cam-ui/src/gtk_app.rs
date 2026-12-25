@@ -4988,17 +4988,17 @@ mod tests {
             data: vec![tag; 48 * 80],
         };
         let now = Instant::now();
-        ring.push(mk(1), now);
+        ring.push(mk(1), now, 0.2);
         ring.set_latest_sharpness(12.0);
-        ring.push(mk(2), now);
+        ring.push(mk(2), now, 0.2);
         ring.set_latest_sharpness(48.5);
-        ring.push(mk(3), now);
+        ring.push(mk(3), now, 0.1);
         ring.set_latest_sharpness(22.0);
 
         // Ring is full: recycling reclaims oldest buffer capacity.
         let recycled = ring.take_recycle_buf();
         assert!(recycled.capacity() >= 48 * 80);
-        ring.push(mk(4), now);
+        ring.push(mk(4), now, 0.1);
         ring.set_latest_sharpness(31.0);
 
         let best = ring.take_fresh_best(2, 64, 48);
@@ -5008,6 +5008,14 @@ mod tests {
             "sharpest among newest 2 goes first"
         );
         assert_eq!(best[1].timestamp_ns, 3);
+
+        // OIS Lucky Frame: heavily shaken frame loses to a steady sharp frame.
+        ring.push(mk(5), now, 12.0);
+        ring.set_latest_sharpness(40.0);
+        ring.push(mk(6), now, 0.2);
+        ring.set_latest_sharpness(32.0);
+        let lucky = ring.take_fresh_best(2, 64, 48);
+        assert_eq!(lucky[0].timestamp_ns, 6);
     }
 
     #[test]
