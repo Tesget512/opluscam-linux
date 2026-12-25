@@ -35,11 +35,11 @@ pub use planner::{
     filter_supported_profiles, plan_recording_session, EncoderBackend, EncoderCapabilities,
     VideoRecordingPlan,
 };
+#[cfg(target_os = "linux")]
+pub use v4l2_m2m_enc::V4l2M2mEncoder;
 pub use v4l2_m2m_enc::{
     compute_m2m_nv12_geometry, probe_v4l2_m2m_encoder, V4l2M2mEncoderInfo, V4l2M2mNv12Geometry,
 };
-#[cfg(target_os = "linux")]
-pub use v4l2_m2m_enc::V4l2M2mEncoder;
 
 #[cfg(test)]
 mod tests {

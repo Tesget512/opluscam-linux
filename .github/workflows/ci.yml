@@ -90,3 +90,4 @@ jobs:
             target/release/opluscam-linux
             data/com.opluscam.linux.desktop
             configs/profiles/realme-gt2-pro-ferrari.toml
+            configs/chromatix/*.toml

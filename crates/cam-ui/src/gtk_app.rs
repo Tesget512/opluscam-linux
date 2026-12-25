@@ -355,9 +355,8 @@ impl CameraRuntime {
                     match self.backend.start_stream_for_intent(StreamIntent::Photo) {
                         Ok(f) => f,
                         Err(e2) => {
-                            let _ = event_tx.send(WorkerEvent::Toast(format!(
-                                "启动预览流失败: {e2}"
-                            )));
+                            let _ =
+                                event_tx.send(WorkerEvent::Toast(format!("启动预览流失败: {e2}")));
                             return;
                         }
                     }
@@ -385,8 +384,28 @@ impl CameraRuntime {
         );
         let eeprom_af = cal.eeprom_af;
         self.awb = AwbController::new(cal);
-        self.af = cam
-            .focus
+        let live_focus = cam.focus.as_ref().map(|f| {
+            let mut f = f.clone();
+            if let Some((vmin, vmax)) = self.backend.focus_range() {
+                if vmax > vmin {
+                    let up_scale = if vmax > 1500 && f.max_position <= 1024 {
+                        4
+                    } else {
+                        1
+                    };
+                    f.min_position = vmin;
+                    f.max_position = vmax;
+                    f.default_position = f
+                        .default_position
+                        .saturating_mul(up_scale)
+                        .clamp(vmin, vmax);
+                    f.coarse_step = f.coarse_step.saturating_mul(up_scale);
+                    f.fine_step = f.fine_step.saturating_mul(up_scale);
+                }
+            }
+            f
+        });
+        self.af = live_focus
             .as_ref()
             .map(|f| HybridAfController::from_profile(f, eeprom_af));
         self.focus_pos = self.af.as_ref().map(HybridAfController::current_position);
@@ -398,6 +417,19 @@ impl CameraRuntime {
             self.focus_pos = Some(af.trigger());
         }
         self.apply_controls();
+    }
+
+    fn effective_focus_pos(&self) -> Option<u32> {
+        if let Some(manual) = self.state.pro.manual_focus_pos {
+            if let Some((vmin, vmax)) = self.backend.focus_range() {
+                if vmax > 1500 && manual <= 1024 {
+                    return Some(manual.saturating_mul(4).clamp(vmin, vmax));
+                }
+            }
+            Some(manual)
+        } else {
+            self.focus_pos
+        }
     }
 
     fn apply_controls(&mut self) {
@@ -412,7 +444,7 @@ impl CameraRuntime {
         } else {
             self.ae.analogue_gain.clamp(1.0, 16.0)
         };
-        let focus = self.state.pro.manual_focus_pos.or(self.focus_pos);
+        let focus = self.effective_focus_pos();
         let micro_torch =
             self.state.mode == CameraMode::Microscope && self.state.microscope_torch_ratio > 0.01;
         let flash_mode = if micro_torch {
@@ -550,7 +582,7 @@ impl CameraRuntime {
             let _ = self.backend.apply_controls(&CaptureControls {
                 exposure_us: Some(sh_exp),
                 analogue_gain: Some(sh_gain),
-                focus_position: self.state.pro.manual_focus_pos.or(self.focus_pos),
+                focus_position: self.effective_focus_pos(),
                 ..Default::default()
             });
             let _ = self.backend.next_frame();
@@ -579,7 +611,7 @@ impl CameraRuntime {
             let _ = self.backend.apply_controls(&CaptureControls {
                 exposure_us: Some(sh_exp),
                 analogue_gain: Some(sh_gain),
-                focus_position: self.state.pro.manual_focus_pos.or(self.focus_pos),
+                focus_position: self.effective_focus_pos(),
                 ..Default::default()
             });
             let _ = self.backend.next_frame();
@@ -962,9 +994,9 @@ fn spawn_camera_worker(
                         dmabuf_fds,
                         started_at,
                     }) => match encoder.acquire_output_slot() {
-                        Ok(slot) => match isp.process_preview_and_nv12_dmabuf(
-                            &raw, &cfg, pw, ph, &vcfg, slot,
-                        ) {
+                        Ok(slot) => match isp
+                            .process_preview_and_nv12_dmabuf(&raw, &cfg, pw, ph, &vcfg, slot)
+                        {
                             Ok((o, bytesused)) => {
                                 if let Some(&(fd, _)) = dmabuf_fds.get(slot) {
                                     let pts_us = started_at.elapsed().as_micros() as u64;

@@ -574,18 +574,30 @@ pub struct AfCalibration {
 
 impl AfCalibration {
     pub fn from_profile(profile: &FocusProfile, eeprom: Option<EepromAfCalib>) -> Self {
+        let is_12bit = profile.max_position > 1500;
+        let scale = if is_12bit { 4 } else { 1 };
         let (inf, mac, mid) = match eeprom {
             Some(ep) if ep.macro_dac > ep.infinity_dac + 40 => {
+                // Rescale 10-bit EEPROM/TOML bounds (<= 1024) to 12-bit when the live VCM reports > 1500.
+                let ep_scale = if is_12bit && ep.macro_dac <= 1024 {
+                    4
+                } else {
+                    1
+                };
+                let margin = 24 * scale;
                 let lo = ep
                     .infinity_dac
-                    .saturating_sub(24)
+                    .saturating_mul(ep_scale)
+                    .saturating_sub(margin)
                     .clamp(profile.min_position, profile.max_position);
                 let hi = ep
                     .macro_dac
-                    .saturating_add(24)
-                    .clamp(lo + 40, profile.max_position);
+                    .saturating_mul(ep_scale)
+                    .saturating_add(margin)
+                    .clamp(lo + 40 * scale, profile.max_position);
                 let mid = ep
                     .middle_dac
+                    .map(|m| m.saturating_mul(ep_scale))
                     .unwrap_or((lo + hi) / 2)
                     .clamp(lo, hi);
                 (lo, hi, mid)
@@ -594,7 +606,10 @@ impl AfCalibration {
                 // Trim dead mechanical stop zones (~12% at infinity, ~5% at macro) when uncalibrated.
                 let span = profile.max_position.saturating_sub(profile.min_position);
                 let lo = profile.min_position + (span * 12) / 100;
-                let hi = profile.max_position.saturating_sub((span * 5) / 100).max(lo + 40);
+                let hi = profile
+                    .max_position
+                    .saturating_sub((span * 5) / 100)
+                    .max(lo + 40 * scale);
                 let mid = profile.default_position.clamp(lo, hi);
                 (lo, hi, mid)
             }
@@ -603,8 +618,8 @@ impl AfCalibration {
             infinity_dac: inf,
             macro_dac: mac,
             middle_dac: mid,
-            coarse_step: profile.coarse_step.clamp(24, 64),
-            fine_step: profile.fine_step.clamp(6, 16),
+            coarse_step: profile.coarse_step.clamp(24 * scale, 64 * scale),
+            fine_step: profile.fine_step.clamp(6 * scale, 16 * scale),
             settle_frames: profile.settle_frames.max(2),
         }
     }
@@ -1104,5 +1119,43 @@ mod tests {
         assert!(af.is_locked());
         assert!((pos as i32 - new_peak as i32).abs() <= 6);
         assert!(pdaf_frames <= 30);
+    }
+
+    #[test]
+    fn af_calibration_rescales_10bit_eeprom_for_12bit_vcm_range() {
+        let eeprom = EepromAfCalib {
+            infinity_dac: 147,
+            macro_dac: 875,
+            middle_dac: Some(260),
+        };
+        let prof_10 = FocusProfile {
+            min_position: 0,
+            max_position: 1023,
+            default_position: 320,
+            coarse_step: 48,
+            fine_step: 12,
+            settle_frames: 2,
+        };
+        let cal_10 = AfCalibration::from_profile(&prof_10, Some(eeprom));
+        assert_eq!(cal_10.infinity_dac, 123);
+        assert_eq!(cal_10.middle_dac, 260);
+        assert_eq!(cal_10.macro_dac, 899);
+        assert_eq!(cal_10.coarse_step, 48);
+        assert_eq!(cal_10.fine_step, 12);
+
+        let prof_12 = FocusProfile {
+            min_position: 0,
+            max_position: 4095,
+            default_position: 1280,
+            coarse_step: 192,
+            fine_step: 48,
+            settle_frames: 2,
+        };
+        let cal_12 = AfCalibration::from_profile(&prof_12, Some(eeprom));
+        assert_eq!(cal_12.infinity_dac, 147 * 4 - 96);
+        assert_eq!(cal_12.middle_dac, 260 * 4);
+        assert_eq!(cal_12.macro_dac, 875 * 4 + 96);
+        assert_eq!(cal_12.coarse_step, 192);
+        assert_eq!(cal_12.fine_step, 48);
     }
 }

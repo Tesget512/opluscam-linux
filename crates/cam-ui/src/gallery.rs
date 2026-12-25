@@ -251,8 +251,8 @@ fn probe_video_metadata(path: &Path) -> (u32, u32, String, String) {
                     "codec_name" => codec = v.trim().to_ascii_uppercase(),
                     "r_frame_rate" => {
                         if let Some((n, d)) = v.trim().split_once('/') {
-                            let nf: f64 = n.parse().unwrap_or(0.0);
-                            let df: f64 = d.parse().unwrap_or(1.0).max(1.0);
+                            let nf: f64 = n.parse::<f64>().unwrap_or(0.0);
+                            let df: f64 = d.parse::<f64>().unwrap_or(1.0).max(1.0);
                             if nf > 0.0 {
                                 fps_str = format!("{:.0}fps", nf / df);
                             }

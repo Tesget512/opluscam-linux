@@ -148,7 +148,16 @@ pub fn parse_oplus_eeprom_bytes(raw: &[u8]) -> Option<EepromCalibrationData> {
 
     let ug = 0.5 * (ugr + ugb);
     let gg = 0.5 * (ggr + ggb);
-    let awb = if ur > 64.0 && ub > 64.0 && ug > 64.0 && gr > 64.0 && gb > 64.0 && gg > 64.0 {
+    let awb_sum: u32 = raw[0x20..0x30].iter().map(|&b| b as u32).sum();
+    let awb_csum_ok = raw[0x30] != 1 || raw[0x31] == (awb_sum % 255) as u8;
+    let awb = if awb_csum_ok
+        && ur > 64.0
+        && ub > 64.0
+        && ug > 64.0
+        && gr > 64.0
+        && gb > 64.0
+        && gg > 64.0
+    {
         let unit_rg = ur / ug;
         let unit_bg = ub / ug;
         let golden_rg = gr / gg;
@@ -169,10 +178,39 @@ pub fn parse_oplus_eeprom_bytes(raw: &[u8]) -> Option<EepromCalibrationData> {
         None
     };
 
+    // OPLUS IMX766 AF block at 0x92..0x99:
+    // LE u16 macro_12bit (@0x92), infinity_12bit (@0x94), middle_12bit (@0x96),
+    // flag == 1 (@0x98), checksum == sum(0x92..0x97) % 255 (@0x99).
+    // Default scale to 10-bit AK7377 DAC via `(val + 2) / 4` (CamActuatorDacRemapping 4096->1024).
+    let af = if raw.len() >= 0x9a && raw[0x98] == 1 {
+        let af_sum: u32 = raw[0x92..0x98].iter().map(|&b| b as u32).sum();
+        if raw[0x99] == (af_sum % 255) as u8 {
+            let macro_12 = u16_le(0x92) as u32;
+            let inf_12 = u16_le(0x94) as u32;
+            let mid_12 = u16_le(0x96) as u32;
+            if macro_12 > inf_12 + 160 && macro_12 <= 4095 {
+                let infinity_dac = (inf_12 + 2) / 4;
+                let macro_dac = (macro_12 + 2) / 4;
+                let middle_dac = (mid_12 > inf_12 && mid_12 < macro_12).then_some((mid_12 + 2) / 4);
+                Some(EepromAfCalib {
+                    infinity_dac,
+                    macro_dac,
+                    middle_dac,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     Some(EepromCalibrationData {
         module_id,
         awb,
-        af: None,
+        af,
     })
 }
 
@@ -982,5 +1020,85 @@ golden_bg = 0.60
         assert_eq!(parsed.module_id, 0x05);
         let awb = parsed.awb.unwrap();
         assert!((awb.rg_scale() - 1.04).abs() < 1e-3);
+    }
+
+    #[test]
+    fn imx766_live_eeprom_awb_and_af_checksums_and_values_match() {
+        let mut raw = vec![0u8; 0xa0];
+        raw[0] = 0x05;
+        // Exact live RMX3301 4-0050 AWB block (0x20..0x31) with flag=0x01, csum=0x2f.
+        let awb_bytes: [u8; 18] = [
+            0x99, 0x01, 0xd8, 0x02, 0xd7, 0x02, 0xb2, 0x01, 0x91, 0x01, 0xe9, 0x02, 0xe8, 0x02,
+            0xc1, 0x01, 0x01, 0x2f,
+        ];
+        raw[0x20..0x32].copy_from_slice(&awb_bytes);
+        // Exact live RMX3301 4-0050 AF block (0x92..0x99):
+        // macro_12=3499 (0x0dab), inf_12=587 (0x024b), mid_12=1039 (0x040f), flag=0x01, csum=0x19.
+        let af_bytes: [u8; 8] = [0xab, 0x0d, 0x4b, 0x02, 0x0f, 0x04, 0x01, 0x19];
+        raw[0x92..0x9a].copy_from_slice(&af_bytes);
+
+        let parsed = parse_oplus_eeprom_bytes(&raw).unwrap();
+        assert_eq!(parsed.module_id, 0x05);
+        let awb = parsed.awb.expect("valid AWB block");
+        assert!((awb.unit_rg - 0.5622).abs() < 0.002);
+        assert!((awb.unit_bg - 0.5966).abs() < 0.002);
+        assert!((awb.golden_rg - 0.5386).abs() < 0.002);
+        assert!((awb.golden_bg - 0.6031).abs() < 0.002);
+
+        let af = parsed.af.expect("valid AF block");
+        assert_eq!(af.infinity_dac, 147);
+        assert_eq!(af.middle_dac, Some(260));
+        assert_eq!(af.macro_dac, 875);
+
+        // Corrupt AF checksum and verify graceful rejection while AWB still parses.
+        raw[0x99] ^= 0x01;
+        let bad_af = parse_oplus_eeprom_bytes(&raw).unwrap();
+        assert!(bad_af.awb.is_some());
+        assert!(bad_af.af.is_none());
+    }
+
+    #[test]
+    fn all_ferrari_chromatix_toml_configs_deserialize_cleanly() {
+        let configs = [
+            (
+                "imx766",
+                include_str!("../../../configs/chromatix/imx766.toml"),
+                true,
+            ),
+            (
+                "s5kjn1",
+                include_str!("../../../configs/chromatix/s5kjn1.toml"),
+                false,
+            ),
+            (
+                "gc02m1",
+                include_str!("../../../configs/chromatix/gc02m1.toml"),
+                false,
+            ),
+            (
+                "imx615",
+                include_str!("../../../configs/chromatix/imx615.toml"),
+                false,
+            ),
+        ];
+        for (sensor, toml_str, expect_af) in configs {
+            let cal = SensorCalibration::from_chromatix_toml_str(toml_str, sensor)
+                .unwrap_or_else(|| panic!("failed to parse chromatix TOML for {sensor}"));
+            assert_eq!(cal.tuning.chromatix_version, "3.5.1");
+            assert!(cal.locus.len() >= 6, "{sensor} locus too short");
+            assert!(cal.ccms.len() >= 5, "{sensor} ccms too short");
+            assert!(cal.shading.len() >= 2, "{sensor} shading grids missing");
+            assert!(cal.eeprom_awb.is_some(), "{sensor} missing eeprom_awb");
+            let photo_lut = cal.photo_tone_lut();
+            let video_lut = cal.video_tone_lut();
+            assert_eq!(photo_lut.srgb_u8.len(), TONE_LUT_LEN);
+            assert_eq!(video_lut.srgb_u8.len(), TONE_LUT_LEN);
+            if expect_af {
+                let af = cal.eeprom_af.expect("imx766 must have eeprom_af");
+                assert_eq!(af.infinity_dac, 147);
+                assert_eq!(af.middle_dac, Some(260));
+                assert_eq!(af.macro_dac, 875);
+            }
+        }
     }
 }

@@ -806,10 +806,11 @@ impl VulkanPreviewIsp {
         let ds_alloc = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(desc_pool)
             .set_layouts(&layouts);
-        let desc_sets = unsafe { self.device.allocate_descriptor_sets(&ds_alloc) }.map_err(|e| {
-            unsafe { self.device.destroy_descriptor_pool(desc_pool, None) };
-            IspError::VulkanUnavailable(format!("dmabuf allocate_descriptor_sets: {e}"))
-        })?;
+        let desc_sets =
+            unsafe { self.device.allocate_descriptor_sets(&ds_alloc) }.map_err(|e| {
+                unsafe { self.device.destroy_descriptor_pool(desc_pool, None) };
+                IspError::VulkanUnavailable(format!("dmabuf allocate_descriptor_sets: {e}"))
+            })?;
 
         let ext_fd_loader = ash::khr::external_memory_fd::Device::new(&self.instance, &self.device);
         let mut slots = Vec::with_capacity(slot_count);

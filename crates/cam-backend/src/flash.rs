@@ -28,7 +28,10 @@ impl SysfsFlashController {
     pub fn from_profile(profile: &FlashProfile) -> Self {
         Self {
             sysfs_dir: PathBuf::from(&profile.led_sysfs_path),
-            microscope_sysfs_dir: profile.microscope_led_sysfs_path.as_ref().map(PathBuf::from),
+            microscope_sysfs_dir: profile
+                .microscope_led_sysfs_path
+                .as_ref()
+                .map(PathBuf::from),
             max_torch_ma: profile.max_torch_ma,
             max_flash_ma: profile.max_flash_ma,
             max_timeout_ms: profile.max_flash_timeout_ms,

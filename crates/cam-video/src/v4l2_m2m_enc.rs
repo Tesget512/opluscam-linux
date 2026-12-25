@@ -51,8 +51,8 @@ pub fn compute_m2m_nv12_geometry(
         let max_rows = ((driver_sizeimage as usize) * 2) / (3 * (stride as usize).max(1));
         (max_rows as u32).max(visible_height)
     };
-    let plane_sizeimage = (driver_sizeimage as usize)
-        .max((stride as usize) * (aligned_height as usize) * 3 / 2);
+    let plane_sizeimage =
+        (driver_sizeimage as usize).max((stride as usize) * (aligned_height as usize) * 3 / 2);
     V4l2M2mNv12Geometry {
         visible_width,
         visible_height,
@@ -291,8 +291,7 @@ mod linux_impl {
     const VIDIOC_QUERYCAP: libc::c_ulong = ior(b'V', 0, std::mem::size_of::<V4l2Capability>());
     const VIDIOC_ENUM_FMT: libc::c_ulong = iowr(b'V', 2, std::mem::size_of::<V4l2FmtDesc>());
     const VIDIOC_S_FMT: libc::c_ulong = iowr(b'V', 5, std::mem::size_of::<V4l2Format>());
-    const VIDIOC_REQBUFS: libc::c_ulong =
-        iowr(b'V', 8, std::mem::size_of::<V4l2RequestBuffers>());
+    const VIDIOC_REQBUFS: libc::c_ulong = iowr(b'V', 8, std::mem::size_of::<V4l2RequestBuffers>());
     const VIDIOC_QUERYBUF: libc::c_ulong = iowr(b'V', 9, std::mem::size_of::<V4l2Buffer>());
     const VIDIOC_QBUF: libc::c_ulong = iowr(b'V', 15, std::mem::size_of::<V4l2Buffer>());
     const VIDIOC_DQBUF: libc::c_ulong = iowr(b'V', 17, std::mem::size_of::<V4l2Buffer>());
@@ -300,10 +299,8 @@ mod linux_impl {
     const VIDIOC_STREAMOFF: libc::c_ulong = iow(b'V', 19, std::mem::size_of::<u32>());
     const VIDIOC_S_PARM: libc::c_ulong = iowr(b'V', 22, std::mem::size_of::<V4l2StreamParm>());
     const VIDIOC_S_CTRL: libc::c_ulong = iowr(b'V', 28, std::mem::size_of::<V4l2Control>());
-    const VIDIOC_ENCODER_CMD: libc::c_ulong =
-        iowr(b'V', 77, std::mem::size_of::<V4l2EncoderCmd>());
-    const VIDIOC_S_SELECTION: libc::c_ulong =
-        iowr(b'V', 95, std::mem::size_of::<V4l2Selection>());
+    const VIDIOC_ENCODER_CMD: libc::c_ulong = iowr(b'V', 77, std::mem::size_of::<V4l2EncoderCmd>());
+    const VIDIOC_S_SELECTION: libc::c_ulong = iowr(b'V', 95, std::mem::size_of::<V4l2Selection>());
 
     fn ioctl_call<T>(file: &File, req: libc::c_ulong, arg: &mut T) -> io::Result<()> {
         loop {
@@ -573,8 +570,8 @@ mod linux_impl {
             opts: &LiveVideoOptions,
             use_dmabuf: bool,
         ) -> Result<Self, VideoError> {
-            let info = probe_v4l2_m2m_encoder(opts.codec)
-                .ok_or(VideoError::NoEncoder(opts.codec))?;
+            let info =
+                probe_v4l2_m2m_encoder(opts.codec).ok_or(VideoError::NoEncoder(opts.codec))?;
             let actual_codec = match opts.codec {
                 VideoCodec::Hevc if info.supports_hevc => VideoCodec::Hevc,
                 VideoCodec::H264 if info.supports_h264 => VideoCodec::H264,
@@ -758,9 +755,8 @@ mod linux_impl {
                 qbuf.memory = V4L2_MEMORY_MMAP;
                 qbuf.planes = &mut qplane;
                 qbuf.length = 1;
-                ioctl_call(&dev, VIDIOC_QBUF, &mut qbuf).map_err(|e| {
-                    VideoError::GStreamer(format!("QBUF CAPTURE[{i}] failed: {e}"))
-                })?;
+                ioctl_call(&dev, VIDIOC_QBUF, &mut qbuf)
+                    .map_err(|e| VideoError::GStreamer(format!("QBUF CAPTURE[{i}] failed: {e}")))?;
             }
 
             // 6. Start both V4L2 M2M queues.

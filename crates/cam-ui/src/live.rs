@@ -299,7 +299,10 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
 
         let mut ae = AeState::new(cam.analogue_gain.max_gain);
         ae.configure_pipeline(false, 30);
-        let cal = SensorCalibration::load_or_default(&cam.sensor_entity);
+        let cal = SensorCalibration::load_with_eeprom(
+            &cam.sensor_entity,
+            cam.eeprom_sysfs_path.as_deref(),
+        );
         let mut awb = AwbController::new(cal);
         let mut cdaf = cam.focus.clone().map(CdafController::new);
         let mut focus_pos = cdaf.as_mut().map(|af| af.trigger());

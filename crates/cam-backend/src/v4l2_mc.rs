@@ -305,7 +305,7 @@ impl CameraBackend for V4l2McBackend {
             .active_camera()
             .cloned()
             .ok_or(BackendError::CameraNotFound(CameraRole::RearMain))?;
-        let (pref_w, pref_h, pref_fps) = cam.preferred_mode_for_intent(intent);
+        let (pref_w, _pref_h, _pref_fps) = cam.preferred_mode_for_intent(intent);
         let plan = self.plan_active_route(&MediaGraph::default(), pref_w)?;
         self.last_plan = Some(plan);
 
@@ -321,7 +321,6 @@ impl CameraBackend for V4l2McBackend {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (pref_h, pref_fps);
             Err(BackendError::Unsupported(
                 "V4L2 media-controller streaming requires Linux",
             ))
@@ -336,6 +335,14 @@ impl CameraBackend for V4l2McBackend {
         self.streaming = false;
         self.turn_off_torch();
         Ok(())
+    }
+
+    fn focus_range(&self) -> Option<(u32, u32)> {
+        #[cfg(target_os = "linux")]
+        if let Some(stream) = &self.live {
+            return stream.vcm_range();
+        }
+        None
     }
 
     fn apply_controls(&mut self, controls: &CaptureControls) -> Result<(), BackendError> {

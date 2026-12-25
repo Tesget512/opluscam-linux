@@ -72,6 +72,10 @@ pub trait CameraBackend: Send {
         })
     }
     fn stop_stream(&mut self) -> Result<(), BackendError>;
+    /// Returns the live VCM `(min, max)` DAC range queried from V4L2, if a focus actuator is bound.
+    fn focus_range(&self) -> Option<(u32, u32)> {
+        None
+    }
     fn apply_controls(&mut self, controls: &CaptureControls) -> Result<(), BackendError>;
     fn next_frame(&mut self) -> Result<RawFrame, BackendError>;
 }

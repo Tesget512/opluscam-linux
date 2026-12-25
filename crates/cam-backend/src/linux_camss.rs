@@ -799,6 +799,11 @@ impl LiveCamssStream {
         }
     }
 
+    pub fn vcm_range(&self) -> Option<(u32, u32)> {
+        self.vcm_range
+            .map(|(min, max)| (min.max(0) as u32, max.max(0) as u32))
+    }
+
     pub fn open(
         profile: &DeviceProfile,
         cam: &CameraProfile,
@@ -935,11 +940,27 @@ impl LiveCamssStream {
                     let range = query_ctrl_range(&vcm_file, CID_FOCUS_ABSOLUTE)
                         .map(|(min, max, _)| (min as i32, max as i32))
                         .ok();
-                    let default_pos = cam
+                    let base_default = cam
                         .focus
                         .as_ref()
                         .map(|f| f.default_position)
                         .unwrap_or(320);
+                    let default_pos = match range {
+                        Some((min, max)) => {
+                            let prof_max = cam
+                                .focus
+                                .as_ref()
+                                .map(|f| f.max_position)
+                                .unwrap_or(1023);
+                            let scaled = if max > 1500 && prof_max <= 1024 {
+                                base_default.saturating_mul(4)
+                            } else {
+                                base_default
+                            };
+                            (scaled as i32).clamp(min, max) as u32
+                        }
+                        None => base_default,
+                    };
                     let _ = set_ctrl(&vcm_file, CID_FOCUS_ABSOLUTE, default_pos as i32);
                     (Some(vcm_file), range, Some(default_pos))
                 }
