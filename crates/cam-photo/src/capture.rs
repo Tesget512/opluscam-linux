@@ -44,6 +44,10 @@ pub struct CaptureRequest {
     /// Optional per-sensor stock Chromatix `gamma15` + OPLUS `s_curve_lut` tone table
     /// (defaults to `ToneCurveLut::photo()` when `None`).
     pub tone_lut: Option<ToneCurveLut>,
+    /// Optional per-sensor CIE XYZ D65 -> camera linear RGB `ColorMatrix1` for DNG.
+    pub dng_color_matrix1: Option<[[f32; 3]; 3]>,
+    /// Additional EXIF 2.32 capture parameters (EV bias, manual flags, zoom, flash).
+    pub exif_extra: ExifExtra,
 }
 
 impl CaptureRequest {
@@ -66,6 +70,8 @@ impl CaptureRequest {
             enable_local_tone_map: !matches!(mode, CameraMode::Pro),
             enable_denoise_sharpen: true,
             tone_lut: None,
+            dng_color_matrix1: None,
+            exif_extra: ExifExtra::default(),
         }
     }
 }
@@ -158,7 +164,11 @@ impl StillCapturePipeline {
             let mut dng_raw = reference.clone();
             dng_raw.stride = stride;
             dng_raw.data = packed;
-            let meta = DngMetadata::from_profile(&req.device_name, cam, req.isp_config.wb_gains);
+            let mut meta =
+                DngMetadata::from_profile(&req.device_name, cam, req.isp_config.wb_gains);
+            if let Some(cm1) = req.dng_color_matrix1 {
+                meta = meta.with_color_matrix(cm1);
+            }
             Some(write_dng(&dng_raw, &meta)?)
         } else {
             None
@@ -298,12 +308,19 @@ impl StillCapturePipeline {
             out_h as u32,
             req.jpeg_quality.clamp(70, 98),
         )?;
-        let jpeg_with_exif = inject_basic_exif(
+        let mut extra = req.exif_extra;
+        extra.pixel_width = out_w as u32;
+        extra.pixel_height = out_h as u32;
+        if extra.digital_zoom <= 0.01 {
+            extra.digital_zoom = req.isp_config.digital_zoom.max(1.0);
+        }
+        let jpeg_with_exif = inject_full_exif(
             &jpeg_raw,
             &req.device_name,
             cam,
             reference.exposure_us,
             (reference.analogue_gain * 100.0).round() as u32,
+            &extra,
         );
 
         Ok(CaptureArtifacts {
@@ -2080,16 +2097,58 @@ fn exif_datetime_now() -> String {
     format!("{year:04}:{m:02}:{d:02} {hh:02}:{mm:02}:{ss:02}")
 }
 
-/// Inserts a rich standard APP1 EXIF 2.32 segment (`Make`, `Model`, `Orientation`,
-/// `Software`, `DateTime`, `ExposureTime`, `FNumber`, `ISOSpeedRatings`,
-/// `DateTimeOriginal`, `FocalLength`, `FocalLengthIn35mmFilm`, `LensModel`) right
-/// after JPEG SOI `0xFFD8` with strictly sorted TIFF IFD tags.
+/// Extended photographic parameters written into the EXIF 2.32 ExifIFD.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExifExtra {
+    pub pixel_width: u32,
+    pub pixel_height: u32,
+    pub ev_bias: f32,
+    pub digital_zoom: f32,
+    pub manual_exposure: bool,
+    pub manual_wb: bool,
+    pub flash_fired: bool,
+}
+
+impl Default for ExifExtra {
+    fn default() -> Self {
+        Self {
+            pixel_width: 0,
+            pixel_height: 0,
+            ev_bias: 0.0,
+            digital_zoom: 1.0,
+            manual_exposure: false,
+            manual_wb: false,
+            flash_fired: false,
+        }
+    }
+}
+
+/// Inserts a rich standard APP1 EXIF 2.32 segment right after JPEG SOI `0xFFD8`
+/// with strictly sorted TIFF IFD tags (delegating to `inject_full_exif`).
 pub fn inject_basic_exif(
     jpeg: &[u8],
     device_name: &str,
     cam: &CameraProfile,
     exposure_us: u64,
     iso: u32,
+) -> Vec<u8> {
+    inject_full_exif(jpeg, device_name, cam, exposure_us, iso, &ExifExtra::default())
+}
+
+/// Inserts a complete RMX3301-aligned APP1 EXIF 2.32 segment (`Make`, `Model`,
+/// `Orientation`, `Software`, `DateTime`, `ExposureTime`, `FNumber`,
+/// `ExposureProgram`, `ISOSpeedRatings`, `ExifVersion`, `DateTimeOriginal`,
+/// `DateTimeDigitized`, `ShutterSpeedValue`, `ApertureValue`, `ExposureBiasValue`,
+/// `MaxApertureValue`, `MeteringMode`, `Flash`, `FocalLength`, `ColorSpace`,
+/// `PixelXDimension`, `PixelYDimension`, `WhiteBalance`, `DigitalZoomRatio`,
+/// `FocalLengthIn35mmFilm`, `LensMake`, `LensModel`).
+pub fn inject_full_exif(
+    jpeg: &[u8],
+    device_name: &str,
+    cam: &CameraProfile,
+    exposure_us: u64,
+    iso: u32,
+    extra: &ExifExtra,
 ) -> Vec<u8> {
     if jpeg.len() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8 {
         return jpeg.to_vec();
@@ -2115,8 +2174,8 @@ pub fn inject_basic_exif(
         buf.extend_from_slice(&val.to_le_bytes());
     };
 
-    // Little-endian TIFF header + IFD0 (6 sorted entries) + IFD0 strings + ExifIFD (7 sorted entries) + Exif payloads.
-    let mut tiff = Vec::with_capacity(512);
+    // Little-endian TIFF header + IFD0 (6 sorted entries) + IFD0 strings + ExifIFD (22 sorted entries).
+    let mut tiff = Vec::with_capacity(768);
     tiff.extend_from_slice(b"II");
     tiff.extend_from_slice(&42u16.to_le_bytes());
     tiff.extend_from_slice(&8u32.to_le_bytes()); // offset to IFD0
@@ -2130,7 +2189,8 @@ pub fn inject_basic_exif(
     let dt_off = sw_off + sw.len() as u32;
     let exif_ifd_off = (dt_off + datetime.len() as u32 + 1) & !1;
 
-    // IFD0 tags in ascending order: Make, Model, Orientation=1, Software, DateTime, ExifIFDPointer.
+    // IFD0 tags in strictly ascending order:
+    // Make, Model, Orientation=1, Software, DateTime, ExifIFDPointer.
     push_entry(&mut tiff, 0x010F, 2, make.len() as u32, make_off);
     push_entry(&mut tiff, 0x0110, 2, model.len() as u32, model_off);
     push_entry(&mut tiff, 0x0112, 3, 1, 1); // Orientation = 1 (Top-Left upright)
@@ -2147,20 +2207,43 @@ pub fn inject_basic_exif(
         tiff.push(0);
     }
 
-    // ExifIFD (7 sorted entries):
-    // ExposureTime (0x829A), FNumber (0x829D), ISOSpeedRatings (0x8827),
-    // DateTimeOriginal (0x9003), FocalLength (0x920A),
-    // FocalLengthIn35mmFilm (0xA405), LensModel (0xA434).
-    let exif_count: u16 = 7;
+    // ExifIFD (22 strictly ascending entries):
+    // 0x829A ExposureTime, 0x829D FNumber, 0x8822 ExposureProgram, 0x8827 ISOSpeedRatings,
+    // 0x9000 ExifVersion, 0x9003 DateTimeOriginal, 0x9004 DateTimeDigitized,
+    // 0x9201 ShutterSpeedValue, 0x9202 ApertureValue, 0x9204 ExposureBiasValue,
+    // 0x9205 MaxApertureValue, 0x9207 MeteringMode, 0x9209 Flash, 0x920A FocalLength,
+    // 0xA001 ColorSpace, 0xA002 PixelXDimension, 0xA003 PixelYDimension,
+    // 0xA403 WhiteBalance, 0xA404 DigitalZoomRatio, 0xA405 FocalLengthIn35mmFilm,
+    // 0xA433 LensMake, 0xA434 LensModel.
+    let exif_count: u16 = 22;
     tiff.extend_from_slice(&exif_count.to_le_bytes());
     let rat_start = exif_ifd_off + 2 + (exif_count as u32) * 12 + 4;
-    let lens_off = rat_start + 24;
+    let lens_off = rat_start + 64; // 8 x 8-byte rationals/srationals
+
+    let exp_program: u32 = if extra.manual_exposure { 1 } else { 2 };
+    let flash_val: u32 = if extra.flash_fired { 1 } else { 16 };
+    let wb_val: u32 = if extra.manual_wb { 1 } else { 0 };
+    let zoom = extra.digital_zoom.clamp(1.0, 20.0);
 
     push_entry(&mut tiff, 0x829A, 5, 1, rat_start);
     push_entry(&mut tiff, 0x829D, 5, 1, rat_start + 8);
+    push_entry(&mut tiff, 0x8822, 3, 1, exp_program);
     push_entry(&mut tiff, 0x8827, 3, 1, iso.clamp(50, 64000));
+    push_entry(&mut tiff, 0x9000, 7, 4, u32::from_le_bytes(*b"0232"));
     push_entry(&mut tiff, 0x9003, 2, datetime.len() as u32, dt_off);
-    push_entry(&mut tiff, 0x920A, 5, 1, rat_start + 16);
+    push_entry(&mut tiff, 0x9004, 2, datetime.len() as u32, dt_off);
+    push_entry(&mut tiff, 0x9201, 10, 1, rat_start + 16);
+    push_entry(&mut tiff, 0x9202, 5, 1, rat_start + 24);
+    push_entry(&mut tiff, 0x9204, 10, 1, rat_start + 32);
+    push_entry(&mut tiff, 0x9205, 5, 1, rat_start + 40);
+    push_entry(&mut tiff, 0x9207, 3, 1, 2); // CenterWeightedAverage
+    push_entry(&mut tiff, 0x9209, 3, 1, flash_val);
+    push_entry(&mut tiff, 0x920A, 5, 1, rat_start + 48);
+    push_entry(&mut tiff, 0xA001, 3, 1, 1); // sRGB
+    push_entry(&mut tiff, 0xA002, 4, 1, extra.pixel_width);
+    push_entry(&mut tiff, 0xA003, 4, 1, extra.pixel_height);
+    push_entry(&mut tiff, 0xA403, 3, 1, wb_val);
+    push_entry(&mut tiff, 0xA404, 5, 1, rat_start + 56);
     push_entry(
         &mut tiff,
         0xA405,
@@ -2168,16 +2251,43 @@ pub fn inject_basic_exif(
         1,
         (cam.equiv_35mm_mm.round() as u32).clamp(1, 2000),
     );
+    push_entry(&mut tiff, 0xA433, 2, make.len() as u32, make_off);
     push_entry(&mut tiff, 0xA434, 2, lens_model.len() as u32, lens_off);
     tiff.extend_from_slice(&0u32.to_le_bytes());
 
-    // Rationals: exposure_us / 1_000_000, f_number * 100 / 100, focal_mm * 100 / 100.
-    tiff.extend_from_slice(&(exposure_us.clamp(10, 10_000_000) as u32).to_le_bytes());
+    // 8 rationals/srationals (64 bytes total):
+    let clamped_exp = exposure_us.clamp(10, 32_000_000);
+    let exp_s = clamped_exp as f64 / 1_000_000.0;
+    let apex_tv = ((-exp_s.log2()) * 1000.0).round() as i32;
+    let fnum = (cam.aperture_f as f64).max(1.0);
+    let apex_av = (2.0 * fnum.log2() * 1000.0).round() as u32;
+    let ev_bias_num = (extra.ev_bias.clamp(-4.0, 4.0) * 100.0).round() as i32;
+
+    // 0: ExposureTime
+    tiff.extend_from_slice(&(clamped_exp as u32).to_le_bytes());
     tiff.extend_from_slice(&1_000_000u32.to_le_bytes());
+    // 1: FNumber
     tiff.extend_from_slice(&((cam.aperture_f * 100.0).round() as u32).to_le_bytes());
     tiff.extend_from_slice(&100u32.to_le_bytes());
+    // 2: ShutterSpeedValue (APEX SRATIONAL)
+    tiff.extend_from_slice(&apex_tv.to_le_bytes());
+    tiff.extend_from_slice(&1000i32.to_le_bytes());
+    // 3: ApertureValue (APEX RATIONAL)
+    tiff.extend_from_slice(&apex_av.to_le_bytes());
+    tiff.extend_from_slice(&1000u32.to_le_bytes());
+    // 4: ExposureBiasValue (SRATIONAL)
+    tiff.extend_from_slice(&ev_bias_num.to_le_bytes());
+    tiff.extend_from_slice(&100i32.to_le_bytes());
+    // 5: MaxApertureValue (APEX RATIONAL)
+    tiff.extend_from_slice(&apex_av.to_le_bytes());
+    tiff.extend_from_slice(&1000u32.to_le_bytes());
+    // 6: FocalLength
     tiff.extend_from_slice(&((cam.focal_length_mm * 100.0).round() as u32).to_le_bytes());
     tiff.extend_from_slice(&100u32.to_le_bytes());
+    // 7: DigitalZoomRatio
+    tiff.extend_from_slice(&((zoom * 100.0).round() as u32).to_le_bytes());
+    tiff.extend_from_slice(&100u32.to_le_bytes());
+
     tiff.extend_from_slice(&lens_model);
 
     inject_raw_app1_exif(jpeg, &tiff)
@@ -2245,6 +2355,12 @@ pub struct ParsedExif {
     pub iso: Option<u32>,
     pub focal_length_mm: Option<f64>,
     pub focal_length_35mm: Option<u16>,
+    pub exposure_bias_ev: Option<f64>,
+    pub digital_zoom_ratio: Option<f64>,
+    pub white_balance: Option<u16>,
+    pub color_space: Option<u16>,
+    pub pixel_x: Option<u32>,
+    pub pixel_y: Option<u32>,
 }
 
 /// Pure-Rust JPEG APP1/TIFF EXIF parser supporting both little-endian (`II`) and
@@ -2304,6 +2420,16 @@ pub fn parse_jpeg_exif(jpeg: &[u8]) -> Option<ParsedExif> {
             None
         }
     };
+    let r_srat = |raw_val: u32| -> Option<f64> {
+        let off = raw_val as usize;
+        let num = r32(off)? as i32 as f64;
+        let den = r32(off + 4)? as i32 as f64;
+        if den != 0.0 {
+            Some(num / den)
+        } else {
+            None
+        }
+    };
     let r_short = |val_off: usize| -> Option<u16> { r16(val_off) };
 
     if r16(2)? != 42 {
@@ -2335,7 +2461,13 @@ pub fn parse_jpeg_exif(jpeg: &[u8]) -> Option<ParsedExif> {
                 0x829D if ty == 5 => parsed.f_number = r_rat(val),
                 0x8827 if ty == 3 => parsed.iso = r_short(eoff + 8).map(u32::from),
                 0x9003 if ty == 2 => parsed.date_time_original = r_ascii(cnt, eoff + 8, val),
+                0x9204 if ty == 10 => parsed.exposure_bias_ev = r_srat(val),
                 0x920A if ty == 5 => parsed.focal_length_mm = r_rat(val),
+                0xA001 if ty == 3 => parsed.color_space = r_short(eoff + 8),
+                0xA002 if ty == 4 => parsed.pixel_x = Some(val),
+                0xA003 if ty == 4 => parsed.pixel_y = Some(val),
+                0xA403 if ty == 3 => parsed.white_balance = r_short(eoff + 8),
+                0xA404 if ty == 5 => parsed.digital_zoom_ratio = r_rat(val),
                 0xA405 if ty == 3 => parsed.focal_length_35mm = r_short(eoff + 8),
                 0xA434 if ty == 2 => parsed.lens_model = r_ascii(cnt, eoff + 8, val),
                 _ => {}
@@ -2459,5 +2591,32 @@ mod quad_bayer_tests {
             .lens_model
             .as_deref()
             .is_some_and(|s| s.contains("24mm") && s.contains("imx766")));
+
+        let full_extra = ExifExtra {
+            pixel_width: 3072,
+            pixel_height: 4096,
+            ev_bias: -1.3,
+            digital_zoom: 2.0,
+            manual_exposure: true,
+            manual_wb: true,
+            flash_fired: false,
+        };
+        let with_full = inject_full_exif(
+            &jpg,
+            &profile.device.name,
+            cam,
+            32_000_000,
+            6400,
+            &full_extra,
+        );
+        let full_parsed = parse_jpeg_exif(&with_full).expect("valid full EXIF 2.32");
+        assert_eq!(full_parsed.iso, Some(6400));
+        assert!((full_parsed.exposure_time_s.unwrap() - 32.0).abs() < 1e-4);
+        assert!((full_parsed.exposure_bias_ev.unwrap() - (-1.3)).abs() < 0.02);
+        assert!((full_parsed.digital_zoom_ratio.unwrap() - 2.0).abs() < 0.02);
+        assert_eq!(full_parsed.white_balance, Some(1));
+        assert_eq!(full_parsed.color_space, Some(1));
+        assert_eq!(full_parsed.pixel_x, Some(3072));
+        assert_eq!(full_parsed.pixel_y, Some(4096));
     }
 }

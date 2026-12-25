@@ -40,6 +40,11 @@ impl DngMetadata {
             ],
         }
     }
+
+    pub fn with_color_matrix(mut self, color_matrix1: [[f32; 3]; 3]) -> Self {
+        self.color_matrix1 = color_matrix1;
+        self
+    }
 }
 
 /// Summary extracted by parsing a generated DNG container for verification tests.

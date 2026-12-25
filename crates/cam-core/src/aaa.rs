@@ -124,7 +124,11 @@ impl AwbController {
     pub fn new(calibration: SensorCalibration) -> Self {
         let ct = 5200.0;
         let (rg, bg) = calibration.locus_at(ct);
-        let ccm = apply_color_look(calibration.ccm_at(ct), 1.08, -2.5);
+        let ccm = apply_color_look(
+            calibration.ccm_at(ct),
+            calibration.tuning.saturation_photo,
+            calibration.tuning.hue_shift_deg,
+        );
         Self {
             gains: AwbGains {
                 r: (1.0 / rg.max(0.1)).clamp(0.9, 3.4),
@@ -139,9 +143,13 @@ impl AwbController {
     }
 
     /// Updates AWB gains and CCT-interpolated CCM from 16x12 zone stats (or global fallback).
-    /// `smooth_speed` is slower in video mode (`0.10`) to prevent color pumping and
-    /// faster in photo mode (`0.22`).
     pub fn update(&mut self, stats: &FrameStats, is_video: bool) {
+        self.update_with_gain(stats, is_video, 1.0);
+    }
+
+    /// Updates AWB gains and CCT-interpolated CCM with stock `cv12_ipe_v2`
+    /// gain-adaptive chroma saturation (`effective_gain = analogue_gain * digital_gain`).
+    pub fn update_with_gain(&mut self, stats: &FrameStats, is_video: bool, effective_gain: f32) {
         const LOCUS_BAND: f32 = 0.08;
         const ZONE_FLOOR: f32 = 4.0 / 1023.0;
         const SHOWN_CT_TARGET: f32 = 5500.0;
@@ -209,11 +217,10 @@ impl AwbController {
                 g: 1.0,
                 b: (1.0 / lbg.max(0.1)).clamp(0.85, 3.4),
             };
-            let sat = if is_video {
-                self.calibration.tuning.saturation_video
-            } else {
-                self.calibration.tuning.saturation_photo
-            };
+            let sat = self
+                .calibration
+                .tuning
+                .effective_saturation(is_video, effective_gain);
             self.ccm = apply_color_look(
                 self.calibration.ccm_at(self.shown_ct),
                 sat,
@@ -227,12 +234,31 @@ impl AwbController {
         }
     }
 
+    /// Computes sensor-calibrated WB gains for a manual Kelvin setting (`2000..=8000 K`)
+    /// directly along this sensor's Chromatix `refPtV1` Planckian locus + EEPROM AWB ratio.
+    pub fn gains_for_kelvin(&self, kelvin: u32) -> AwbGains {
+        let (rg, bg) = self.calibration.locus_at(kelvin.clamp(2000, 10000) as f32);
+        AwbGains {
+            r: (1.0 / rg.max(0.1)).clamp(0.85, 3.6),
+            g: 1.0,
+            b: (1.0 / bg.max(0.1)).clamp(0.85, 3.6),
+        }
+    }
+
     pub fn ccm_for_kelvin(&self, kelvin: u32, is_video: bool) -> [[f32; 3]; 3] {
-        let sat = if is_video {
-            self.calibration.tuning.saturation_video
-        } else {
-            self.calibration.tuning.saturation_photo
-        };
+        self.ccm_for_kelvin_with_gain(kelvin, is_video, 1.0)
+    }
+
+    pub fn ccm_for_kelvin_with_gain(
+        &self,
+        kelvin: u32,
+        is_video: bool,
+        effective_gain: f32,
+    ) -> [[f32; 3]; 3] {
+        let sat = self
+            .calibration
+            .tuning
+            .effective_saturation(is_video, effective_gain);
         apply_color_look(
             self.calibration.ccm_at(kelvin as f32),
             sat,

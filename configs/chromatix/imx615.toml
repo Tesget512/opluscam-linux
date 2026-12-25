@@ -1,8 +1,8 @@
-# Realme GT2 Pro (RMX3301 / ferrari) front camera: Sony IMX615 (32 MP, 26 mm eq.).
+# Realme GT2 Pro (RMX3301 / ferrari) front camera: Sony IMX615 (32 MP, 25 mm eq., 3.77 mm f/2.4).
 # Facing ("front") and rotation (90) come from the device tree; braun's Role enum
 # only classifies rear lenses (main, ultrawide, telephoto, auxiliary).
 # Colour & lens shading extracted from stock odm_a com.qti.tuned.imx615_qtech.bin
-# (QTI Chromatix V3.5.1: refPtV1, cc13_ipe_v2, lsc41_bps_v2) + 7-0054 factory EEPROM.
+# (QTI Chromatix V3.5.1: refPtV1, cc13_ipe_v2, lsc41_bps_v2, cv12_ipe_v2) + 7-0054 factory EEPROM.
 # Full opluscam-linux Chromatix V3.5.1 + factory EEPROM + stock gamma15/OPLUS s_curve_lut profile.
 
 [tuning]
@@ -14,8 +14,9 @@ chroma_nr_strength = 0.50
 sharpen_photo = 0.32
 sharpen_video = 0.22
 saturation_photo = 1.09
-saturation_video = 1.05
-hue_shift_deg = -0.80
+saturation_video = 1.04
+saturation_lowlight = 0.95
+hue_shift_deg = 0.00
 
 [eeprom_awb]
 unit_rg = 0.5862

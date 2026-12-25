@@ -98,7 +98,7 @@ impl GyroEisFilter {
         digital_zoom: f32,
         portrait_aspect_w_over_h: f32,
     ) {
-        let eff_mm = (equiv_35mm_mm.clamp(10.0, 200.0)) * digital_zoom.clamp(1.0, 12.0);
+        let eff_mm = (equiv_35mm_mm.clamp(10.0, 200.0)) * digital_zoom.clamp(1.0, 20.0);
         // 36mm full-frame horizontal sensor span along long edge.
         let fov_long = 2.0 * (18.0 / eff_mm).atan();
         let aspect = portrait_aspect_w_over_h.clamp(0.4, 2.5);

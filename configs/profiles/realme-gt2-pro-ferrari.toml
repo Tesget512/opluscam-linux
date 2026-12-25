@@ -17,7 +17,7 @@ microscope_led_sysfs_path = "/sys/class/leds/white:microscope-torch"
 max_torch_ma = 500
 max_flash_ma = 1500
 max_flash_timeout_ms = 1280
-microscope_torch_ratio = 0.35
+microscope_torch_ratio = 0.15
 
 [video]
 v4l2_encoder_name = "qcom-iris-encoder"
@@ -40,7 +40,7 @@ rotation_ccw = 270
 bayer_order = "RGGB"
 bit_depth = 10
 black_level = 64
-white_level = 1000
+white_level = 1023
 default_width = 4096
 default_height = 3072
 hires_width = 8192
@@ -106,13 +106,13 @@ rotation_ccw = 270
 bayer_order = "GRBG"
 bit_depth = 10
 black_level = 64
-white_level = 1000
+white_level = 1023
 default_width = 4080
 default_height = 3072
 hires_width = 8160
 hires_height = 6144
 max_fps = 60
-focal_length_mm = 1.85
+focal_length_mm = 2.26
 equiv_35mm_mm = 15.0
 aperture_f = 2.2
 supports_fisheye_150 = true
@@ -141,7 +141,7 @@ m0 = 1
 c0 = 0
 m1 = 0
 c1 = 1
-max_gain = 16.0
+max_gain = 64.0
 
 [cameras.distortion]
 # Factory-calibrated intrinsics extracted from RMX3301 /odm/etc/camera/distortionParams.bin
@@ -181,12 +181,12 @@ rotation_ccw = 270
 bayer_order = "RGGB"
 bit_depth = 10
 black_level = 64
-white_level = 1000
+white_level = 1023
 default_width = 1600
 default_height = 1200
 max_fps = 30
-focal_length_mm = 1.77
-equiv_35mm_mm = 40.0
+focal_length_mm = 1.63
+equiv_35mm_mm = 20.0
 aperture_f = 3.3
 auto_torch_on_enter = true
 
@@ -210,14 +210,14 @@ mirror_preview = true
 bayer_order = "RGGB"
 bit_depth = 10
 black_level = 64
-white_level = 1000
+white_level = 1023
 default_width = 3280
 default_height = 2464
 hires_width = 6560
 hires_height = 4928
 max_fps = 60
-focal_length_mm = 3.23
-equiv_35mm_mm = 26.0
+focal_length_mm = 3.77
+equiv_35mm_mm = 25.0
 aperture_f = 2.4
 
 [[cameras.modes]]
@@ -250,4 +250,4 @@ m0 = 0
 c0 = 1024
 m1 = -1
 c1 = 1024
-max_gain = 16.0
+max_gain = 64.0

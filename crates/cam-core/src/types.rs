@@ -152,7 +152,8 @@ impl AspectRatio {
             Self::Ratio1x1 => 1.0,
             Self::Ratio16x9 => 9.0 / 16.0,
             Self::Ratio21x9 => 9.0 / 21.0,
-            Self::Full => 9.0 / 20.0,
+            // Exact Realme GT2 Pro 1440x3216 / 1080x2412 (20.1:9) display aspect ratio.
+            Self::Full => 1080.0 / 2412.0,
         }
     }
 
@@ -270,13 +271,13 @@ impl FocalPreset {
 
     pub const fn street_mm_label(self) -> &'static str {
         match self {
-            Self::Ultrawide06x | Self::Fisheye150 => "16mm",
+            Self::Ultrawide06x | Self::Fisheye150 => "15mm",
             Self::Wide1x | Self::Macro1x => "24mm",
             Self::Crop2x | Self::Macro2x => "50mm",
             Self::Zoom5x => "120mm",
             Self::Microscope20x => "20x",
             Self::Microscope40x => "40x",
-            Self::Front1x => "26mm",
+            Self::Front1x => "25mm",
         }
     }
 

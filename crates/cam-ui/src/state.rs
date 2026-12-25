@@ -31,7 +31,7 @@ pub struct CameraUiState {
     pub ae_af_locked: bool,
     /// Microscope sub-mode: when true in `Microscope`, shutter records 720p30 video.
     pub microscope_video: bool,
-    /// Microscope LED torch brightness ratio (`0.0`, `0.20`, `0.45`, `0.80`).
+    /// Microscope LED torch brightness ratio (`0.0`, `0.15`, `0.35`, `0.65`).
     pub microscope_torch_ratio: f32,
     /// Time-lapse capture interval in milliseconds (`500`, `1000`, `2000`).
     pub timelapse_interval_ms: u64,
@@ -79,7 +79,7 @@ impl CameraUiState {
         let micro_ratio = profile
             .flash
             .as_ref()
-            .map_or(0.45, |f| f.microscope_torch_ratio);
+            .map_or(0.15, |f| f.microscope_torch_ratio);
 
         Self {
             mode: CameraMode::Photo,
@@ -115,11 +115,28 @@ impl CameraUiState {
     }
 
     /// Displayed equivalent zoom ratio relative to `1.0x` main wide lens
-    /// (`0.6x..0.99x` on ultrawide, `1.0x..10.0x` on main).
+    /// (`0.6x..0.99x` on ultrawide, `1.0x..20.0x` in photo, `1.0x..10.0x` in video).
     pub fn display_zoom_factor(&self) -> f32 {
         match self.focal {
             FocalPreset::Ultrawide06x => (0.6 * self.effective_digital_zoom()).clamp(0.6, 0.99),
             _ => self.effective_digital_zoom(),
+        }
+    }
+
+    /// Stock RMX3301 maximum display zoom ratio for the active lens & mode:
+    /// `20.0x` rear photo, `10.0x` rear video, `2.0x` front, `2.5x` microscope (40x).
+    pub fn max_display_zoom(&self) -> f32 {
+        if self.focal == FocalPreset::Front1x {
+            2.0
+        } else if matches!(
+            self.focal,
+            FocalPreset::Microscope20x | FocalPreset::Microscope40x
+        ) {
+            2.5
+        } else if self.is_video_shutter() {
+            10.0
+        } else {
+            20.0
         }
     }
 
@@ -167,7 +184,7 @@ impl CameraUiState {
                     self.focal = FocalPreset::Microscope20x;
                     self.continuous_zoom = 1.0;
                     if self.microscope_torch_ratio <= 0.01 {
-                        self.microscope_torch_ratio = 0.45;
+                        self.microscope_torch_ratio = 0.15;
                     }
                     self.flash = FlashMode::Torch;
                 }
@@ -265,10 +282,12 @@ impl CameraUiState {
         true
     }
 
-    /// Continuous pinch-to-zoom (`0.6x ..= 10.0x`) with hysteresis-damped automatic
-    /// ultrawide (`0.6x`) <-> main (`1.0x`) handoff matching stock OplusCamera SAT zoom.
+    /// Continuous pinch-to-zoom (`0.6x ..= 20.0x` photo / `10.0x` video) with
+    /// hysteresis-damped automatic ultrawide (`0.6x`) <-> main (`1.0x`) handoff
+    /// matching stock OplusCamera SAT zoom.
     pub fn set_pinch_zoom(&mut self, display_zoom: f32) {
-        let z = display_zoom.clamp(0.6, 10.0);
+        let max_z = self.max_display_zoom();
+        let z = display_zoom.clamp(0.6, max_z);
         if matches!(
             self.focal,
             FocalPreset::Microscope20x | FocalPreset::Microscope40x
@@ -333,13 +352,13 @@ impl CameraUiState {
 
     pub fn cycle_microscope_torch(&mut self) {
         if self.flash != FlashMode::Torch || self.microscope_torch_ratio <= 0.01 {
-            self.microscope_torch_ratio = 0.20;
+            self.microscope_torch_ratio = 0.15;
             self.flash = FlashMode::Torch;
-        } else if self.microscope_torch_ratio < 0.35 {
-            self.microscope_torch_ratio = 0.45;
+        } else if self.microscope_torch_ratio < 0.28 {
+            self.microscope_torch_ratio = 0.35;
             self.flash = FlashMode::Torch;
-        } else if self.microscope_torch_ratio < 0.65 {
-            self.microscope_torch_ratio = 0.80;
+        } else if self.microscope_torch_ratio < 0.55 {
+            self.microscope_torch_ratio = 0.65;
             self.flash = FlashMode::Torch;
         } else {
             self.microscope_torch_ratio = 0.0;
@@ -391,6 +410,12 @@ mod tests {
         assert_eq!(ui.focal, FocalPreset::Wide1x);
         ui.set_pinch_zoom(2.1);
         assert_eq!(ui.focal, FocalPreset::Crop2x);
+        ui.set_pinch_zoom(20.0);
+        assert!((ui.display_zoom_factor() - 20.0).abs() < 0.02);
+        ui.set_mode(CameraMode::Video);
+        ui.set_pinch_zoom(18.0);
+        assert!((ui.display_zoom_factor() - 10.0).abs() < 0.02);
+        ui.set_mode(CameraMode::Photo);
 
         // Front 32MP HiRes stays on Front1x when entered from Front or toggled via flip.
         ui.set_focal(FocalPreset::Front1x);

@@ -10,10 +10,11 @@ chromatix_version = "3.5.1"
 black_level_rggb = [64.0, 64.0, 64.0, 64.0]
 luma_nr_strength = 0.40
 chroma_nr_strength = 0.54
-sharpen_photo = 0.46
-sharpen_video = 0.28
-saturation_photo = 1.12
-saturation_video = 1.05
+sharpen_photo = 0.44
+sharpen_video = 0.26
+saturation_photo = 1.00
+saturation_video = 1.00
+saturation_lowlight = 0.96
 hue_shift_deg = 0.00
 
 [eeprom_awb]

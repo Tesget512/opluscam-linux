@@ -98,7 +98,27 @@ pub struct ChromatixTuningMeta {
     pub sharpen_video: f32,
     pub saturation_photo: f32,
     pub saturation_video: f32,
+    pub saturation_lowlight: f32,
     pub hue_shift_deg: f32,
+}
+
+impl ChromatixTuningMeta {
+    /// Returns the stock `cv12_ipe_v2` gain-adaptive saturation factor: uses
+    /// `saturation_photo`/`saturation_video` in daylight and smoothly transitions
+    /// toward `saturation_lowlight` as effective gain rises from 4x to 32x.
+    pub fn effective_saturation(&self, is_video: bool, effective_gain: f32) -> f32 {
+        let base = if is_video {
+            self.saturation_video
+        } else {
+            self.saturation_photo
+        };
+        let g = effective_gain.max(1.0);
+        if g <= 4.0 {
+            return base;
+        }
+        let t = ((g.ln() - 4.0_f32.ln()) / (32.0_f32.ln() - 4.0_f32.ln())).clamp(0.0, 1.0);
+        base + (self.saturation_lowlight - base) * t
+    }
 }
 
 impl Default for ChromatixTuningMeta {
@@ -113,7 +133,8 @@ impl Default for ChromatixTuningMeta {
             sharpen_video: 0.24,
             saturation_photo: 1.10,
             saturation_video: 1.04,
-            hue_shift_deg: -2.5,
+            saturation_lowlight: 0.95,
+            hue_shift_deg: 0.0,
         }
     }
 }
@@ -704,6 +725,43 @@ impl SensorCalibration {
         (a.rg + (b.rg - a.rg) * t, a.bg + (b.bg - a.bg) * t)
     }
 
+    /// Computes Adobe DNG `ColorMatrix1` (CIE XYZ D65 -> camera linear RGB)
+    /// directly from this sensor's Chromatix D65 CCM (`inv(CCM_d65) * M_XYZ_TO_SRGB`).
+    pub fn dng_color_matrix_d65(&self) -> [[f32; 3]; 3] {
+        let m = self.ccm_at(6500.0);
+        let inv = match invert_3x3(m) {
+            Some(v) => v,
+            None => {
+                return [
+                    [0.6722, -0.0635, -0.0963],
+                    [-0.4287, 1.2460, 0.2028],
+                    [-0.0908, 0.2162, 0.5668],
+                ];
+            }
+        };
+        // Standard IEC 61966-2-1 CIE XYZ (D65) -> linear sRGB matrix.
+        const XYZ_TO_SRGB: [f32; 9] = [
+            3.240_454_2,
+            -1.537_138_5,
+            -0.498_531_4,
+            -0.969_266,
+            1.876_010_8,
+            0.041_556,
+            0.055_643_4,
+            -0.204_025_9,
+            1.057_225_2,
+        ];
+        let mut out = [[0.0_f32; 3]; 3];
+        for r in 0..3 {
+            for c in 0..3 {
+                out[r][c] = (0..3)
+                    .map(|k| inv[r * 3 + k] * XYZ_TO_SRGB[k * 3 + c])
+                    .sum();
+            }
+        }
+        out
+    }
+
     /// Interpolates the 17x13 LSC grid in mired and attenuates corner gains at high
     /// digital gain so shadows in corners do not amplify sensor noise.
     pub fn shading_at(&self, ct: f32, digital_gain: f32) -> Vec<[f32; 3]> {
@@ -736,6 +794,34 @@ impl SensorCalibration {
             })
             .collect()
     }
+}
+
+fn invert_3x3(m: [f32; 9]) -> Option<[f32; 9]> {
+    let c00 = m[4] * m[8] - m[5] * m[7];
+    let c01 = -(m[3] * m[8] - m[5] * m[6]);
+    let c02 = m[3] * m[7] - m[4] * m[6];
+    let c10 = -(m[1] * m[8] - m[2] * m[7]);
+    let c11 = m[0] * m[8] - m[2] * m[6];
+    let c12 = -(m[0] * m[7] - m[1] * m[6]);
+    let c20 = m[1] * m[5] - m[2] * m[4];
+    let c21 = -(m[0] * m[5] - m[2] * m[3]);
+    let c22 = m[0] * m[4] - m[1] * m[3];
+    let det = m[0] * c00 + m[1] * c01 + m[2] * c02;
+    if !det.is_finite() || det.abs() < 1e-6 {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    Some([
+        c00 * inv_det,
+        c10 * inv_det,
+        c20 * inv_det,
+        c01 * inv_det,
+        c11 * inv_det,
+        c21 * inv_det,
+        c02 * inv_det,
+        c12 * inv_det,
+        c22 * inv_det,
+    ])
 }
 
 /// Generates a physically smooth cos^4 radial lens shading grid (17x13) peaking at
@@ -1215,6 +1301,14 @@ golden_bg = 0.60
             let video_lut = cal.video_tone_lut();
             assert_eq!(photo_lut.srgb_u8.len(), TONE_LUT_LEN);
             assert_eq!(video_lut.srgb_u8.len(), TONE_LUT_LEN);
+            let sat_day = cal.tuning.effective_saturation(false, 1.0);
+            let sat_low = cal.tuning.effective_saturation(false, 64.0);
+            assert!(
+                sat_low <= sat_day,
+                "{sensor} lowlight sat ({sat_low}) should not exceed daylight ({sat_day})"
+            );
+            let cm1 = cal.dng_color_matrix_d65();
+            assert!(cm1[0][0].is_finite() && cm1[1][1] > 0.5 && cm1[2][2] > 0.2);
             if expect_af {
                 let af = cal.eeprom_af.expect("imx766 must have eeprom_af");
                 assert_eq!(af.infinity_dac, 147);

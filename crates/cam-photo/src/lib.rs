@@ -32,8 +32,8 @@ pub use burst::{
     merge_bayer_burst, merge_hdr_mosaic, BurstMergeConfig, BurstMergeResult, HdrMosaic,
 };
 pub use capture::{
-    encode_rgb8_to_jpeg, encode_rgba8_to_jpeg, CaptureArtifacts, CaptureRequest,
-    StillCapturePipeline,
+    encode_rgb8_to_jpeg, encode_rgba8_to_jpeg, inject_basic_exif, inject_full_exif,
+    CaptureArtifacts, CaptureRequest, ExifExtra, StillCapturePipeline,
 };
 pub use dng::{parse_dng_header_summary, write_dng, DngMetadata, DngSummary};
 

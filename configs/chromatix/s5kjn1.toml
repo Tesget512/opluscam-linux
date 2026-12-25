@@ -1,7 +1,7 @@
 # Realme GT2 Pro (RMX3301 / ferrari) rear ultrawide: Samsung S5KJN1 (150 deg FOV).
-# 15 mm equivalent (1.85 mm, f/2.2) against the 24 mm main camera (~0.6x).
+# 15 mm equivalent (2.26 mm, f/2.2) against the 24 mm main camera (~0.6x).
 # Colour & lens shading extracted from stock odm_a com.qti.tuned.s5kjn1sq03_sunny.bin
-# (QTI Chromatix V3.5.1: refPtV1, cc13_bps_v2, lsc41_bps_v2) + 5-0050 factory EEPROM.
+# (QTI Chromatix V3.5.1: refPtV1, cc13_bps_v2, lsc41_bps_v2, cv12_ipe_v2) + 5-0050 factory EEPROM.
 # Full opluscam-linux Chromatix V3.5.1 + factory EEPROM + stock gamma15/OPLUS s_curve_lut profile.
 
 [tuning]
@@ -10,11 +10,12 @@ chromatix_version = "3.5.1"
 black_level_rggb = [64.0, 64.0, 64.0, 64.0]
 luma_nr_strength = 0.36
 chroma_nr_strength = 0.54
-sharpen_photo = 0.38
+sharpen_photo = 0.36
 sharpen_video = 0.24
 saturation_photo = 1.14
-saturation_video = 1.07
-hue_shift_deg = -1.20
+saturation_video = 1.06
+saturation_lowlight = 0.90
+hue_shift_deg = 0.00
 
 [eeprom_awb]
 unit_rg = 0.6981

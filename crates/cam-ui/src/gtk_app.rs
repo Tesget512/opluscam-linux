@@ -28,13 +28,15 @@ use cam_backend::{
     MockReplayBackend, MockSceneConfig, StreamFormat, V4l2McBackend,
 };
 use cam_core::{
-    AeState, AspectRatio, AwbController, AwbGains, CameraMode, CameraProfile, CameraRole,
-    ColorFilter, DeviceProfile, FlashMode, FocalPreset, FrameStats, GridStyle, HybridAfController,
+    AeState, AspectRatio, AwbController, CameraMode, CameraProfile, CameraRole, ColorFilter,
+    DeviceProfile, FlashMode, FocalPreset, FrameStats, GridStyle, HybridAfController,
     HybridAfPhase, RawFrame, SensorCalibration, StillFormat, StreamIntent, VideoCodec,
     VideoProfile,
 };
 use cam_isp::{IspConfig, LensShadingGrid, DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR};
-use cam_photo::capture::{compute_still_output_dims, encode_rgba8_to_jpeg, inject_basic_exif};
+use cam_photo::capture::{
+    compute_still_output_dims, encode_rgba8_to_jpeg, inject_full_exif, ExifExtra,
+};
 use cam_photo::{CaptureRequest, StillCapturePipeline};
 use cam_video::{LiveVideoOptions, LiveVideoRecorder};
 use gtk4::gdk;
@@ -300,11 +302,45 @@ fn list_saved_photos() -> Vec<PathBuf> {
     files
 }
 
+/// Stock RMX3301 Pro-mode ISO 1/3-EV discrete steps (`100..=6400`, matching 64x sensor gain).
+const PRO_ISO_STEPS: &[u32] = &[
+    100, 125, 160, 200, 250, 320, 400, 500, 640, 800, 1000, 1250, 1600, 2000, 2500, 3200, 4000,
+    5000, 6400,
+];
+
+/// Stock RMX3301 Pro-mode shutter stops (`1/8000s ..= 32s`, in microseconds).
+const PRO_SHUTTER_US_STEPS: &[u64] = &[
+    125, 156, 200, 250, 313, 400, 500, 625, 800, 1_000, 1_250, 1_563, 2_000, 2_500, 3_125, 4_000,
+    5_000, 6_250, 8_000, 10_000, 12_500, 16_667, 20_000, 25_000, 33_333, 40_000, 50_000, 66_667,
+    100_000, 125_000, 166_667, 200_000, 250_000, 333_333, 500_000, 800_000, 1_000_000, 1_300_000,
+    1_600_000, 2_000_000, 2_500_000, 3_200_000, 4_000_000, 5_000_000, 6_000_000, 8_000_000,
+    10_000_000, 13_000_000, 15_000_000, 20_000_000, 25_000_000, 30_000_000, 32_000_000,
+];
+
+fn nearest_u32_step_index(steps: &[u32], val: u32) -> usize {
+    steps
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, &s)| s.abs_diff(val))
+        .map_or(0, |(i, _)| i)
+}
+
+fn nearest_u64_step_index(steps: &[u64], val: u64) -> usize {
+    steps
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, &s)| s.abs_diff(val))
+        .map_or(0, |(i, _)| i)
+}
+
 fn format_shutter_speed(us: u64) -> String {
-    if us >= 500_000 {
+    if us >= 1_000_000 && us.is_multiple_of(1_000_000) {
+        format!("{}s", us / 1_000_000)
+    } else if us >= 500_000 {
         format!("{:.1}s", us as f64 / 1_000_000.0)
-    } else if let Some(denom) = 1_000_000_u64.checked_div(us) {
-        format!("1/{}", denom.max(1))
+    } else if us > 0 {
+        let denom = ((1_000_000.0 / us as f64).round() as u64).max(1);
+        format!("1/{denom}")
     } else {
         "AUTO".into()
     }
@@ -368,9 +404,9 @@ fn equiv_35mm_for_role(role: CameraRole) -> f32 {
     match role {
         CameraRole::RearUltrawide => 15.0,
         CameraRole::RearMain => 24.0,
-        CameraRole::RearMicroscope => 24.0,
+        CameraRole::RearMicroscope => 20.0,
         CameraRole::RearTelephoto => 50.0,
-        CameraRole::Front => 26.0,
+        CameraRole::Front => 25.0,
     }
 }
 
@@ -888,7 +924,7 @@ impl CameraRuntime {
             .pro
             .exposure_us
             .unwrap_or(self.ae.exposure_us)
-            .clamp(100, 1_000_000);
+            .clamp(100, 32_000_000);
         let max_g = self.ae.max_analogue_gain.max(1.0);
         let gain = if let Some(iso) = self.state.pro.iso {
             (iso as f32 / 100.0).clamp(1.0, max_g)
@@ -933,18 +969,23 @@ impl CameraRuntime {
         } else {
             None
         };
-        let (wb, ccm) = if let Some(k) = self.state.pro.wb_kelvin {
-            (
-                AwbGains::from_kelvin(k),
-                self.awb.ccm_for_kelvin(k, is_video_pipe),
-            )
-        } else {
-            (self.awb.gains, self.awb.ccm)
-        };
         let digital_gain = if self.state.pro.iso.is_some() || self.state.pro.exposure_us.is_some() {
             1.0
         } else {
             self.ae.digital_gain
+        };
+        let eff_gain = if let Some(iso) = self.state.pro.iso {
+            (iso as f32 / 100.0).max(1.0)
+        } else {
+            self.ae.analogue_gain * digital_gain
+        };
+        let (wb, ccm) = if let Some(k) = self.state.pro.wb_kelvin {
+            (
+                self.awb.gains_for_kelvin(k),
+                self.awb.ccm_for_kelvin_with_gain(k, is_video_pipe, eff_gain),
+            )
+        } else {
+            (self.awb.gains, self.awb.ccm)
         };
         let lsc_nodes = self
             .awb
@@ -1070,12 +1111,27 @@ impl CameraRuntime {
                     let tx_bg = event_tx.clone();
                     let exp_us = raw.exposure_us;
                     let iso = (raw.analogue_gain * 100.0).round() as u32;
+                    let exif_extra = ExifExtra {
+                        pixel_width: out_w,
+                        pixel_height: out_h,
+                        ev_bias: self.state.pro.ev_bias,
+                        digital_zoom: self.state.display_zoom_factor(),
+                        manual_exposure: is_manual,
+                        manual_wb: self.state.pro.wb_kelvin.is_some(),
+                        flash_fired: matches!(self.state.flash, FlashMode::On | FlashMode::Torch),
+                    };
                     thread::spawn(move || {
                         let thumb = SquareThumb::from_rgba(&rgba8, out_w, out_h, 128);
                         match encode_rgba8_to_jpeg(&rgba8, out_w, out_h, 95) {
                             Ok(jpg_raw) => {
-                                let jpg =
-                                    inject_basic_exif(&jpg_raw, &device_name, &cam, exp_us, iso);
+                                let jpg = inject_full_exif(
+                                    &jpg_raw,
+                                    &device_name,
+                                    &cam,
+                                    exp_us,
+                                    iso,
+                                    &exif_extra,
+                                );
                                 let p = out_dir.join(format!("{stem}.jpg"));
                                 if fs::write(&p, &jpg).is_ok() {
                                     let tag = match mode {
@@ -1195,6 +1251,16 @@ impl CameraRuntime {
         req.reference_index = ref_index;
         req.enable_local_tone_map = hdr_on && !matches!(mode, CameraMode::Pro);
         req.tone_lut = Some(self.awb.calibration.photo_tone_lut());
+        req.dng_color_matrix1 = Some(self.awb.calibration.dng_color_matrix_d65());
+        req.exif_extra = ExifExtra {
+            pixel_width: 0,
+            pixel_height: 0,
+            ev_bias: self.state.pro.ev_bias,
+            digital_zoom: self.state.display_zoom_factor(),
+            manual_exposure: is_manual,
+            manual_wb: self.state.pro.wb_kelvin.is_some(),
+            flash_fired: matches!(self.state.flash, FlashMode::On | FlashMode::Torch),
+        };
 
         // Run full-resolution computational pipeline asynchronously so live preview stays silky.
         thread::spawn(
@@ -1855,7 +1921,11 @@ fn spawn_camera_worker(
                 }
                 if !rt.state.ae_af_locked {
                     rt.ae.update(&out.stats, rt.state.pro.ev_bias);
-                    rt.awb.update(&out.stats, is_video_pipe);
+                    rt.awb.update_with_gain(
+                        &out.stats,
+                        is_video_pipe,
+                        rt.ae.analogue_gain * rt.ae.digital_gain,
+                    );
                     if rt.state.pro.manual_focus_pos.is_none() {
                         if let Some(af) = &mut rt.af {
                             if let Some(next_pos) =
@@ -3282,7 +3352,7 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
                 btn_z_m2.set_visible(is_macro);
 
                 if is_street {
-                    btn_z_06.set_label("16mm");
+                    btn_z_06.set_label("15mm");
                     btn_z_1x.set_label("24mm");
                     btn_z_2x.set_label("50mm");
                     btn_z_5x.set_label("120mm");
@@ -3876,14 +3946,27 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
             });
         }
 
-        // Pro Parameter Buttons + Slider
+        // Pro Parameter Buttons + Slider (1:1 RMX3301 stock photographic stops:
+        // ISO 100..6400 1/3-EV, Shutter 1/8000s..32s, EV -3.0..+3.0, WB 2000..8000K, MF 0..1023)
         let slider_guard = Rc::new(Cell::new(false));
         for (btn, param, title, min, max) in [
-            (btn_p_iso.clone(), ProParam::Iso, "ISO", 100.0, 1600.0),
-            (btn_p_shutter.clone(), ProParam::Shutter, "快门", 0.0, 100.0),
-            (btn_p_ev.clone(), ProParam::Ev, "曝光", -20.0, 20.0),
-            (btn_p_wb.clone(), ProParam::Wb, "色温", 2500.0, 8000.0),
-            (btn_p_focus.clone(), ProParam::Focus, "对焦", 100.0, 950.0),
+            (
+                btn_p_iso.clone(),
+                ProParam::Iso,
+                "ISO",
+                0.0,
+                (PRO_ISO_STEPS.len() - 1) as f64,
+            ),
+            (
+                btn_p_shutter.clone(),
+                ProParam::Shutter,
+                "快门",
+                0.0,
+                (PRO_SHUTTER_US_STEPS.len() - 1) as f64,
+            ),
+            (btn_p_ev.clone(), ProParam::Ev, "曝光", -30.0, 30.0),
+            (btn_p_wb.clone(), ProParam::Wb, "色温", 2000.0, 8000.0),
+            (btn_p_focus.clone(), ProParam::Focus, "对焦", 0.0, 1023.0),
         ] {
             let active_pro_param = Rc::clone(&active_pro_param);
             let ui_state = Rc::clone(&ui_state);
@@ -3903,11 +3986,16 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
                     slider_guard.set(true);
                     pro_slider.set_range(min, max);
                     let val = match param {
-                        ProParam::Iso => st.pro.iso.unwrap_or(200) as f64,
-                        ProParam::Shutter => 50.0,
+                        ProParam::Iso => {
+                            nearest_u32_step_index(PRO_ISO_STEPS, st.pro.iso.unwrap_or(200)) as f64
+                        }
+                        ProParam::Shutter => nearest_u64_step_index(
+                            PRO_SHUTTER_US_STEPS,
+                            st.pro.exposure_us.unwrap_or(10_000),
+                        ) as f64,
                         ProParam::Ev => (st.pro.ev_bias * 10.0) as f64,
                         ProParam::Wb => st.pro.wb_kelvin.unwrap_or(5200) as f64,
-                        ProParam::Focus => st.pro.manual_focus_pos.unwrap_or(420) as f64,
+                        ProParam::Focus => st.pro.manual_focus_pos.unwrap_or(260) as f64,
                     };
                     pro_slider.set_value(val);
                     slider_guard.set(false);
@@ -3933,14 +4021,22 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
                 {
                     let mut st = ui_state.borrow_mut();
                     match param {
-                        ProParam::Iso => st.pro.iso = Some((v / 50.0).round() as u32 * 50),
-                        ProParam::Shutter => {
-                            let us = (100.0 * 10000.0_f64.powf(v / 100.0)).round() as u64;
-                            st.pro.exposure_us = Some(us.clamp(100, 1_000_000));
+                        ProParam::Iso => {
+                            let idx = (v.round() as usize).min(PRO_ISO_STEPS.len() - 1);
+                            st.pro.iso = Some(PRO_ISO_STEPS[idx]);
                         }
-                        ProParam::Ev => st.pro.ev_bias = (v as f32) / 10.0,
-                        ProParam::Wb => st.pro.wb_kelvin = Some((v / 100.0).round() as u32 * 100),
-                        ProParam::Focus => st.pro.manual_focus_pos = Some(v.round() as u32),
+                        ProParam::Shutter => {
+                            let idx = (v.round() as usize).min(PRO_SHUTTER_US_STEPS.len() - 1);
+                            st.pro.exposure_us = Some(PRO_SHUTTER_US_STEPS[idx]);
+                        }
+                        ProParam::Ev => st.pro.ev_bias = (v.round() as f32) / 10.0,
+                        ProParam::Wb => {
+                            let k = ((v / 100.0).round() as u32 * 100).clamp(2000, 8000);
+                            st.pro.wb_kelvin = Some(k);
+                        }
+                        ProParam::Focus => {
+                            st.pro.manual_focus_pos = Some((v.round() as u32).min(1023));
+                        }
                     }
                 }
                 sync_worker();
@@ -4222,7 +4318,8 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
             let sync_worker = Rc::clone(&sync_worker);
             let refresh_ui = Rc::clone(&refresh_ui);
             pinch.connect_scale_changed(move |_, scale| {
-                let target = (bz_u.get() * scale as f32).clamp(0.6, 10.0);
+                let max_z = ui_u.borrow().max_display_zoom();
+                let target = (bz_u.get() * scale as f32).clamp(0.6, max_z);
                 {
                     ui_u.borrow_mut().set_pinch_zoom(target);
                 }

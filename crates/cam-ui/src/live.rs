@@ -10,7 +10,9 @@ use cam_core::{
 use cam_isp::{
     process_preview_cpu, process_preview_exact, IspConfig, IspError, IspOutput, LensShadingGrid,
 };
-use cam_photo::capture::{compute_still_output_dims, encode_rgba8_to_jpeg, inject_basic_exif};
+use cam_photo::capture::{
+    compute_still_output_dims, encode_rgba8_to_jpeg, inject_full_exif, ExifExtra,
+};
 use cam_photo::{CaptureRequest, StillCapturePipeline};
 use cam_video::{
     probe_ffmpeg_encoders, probe_v4l2_m2m_encoder, LiveVideoOptions, LiveVideoRecorder,
@@ -502,7 +504,7 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
         let torch_ratio = profile
             .flash
             .as_ref()
-            .map_or(0.45, |f| f.microscope_torch_ratio);
+            .map_or(0.15, |f| f.microscope_torch_ratio);
         let flash_mode = if cam.auto_torch_on_enter {
             FlashMode::Torch
         } else {
@@ -573,7 +575,7 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
             isp_total += t_isp.elapsed();
 
             let (next_exp, next_gain) = ae.update(&out.stats, 0.0);
-            awb.update(&out.stats, false);
+            awb.update_with_gain(&out.stats, false, ae.analogue_gain * ae.digital_gain);
             if let Some(af) = cdaf.as_mut() {
                 if let Some(next_pos) = af.step_frame(out.stats.sharpness) {
                     focus_pos = Some(next_pos);
@@ -619,11 +621,15 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
 
             // Export computational-photography full-res JPEG + Adobe DNG 1.4+ RAW
             let lsc_nodes = awb.calibration.shading_at(awb.shown_ct, ae.digital_gain);
+            let tuning = &awb.calibration.tuning;
             let still_cfg = IspConfig {
                 wb_gains: wb,
                 ccm: awb.ccm,
                 lsc: LensShadingGrid::from_nodes(lsc_nodes),
                 digital_gain: ae.digital_gain,
+                sharpen_strength: tuning.sharpen_photo,
+                luma_nr_strength: tuning.luma_nr_strength,
+                chroma_nr_strength: tuning.chroma_nr_strength,
                 rotation_cw: cam.upright_rotation_cw(),
                 mirror_x: cam.mirror_preview,
                 undistort: cam.distortion.clone(),
@@ -641,12 +647,18 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
                 let gpu_isp_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
                 let t_enc = Instant::now();
                 if let Ok(jpg_raw) = encode_rgba8_to_jpeg(&rgba8, gw, gh, 95) {
-                    let jpg = inject_basic_exif(
+                    let exif_extra = ExifExtra {
+                        pixel_width: gw,
+                        pixel_height: gh,
+                        ..ExifExtra::default()
+                    };
+                    let jpg = inject_full_exif(
                         &jpg_raw,
                         &profile.device.name,
                         &cam,
                         raw.exposure_us,
                         (raw.analogue_gain * 100.0).round() as u32,
+                        &exif_extra,
                     );
                     let enc_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
                     let total_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
@@ -673,6 +685,7 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
                 still_cfg.clone(),
             );
             req.tone_lut = Some(awb.calibration.photo_tone_lut());
+            req.dng_color_matrix1 = Some(awb.calibration.dng_color_matrix_d65());
             let mut burst = vec![raw];
             if matches!(
                 role,
