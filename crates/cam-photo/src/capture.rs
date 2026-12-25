@@ -610,7 +610,7 @@ fn fast_exp2(x: f32) -> f32 {
     let f = xc - fi;
     let exp_bits = (((fi as i32) + 127) as u32) << 23;
     let pow_i = f32::from_bits(exp_bits);
-    let pow_f = 1.0 + f * (0.693_147_2 + f * (0.240_226_5 + f * 0.055_504_1));
+    let pow_f = 1.0 + f * (std::f32::consts::LN_2 + f * (0.240_226_5 + f * 0.055_504_1));
     pow_i * pow_f
 }
 
@@ -1892,10 +1892,10 @@ mod turbojpeg_dyn {
     fn load_api() -> Option<&'static Api> {
         static API: OnceLock<Option<Api>> = OnceLock::new();
         API.get_or_init(|| unsafe {
-            let names: [&[u8]; 2] = [b"libturbojpeg.so.0\0", b"libturbojpeg.so\0"];
+            let names = [c"libturbojpeg.so.0", c"libturbojpeg.so"];
             let mut handle = std::ptr::null_mut();
             for name in names {
-                handle = libc::dlopen(name.as_ptr().cast(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+                handle = libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
                 if !handle.is_null() {
                     break;
                 }
@@ -1903,10 +1903,10 @@ mod turbojpeg_dyn {
             if handle.is_null() {
                 return None;
             }
-            let sym_init = libc::dlsym(handle, b"tjInitCompress\0".as_ptr().cast());
-            let sym_comp = libc::dlsym(handle, b"tjCompress2\0".as_ptr().cast());
-            let sym_free = libc::dlsym(handle, b"tjFree\0".as_ptr().cast());
-            let sym_dest = libc::dlsym(handle, b"tjDestroy\0".as_ptr().cast());
+            let sym_init = libc::dlsym(handle, c"tjInitCompress".as_ptr());
+            let sym_comp = libc::dlsym(handle, c"tjCompress2".as_ptr());
+            let sym_free = libc::dlsym(handle, c"tjFree".as_ptr());
+            let sym_dest = libc::dlsym(handle, c"tjDestroy".as_ptr());
             let all_ok = !sym_init.is_null()
                 && !sym_comp.is_null()
                 && !sym_free.is_null()
