@@ -825,9 +825,9 @@ impl VulkanPreviewIsp {
             .layout(pipeline_layout)];
         let pipeline = unsafe { device.create_compute_pipelines(pipeline_cache, &cp_info, None) }
             .map_err(|(_, e)| {
-                unsafe { device.destroy_shader_module(shader_module, None) };
-                IspError::VulkanUnavailable(format!("create_compute_pipelines: {e}"))
-            })?[0];
+            unsafe { device.destroy_shader_module(shader_module, None) };
+            IspError::VulkanUnavailable(format!("create_compute_pipelines: {e}"))
+        })?[0];
         unsafe { device.destroy_shader_module(shader_module, None) };
 
         let spv_video_fast = compile_wgsl_to_spirv(PREVIEW_VIDEO_FAST_WGSL)?;
@@ -848,11 +848,9 @@ impl VulkanPreviewIsp {
         let video_preview_pipeline =
             unsafe { device.create_compute_pipelines(pipeline_cache, &video_fast_cp_info, None) }
                 .map_err(|(_, e)| {
-                    unsafe { device.destroy_shader_module(video_fast_module, None) };
-                    IspError::VulkanUnavailable(format!(
-                        "create video_preview compute pipeline: {e}"
-                    ))
-                })?[0];
+                unsafe { device.destroy_shader_module(video_fast_module, None) };
+                IspError::VulkanUnavailable(format!("create video_preview compute pipeline: {e}"))
+            })?[0];
         unsafe { device.destroy_shader_module(video_fast_module, None) };
 
         let spv_nv12 = compile_wgsl_to_spirv(PREVIEW_NV12_WGSL)?;
@@ -3576,7 +3574,8 @@ impl Drop for VulkanPreviewIsp {
                 .destroy_pipeline(self.video_preview_pipeline, None);
             self.device.destroy_pipeline(self.pipeline, None);
             if self.pipeline_cache != vk::PipelineCache::null() {
-                self.device.destroy_pipeline_cache(self.pipeline_cache, None);
+                self.device
+                    .destroy_pipeline_cache(self.pipeline_cache, None);
             }
             self.device
                 .destroy_pipeline_layout(self.tap_pipeline_layout, None);

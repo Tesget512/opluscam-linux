@@ -807,8 +807,7 @@ impl AsyncStillWorker {
                             }
                         }
                         Err(e) => {
-                            let _ =
-                                event_tx.send(WorkerEvent::Toast(format!("编码照片失败: {e}")));
+                            let _ = event_tx.send(WorkerEvent::Toast(format!("编码照片失败: {e}")));
                         }
                     }
                     return;

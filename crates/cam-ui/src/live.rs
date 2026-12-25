@@ -4,8 +4,8 @@
 use cam_backend::{CameraBackend, CaptureControls, QrtrOisController, V4l2McBackend};
 use cam_core::{
     AeState, AspectRatio, AwbController, AwbGains, BayerOrder, CameraMode, CameraRole,
-    CdafController, ColorFilter, DeviceProfile, FlashMode, PhotoStyle, RawFrame,
-    SensorCalibration, StillFormat, StreamIntent, VideoCodec, VideoProfile,
+    CdafController, ColorFilter, DeviceProfile, FlashMode, PhotoStyle, RawFrame, SensorCalibration,
+    StillFormat, StreamIntent, VideoCodec, VideoProfile,
 };
 use cam_isp::{
     process_preview_cpu, process_preview_exact, IspConfig, IspError, IspOutput, LensShadingGrid,
@@ -1344,11 +1344,17 @@ pub fn run_eval_corpus(
     }
     scenes.sort();
     if scenes.is_empty() {
-        return Err(format!("no scene.meta found under {}", corpus_dir.display()));
+        return Err(format!(
+            "no scene.meta found under {}",
+            corpus_dir.display()
+        ));
     }
 
     let mut isp = PreviewIspEngine::auto();
-    println!("=== OplusCam Commercial RAW Corpus Evaluator ({}) ===", isp.backend_label());
+    println!(
+        "=== OplusCam Commercial RAW Corpus Evaluator ({}) ===",
+        isp.backend_label()
+    );
     for scene in scenes {
         let name = scene
             .file_name()
@@ -1375,10 +1381,8 @@ pub fn run_eval_corpus(
                 "digital_gain" => digital_gain = v.trim().parse().unwrap_or(1.0),
                 "shown_ct" => shown_ct = v.trim().parse().unwrap_or(5200.0),
                 "wb" => {
-                    let parts: Vec<f32> = v
-                        .split(',')
-                        .filter_map(|x| x.trim().parse().ok())
-                        .collect();
+                    let parts: Vec<f32> =
+                        v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
                     if parts.len() == 3 {
                         wb = AwbGains {
                             r: parts[0],
@@ -1424,7 +1428,8 @@ pub fn run_eval_corpus(
         let lsc = cal.shading_at(shown_ct, digital_gain);
         let ccm = cam_core::apply_color_look(
             cal.ccm_at(shown_ct),
-            cal.tuning.effective_saturation(false, frames[0].analogue_gain * digital_gain),
+            cal.tuning
+                .effective_saturation(false, frames[0].analogue_gain * digital_gain),
             cal.tuning.hue_shift_deg,
         );
         let (out_w, out_h) = compute_still_output_dims(
