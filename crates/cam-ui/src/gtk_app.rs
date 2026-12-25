@@ -2160,7 +2160,7 @@ pub fn run_verify_preview(profile: DeviceProfile) -> Result<(), String> {
             let mut max_rgb: u8 = 0;
             let mut min_alpha: u8 = 255;
             let mut non_black: usize = 0;
-            for px in downloaded.chunks_exact(4) {
+            for px in downloaded.as_chunks::<4>().0 {
                 let m = px[0].max(px[1]).max(px[2]);
                 sum_rgb += px[0] as u64 + px[1] as u64 + px[2] as u64;
                 if m > max_rgb {
