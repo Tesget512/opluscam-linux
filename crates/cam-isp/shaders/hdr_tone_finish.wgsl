@@ -114,6 +114,14 @@ fn sqrt_ycocg_to_rgb(yc: vec3<f32>) -> vec3<f32> {
     return s * s;
 }
 
+fn far_chroma_tap(ix: i32, iy: i32, c_y: f32, inv_sig_c2: f32) -> vec3<f32> {
+    let nb = read_hdr_pixel(ix, iy).rgb;
+    let n_yc = rgb_to_sqrt_ycocg(nb);
+    let dy = n_yc.x - c_y;
+    let wc = 0.45 * exp(-(dy * dy) * inv_sig_c2);
+    return vec3<f32>(n_yc.y * wc, n_yc.z * wc, wc);
+}
+
 // 9-tap Anscombe-domain YCoCg joint bilateral chroma + confidence-adaptive luma denoise.
 fn denoise_hdr_bilateral(ix: i32, iy: i32) -> vec3<f32> {
     let center4 = read_hdr_pixel(ix, iy);
@@ -133,6 +141,7 @@ fn denoise_hdr_bilateral(ix: i32, iy: i32) -> vec3<f32> {
     let ghost_boost = select(0.55, 1.15, conf < 1.8);
     let sig_y = max(0.010 + 0.024 * luma_nr * iso_scale * ghost_boost, 0.008);
     let inv_sig_y2 = 0.5 / (sig_y * sig_y);
+    let do_luma = luma_nr > 0.05 && (iso_gain > 1.8 || conf < 2.2);
 
     var sum_y = c_yc.x;
     var w_y = 1.0;
@@ -140,44 +149,40 @@ fn denoise_hdr_bilateral(ix: i32, iy: i32) -> vec3<f32> {
     var sum_cg = c_yc.z;
     var w_c = 1.0;
 
-    let offsets = array<vec2<i32>, 8>(
-        vec2<i32>(-1, 0), vec2<i32>(1, 0), vec2<i32>(0, -1), vec2<i32>(0, 1),
-        vec2<i32>(-1, -1), vec2<i32>(1, -1), vec2<i32>(-1, 1), vec2<i32>(1, 1)
-    );
-    let sp_w = array<f32, 8>(0.85, 0.85, 0.85, 0.85, 0.60, 0.60, 0.60, 0.60);
+    for (var oy: i32 = -1; oy <= 1; oy = oy + 1) {
+        for (var ox: i32 = -1; ox <= 1; ox = ox + 1) {
+            if (ox == 0 && oy == 0) {
+                continue;
+            }
+            let sp = select(0.85, 0.60, ox != 0 && oy != 0);
+            let nb = read_hdr_pixel(ix + ox, iy + oy).rgb;
+            let n_yc = rgb_to_sqrt_ycocg(nb);
+            let dy = n_yc.x - c_yc.x;
+            let dy2 = dy * dy;
 
-    for (var k = 0u; k < 8u; k = k + 1u) {
-        let nb = read_hdr_pixel(ix + offsets[k].x, iy + offsets[k].y).rgb;
-        let n_yc = rgb_to_sqrt_ycocg(nb);
-        let dy = n_yc.x - c_yc.x;
-        let dy2 = dy * dy;
+            let wc = sp * exp(-dy2 * inv_sig_c2);
+            sum_co = sum_co + n_yc.y * wc;
+            sum_cg = sum_cg + n_yc.z * wc;
+            w_c = w_c + wc;
 
-        let wc = sp_w[k] * exp(-dy2 * inv_sig_c2);
-        sum_co = sum_co + n_yc.y * wc;
-        sum_cg = sum_cg + n_yc.z * wc;
-        w_c = w_c + wc;
-
-        if (luma_nr > 0.05 && (iso_gain > 1.8 || conf < 2.2)) {
-            let wy = sp_w[k] * 0.45 * exp(-dy2 * inv_sig_y2);
-            sum_y = sum_y + n_yc.x * wy;
-            w_y = w_y + wy;
+            if (do_luma) {
+                let wy = sp * 0.45 * exp(-dy2 * inv_sig_y2);
+                sum_y = sum_y + n_yc.x * wy;
+                w_y = w_y + wy;
+            }
         }
     }
 
     // Extra 4-tap radius-2 chroma smoothing for smooth bokeh/shadow walls.
     if (chroma_nr > 0.15) {
-        let far_off = array<vec2<i32>, 4>(
-            vec2<i32>(-2, 0), vec2<i32>(2, 0), vec2<i32>(0, -2), vec2<i32>(0, 2)
-        );
-        for (var k = 0u; k < 4u; k = k + 1u) {
-            let nb = read_hdr_pixel(ix + far_off[k].x, iy + far_off[k].y).rgb;
-            let n_yc = rgb_to_sqrt_ycocg(nb);
-            let dy = n_yc.x - c_yc.x;
-            let wc = 0.45 * exp(-(dy * dy) * inv_sig_c2);
-            sum_co = sum_co + n_yc.y * wc;
-            sum_cg = sum_cg + n_yc.z * wc;
-            w_c = w_c + wc;
-        }
+        let f0 = far_chroma_tap(ix - 2, iy, c_yc.x, inv_sig_c2);
+        let f1 = far_chroma_tap(ix + 2, iy, c_yc.x, inv_sig_c2);
+        let f2 = far_chroma_tap(ix, iy - 2, c_yc.x, inv_sig_c2);
+        let f3 = far_chroma_tap(ix, iy + 2, c_yc.x, inv_sig_c2);
+        let fsum = f0 + f1 + f2 + f3;
+        sum_co = sum_co + fsum.x;
+        sum_cg = sum_cg + fsum.y;
+        w_c = w_c + fsum.z;
     }
 
     return sqrt_ycocg_to_rgb(vec3<f32>(sum_y / w_y, sum_co / w_c, sum_cg / w_c));
