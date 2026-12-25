@@ -158,32 +158,32 @@ pub fn probe_vulkan_isp() -> Result<VulkanIspCapabilities, IspError> {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct PreviewUniformsGpu {
-    src_width: u32,
-    src_height: u32,
-    src_stride: u32,
-    bayer_order: u32,
-    dst_width: u32,
-    dst_height: u32,
-    rotation_cw: u32,
-    mirror_x: u32,
-    undistort_mode: u32,
-    flags: u32,
-    color_filter: u32,
-    _pad0: u32,
-    black_level: f32,
-    inv_white_span: f32,
-    digital_zoom: f32,
-    lsc_attenuation: f32,
-    dist_fx_fy_cx_cy: [f32; 4],
-    dist_cal_frect_k1: [f32; 4],
-    dist_k2_af_roi: [f32; 4], // [k2, af_u, af_v, digital_gain]
-    wb_gains: [f32; 4],       // [wb_r, wb_g, wb_b, sharpen_strength]
-    ccm_row0: [f32; 4],       // [m00, m01, m02, eis_u]
-    ccm_row1: [f32; 4],       // [m10, m11, m12, eis_v]
-    ccm_row2: [f32; 4],       // [m20, m21, m22, white_level]
-    nv12_layout: [u32; 4],    // [stride_words, y_rows, preview_stride_words, 0]
-    tuning_params: [f32; 4],  // [hdr_preview_strength, luma_nr, chroma_nr, 0.0]
+pub(crate) struct PreviewUniformsGpu {
+    pub(crate) src_width: u32,
+    pub(crate) src_height: u32,
+    pub(crate) src_stride: u32,
+    pub(crate) bayer_order: u32,
+    pub(crate) dst_width: u32,
+    pub(crate) dst_height: u32,
+    pub(crate) rotation_cw: u32,
+    pub(crate) mirror_x: u32,
+    pub(crate) undistort_mode: u32,
+    pub(crate) flags: u32,
+    pub(crate) color_filter: u32,
+    pub(crate) _pad0: u32,
+    pub(crate) black_level: f32,
+    pub(crate) inv_white_span: f32,
+    pub(crate) digital_zoom: f32,
+    pub(crate) lsc_attenuation: f32,
+    pub(crate) dist_fx_fy_cx_cy: [f32; 4],
+    pub(crate) dist_cal_frect_k1: [f32; 4],
+    pub(crate) dist_k2_af_roi: [f32; 4], // [k2, af_u, af_v, digital_gain]
+    pub(crate) wb_gains: [f32; 4],       // [wb_r, wb_g, wb_b, sharpen_strength]
+    pub(crate) ccm_row0: [f32; 4],       // [m00, m01, m02, eis_u]
+    pub(crate) ccm_row1: [f32; 4],       // [m10, m11, m12, eis_v]
+    pub(crate) ccm_row2: [f32; 4],       // [m20, m21, m22, white_level]
+    pub(crate) nv12_layout: [u32; 4],    // [stride_words, y_rows, preview_stride_words, 0]
+    pub(crate) tuning_params: [f32; 4],  // [hdr_preview_strength, luma_nr, chroma_nr, 0.0]
 }
 
 #[repr(C)]
@@ -222,15 +222,15 @@ const _: () = assert!(std::mem::size_of::<PreviewUniformsGpu>() == 208);
 const _: () = assert!(std::mem::size_of::<Nv12TapUniformsGpu>() == 48);
 const _: () = assert!(std::mem::size_of::<PreviewStatsGpu>() == (256 + 768 + 8) * 4);
 
-struct MappedGpuBuffer {
-    buffer: vk::Buffer,
-    memory: vk::DeviceMemory,
-    size: u64,
-    ptr: *mut u8,
+pub(crate) struct MappedGpuBuffer {
+    pub(crate) buffer: vk::Buffer,
+    pub(crate) memory: vk::DeviceMemory,
+    pub(crate) size: u64,
+    pub(crate) ptr: *mut u8,
 }
 
 impl MappedGpuBuffer {
-    fn create(
+    pub(crate) fn create(
         device: &ash::Device,
         mem_props: &vk::PhysicalDeviceMemoryProperties,
         size: u64,
@@ -294,7 +294,7 @@ impl MappedGpuBuffer {
         })
     }
 
-    fn destroy(&self, device: &ash::Device) {
+    pub(crate) fn destroy(&self, device: &ash::Device) {
         unsafe {
             device.unmap_memory(self.memory);
             device.destroy_buffer(self.buffer, None);
@@ -407,6 +407,7 @@ pub struct VulkanPreviewIsp {
     video_preview_pipeline: vk::Pipeline,
     nv12_pipeline: vk::Pipeline,
     still_pipeline: vk::Pipeline,
+    burst_engine: Option<crate::burst_gpu::GpuBurstHdrEngine>,
     tap_desc_set_layout: vk::DescriptorSetLayout,
     tap_pipeline_layout: vk::PipelineLayout,
     tap_pipeline: vk::Pipeline,
@@ -444,7 +445,12 @@ pub struct VulkanPreviewIsp {
 
 unsafe impl Send for VulkanPreviewIsp {}
 
-fn build_uniforms(raw: &RawFrame, cfg: &IspConfig, dst_w: u32, dst_h: u32) -> PreviewUniformsGpu {
+pub(crate) fn build_uniforms(
+    raw: &RawFrame,
+    cfg: &IspConfig,
+    dst_w: u32,
+    dst_h: u32,
+) -> PreviewUniformsGpu {
     let bayer_order = match raw.bayer {
         BayerOrder::Rggb => 0u32,
         BayerOrder::Grbg => 1u32,
@@ -541,7 +547,7 @@ fn build_uniforms(raw: &RawFrame, cfg: &IspConfig, dst_w: u32, dst_h: u32) -> Pr
 /// `nv12_to_preview_rgba`: swaps X/Y workgroups when `rotation_cw == 90 || 270`
 /// so `lid.x` sweeps horizontally along landscape sensor/NV12 scanlines.
 #[inline]
-fn preview_dispatch_groups(dst_w: u32, dst_h: u32, rotation_cw: u32) -> (u32, u32) {
+pub(crate) fn preview_dispatch_groups(dst_w: u32, dst_h: u32, rotation_cw: u32) -> (u32, u32) {
     let rot = rotation_cw % 360;
     if rot == 90 || rot == 270 {
         (dst_h.div_ceil(16), dst_w.div_ceil(16))
@@ -1043,6 +1049,7 @@ impl VulkanPreviewIsp {
             video_preview_pipeline,
             nv12_pipeline,
             still_pipeline,
+            burst_engine: None,
             tap_desc_set_layout,
             tap_pipeline_layout,
             tap_pipeline,
@@ -2300,6 +2307,53 @@ impl VulkanPreviewIsp {
         Ok(rgba8)
     }
 
+    /// Executes the full multi-frame GPU HDR+ & Exposure Fusion compute pipeline
+    /// (`burst_pyramid` -> `burst_align` -> `burst_merge` -> `hdr_demosaic_rgb`
+    /// -> `hdr_tone_finish`) on Adreno 730 for 2..=6 aligned ZSL / bracketed RAW10 frames.
+    pub fn process_burst_hdr_rgba8(
+        &mut self,
+        frames: &[RawFrame],
+        ref_index: usize,
+        cfg: &IspConfig,
+        dst_w: u32,
+        dst_h: u32,
+        hdr_strength: f32,
+    ) -> Result<Vec<u8>, IspError> {
+        if frames.len() <= 1 {
+            return if let Some(first) = frames.first() {
+                self.process_still_rgba8(first, cfg, dst_w, dst_h)
+            } else {
+                Err(IspError::VulkanUnavailable("empty burst frame list".into()))
+            };
+        }
+        if self.burst_engine.is_none() {
+            self.burst_engine = Some(crate::burst_gpu::GpuBurstHdrEngine::new(
+                &self.device,
+                &self.mem_props,
+            )?);
+        }
+        self.upload_lsc(cfg);
+        let engine = self
+            .burst_engine
+            .as_ref()
+            .expect("burst_engine initialized above");
+        engine.execute_burst(
+            &self.device,
+            self.queue,
+            &self.mem_props,
+            self.command_buffer,
+            self.fence,
+            self.lsc_buf.buffer,
+            self.photo_tone_buf.buffer,
+            frames,
+            ref_index,
+            cfg,
+            dst_w,
+            dst_h,
+            hdr_strength,
+        )
+    }
+
     /// Executes the single-pass GPU-ISP compute pipeline at explicit `(dst_w, dst_h)`.
     pub fn process_preview_exact(
         &mut self,
@@ -3395,6 +3449,9 @@ impl Drop for VulkanPreviewIsp {
         }
         unsafe {
             let _ = self.device.device_wait_idle();
+            if let Some(burst) = self.burst_engine.take() {
+                burst.destroy(&self.device);
+            }
             self.uniform_buf.destroy(&self.device);
             self.nv12_uniform_buf.destroy(&self.device);
             self.tap_uniform_buf.destroy(&self.device);

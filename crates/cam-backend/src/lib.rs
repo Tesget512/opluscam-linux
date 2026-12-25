@@ -12,6 +12,7 @@ pub mod libcamera;
 #[cfg(target_os = "linux")]
 pub mod linux_camss;
 pub mod mock;
+pub mod ois_qrtr;
 pub mod v4l2_mc;
 
 use cam_core::{CameraProfile, CameraRole, FlashMode, RawFrame, StreamIntent};
@@ -129,6 +130,7 @@ pub use gyro_eis::{
 };
 pub use libcamera::{LibcameraBackend, LibcameraStreamPolicy};
 pub use mock::{MockReplayBackend, MockSceneConfig};
+pub use ois_qrtr::{OisTelemetry, QrtrOisController};
 pub use v4l2_mc::{
     MediaGraph, MediaLink, MediaPad, MediaRoutePlan, V4l2McBackend, V4l2PipelinePlan,
 };

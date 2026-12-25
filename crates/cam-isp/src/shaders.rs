@@ -10,6 +10,11 @@ pub const PREVIEW_VIDEO_FAST_WGSL: &str = include_str!("../shaders/preview_video
 pub const PREVIEW_NV12_WGSL: &str = include_str!("../shaders/preview_nv12.wgsl");
 pub const NV12_TO_PREVIEW_RGBA_WGSL: &str = include_str!("../shaders/nv12_to_preview_rgba.wgsl");
 pub const STILL_PHOTO_WGSL: &str = include_str!("../shaders/still_photo.wgsl");
+pub const BURST_PYRAMID_WGSL: &str = include_str!("../shaders/burst_pyramid.wgsl");
+pub const BURST_ALIGN_WGSL: &str = include_str!("../shaders/burst_align.wgsl");
+pub const BURST_MERGE_WGSL: &str = include_str!("../shaders/burst_merge.wgsl");
+pub const HDR_DEMOSAIC_RGB_WGSL: &str = include_str!("../shaders/hdr_demosaic_rgb.wgsl");
+pub const HDR_TONE_FINISH_WGSL: &str = include_str!("../shaders/hdr_tone_finish.wgsl");
 
 /// Compiles a WGSL compute shader into validated SPIR-V 1.3 words for Vulkan 1.1+.
 pub fn compile_wgsl_to_spirv(source: &str) -> Result<Vec<u32>, IspError> {
@@ -43,6 +48,16 @@ mod tests {
             .expect("nv12_to_preview_rgba WGSL must compile");
         let spv_still =
             compile_wgsl_to_spirv(STILL_PHOTO_WGSL).expect("still_photo WGSL must compile");
+        let spv_bpyr =
+            compile_wgsl_to_spirv(BURST_PYRAMID_WGSL).expect("burst_pyramid WGSL must compile");
+        let spv_balign =
+            compile_wgsl_to_spirv(BURST_ALIGN_WGSL).expect("burst_align WGSL must compile");
+        let spv_bmerge =
+            compile_wgsl_to_spirv(BURST_MERGE_WGSL).expect("burst_merge WGSL must compile");
+        let spv_hdm = compile_wgsl_to_spirv(HDR_DEMOSAIC_RGB_WGSL)
+            .expect("hdr_demosaic_rgb WGSL must compile");
+        let spv_htone = compile_wgsl_to_spirv(HDR_TONE_FINISH_WGSL)
+            .expect("hdr_tone_finish WGSL must compile");
         assert_eq!(spv1[0], 0x0723_0203); // SPIR-V magic
         assert_eq!(spv2[0], 0x0723_0203);
         assert_eq!(spv_fast[0], 0x0723_0203);
@@ -50,6 +65,11 @@ mod tests {
         assert_eq!(spv_nv12[0], 0x0723_0203);
         assert_eq!(spv_tap[0], 0x0723_0203);
         assert_eq!(spv_still[0], 0x0723_0203);
+        assert_eq!(spv_bpyr[0], 0x0723_0203);
+        assert_eq!(spv_balign[0], 0x0723_0203);
+        assert_eq!(spv_bmerge[0], 0x0723_0203);
+        assert_eq!(spv_hdm[0], 0x0723_0203);
+        assert_eq!(spv_htone[0], 0x0723_0203);
         assert!(spv1.len() > 64);
         assert!(spv2.len() > 64);
         assert!(spv_fast.len() > 64);
@@ -57,5 +77,10 @@ mod tests {
         assert!(spv_nv12.len() > 64);
         assert!(spv_tap.len() > 64);
         assert!(spv_still.len() > 64);
+        assert!(spv_bpyr.len() > 64);
+        assert!(spv_balign.len() > 64);
+        assert!(spv_bmerge.len() > 64);
+        assert!(spv_hdm.len() > 64);
+        assert!(spv_htone.len() > 64);
     }
 }

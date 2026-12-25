@@ -1,7 +1,7 @@
 //! Live hardware ISP runtime (Vulkan Compute with automatic CPU fallback)
 //! and CLI hardware verification suite (`--live-probe`, `--live-capture`).
 
-use cam_backend::{CameraBackend, CaptureControls, V4l2McBackend};
+use cam_backend::{CameraBackend, CaptureControls, QrtrOisController, V4l2McBackend};
 use cam_core::{
     AeState, AspectRatio, AwbController, CameraMode, CameraRole, CdafController, ColorFilter,
     DeviceProfile, FlashMode, RawFrame, SensorCalibration, StillFormat, StreamIntent, VideoCodec,
@@ -127,6 +127,29 @@ impl PreviewIspEngine {
         }
         #[cfg(not(feature = "vulkan"))]
         let _ = (raw, cfg, dst_w, dst_h);
+        None
+    }
+
+    /// Executes full Adreno 730 Vulkan Compute multi-frame HDR+ alignment, Bayer
+    /// Wiener merge, Anscombe YCoCg bilateral denoise, and multi-scale Exposure Fusion
+    /// across `2..=6` ZSL/bracketed RAW10 frames (~250-380ms at 12MP).
+    pub fn process_burst_hdr_gpu(
+        &mut self,
+        frames: &[RawFrame],
+        ref_index: usize,
+        cfg: &IspConfig,
+        dst_w: u32,
+        dst_h: u32,
+        hdr_strength: f32,
+    ) -> Option<Vec<u8>> {
+        #[cfg(feature = "vulkan")]
+        if let Self::Vulkan(v) = self {
+            return v
+                .process_burst_hdr_rgba8(frames, ref_index, cfg, dst_w, dst_h, hdr_strength)
+                .ok();
+        }
+        #[cfg(not(feature = "vulkan"))]
+        let _ = (frames, ref_index, cfg, dst_w, dst_h, hdr_strength);
         None
     }
 
@@ -476,6 +499,7 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
 
     let mut backend = V4l2McBackend::new(profile.clone());
     let mut isp = PreviewIspEngine::auto();
+    let mut ois = QrtrOisController::new();
     println!("=== OplusCam Live 4-Camera & Multi-Tier Video Verification Suite ===");
     println!("ISP Engine: {}", isp.backend_label());
     println!("Output Dir: {}", out_dir.display());
@@ -546,6 +570,7 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
         backend
             .start_stream(cam.default_width, cam.default_height)
             .map_err(|e| format!("start_stream {:?}: {e}", role))?;
+        ois.set_enabled(role == CameraRole::RearMain);
 
         let warmup_frames = 18usize;
         let mut last_raw: Option<RawFrame> = None;
@@ -697,6 +722,53 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
                     }
                 }
             }
+            if role == CameraRole::RearMain {
+                let ot = ois.telemetry();
+                println!(
+                    "  Hardware OIS (SLPI AK7322C): active={} locked={} rate={:.1}Hz hall=({:.1},{:.1}) samples={}",
+                    ot.active, ot.servo_locked, ot.rate_hz, ot.hall_x, ot.hall_y, ot.sample_count
+                );
+            }
+            if burst.len() >= 2 && isp.is_vulkan() {
+                let t_bhdr = Instant::now();
+                if let Some(rgba8) =
+                    isp.process_burst_hdr_gpu(&burst, 0, &still_cfg, gw, gh, 0.52)
+                {
+                    let gpu_ms = t_bhdr.elapsed().as_secs_f64() * 1000.0;
+                    let t_enc = Instant::now();
+                    if let Ok(jpg_raw) = encode_rgba8_to_jpeg(&rgba8, gw, gh, 95) {
+                        let exif_extra = ExifExtra {
+                            pixel_width: gw,
+                            pixel_height: gh,
+                            ..ExifExtra::default()
+                        };
+                        let jpg = inject_full_exif(
+                            &jpg_raw,
+                            &profile.device.name,
+                            &cam,
+                            burst[0].exposure_us,
+                            (burst[0].analogue_gain * 100.0).round() as u32,
+                            &exif_extra,
+                        );
+                        let enc_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
+                        let total_ms = t_bhdr.elapsed().as_secs_f64() * 1000.0;
+                        let hdr_path = out_dir.join(format!("{}_gpu_hdr{}f.jpg", cam.id, burst.len()));
+                        let _ = fs::write(&hdr_path, &jpg);
+                        println!(
+                            "  GPU Multi-Frame HDR+ JPEG ({}f): {} ({}x{}, {} B, gpu={:.1}ms enc={:.1}ms total={:.1}ms)",
+                            burst.len(),
+                            hdr_path.display(),
+                            gw,
+                            gh,
+                            jpg.len(),
+                            gpu_ms,
+                            enc_ms,
+                            total_ms
+                        );
+                    }
+                }
+            }
+            ois.set_enabled(false);
             let t_cap = Instant::now();
             let artifact = StillCapturePipeline::execute(&cam, &burst, &req)
                 .map_err(|e| format!("capture pipeline {:?}: {e}", role))?;

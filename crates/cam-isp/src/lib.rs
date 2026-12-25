@@ -4,6 +4,8 @@
 pub mod cpu;
 pub mod shaders;
 #[cfg(feature = "vulkan")]
+pub mod burst_gpu;
+#[cfg(feature = "vulkan")]
 pub mod vulkan;
 
 use cam_core::{AwbGains, ColorFilter, DistortionModel, FrameStats, Lut3d, RawFrame, LSC_NODES};

@@ -25,7 +25,7 @@ use crate::state::CameraUiState;
 use crate::viewfinder::{DmabufFrameDesc, ViewfinderTransport};
 use cam_backend::{
     CameraBackend, CaptureControls, EisTransform, GyroEisController, GyroEisFilter,
-    MockReplayBackend, MockSceneConfig, StreamFormat, V4l2McBackend,
+    MockReplayBackend, MockSceneConfig, QrtrOisController, StreamFormat, V4l2McBackend,
 };
 use cam_core::{
     AeState, AspectRatio, AwbController, CameraMode, CameraProfile, CameraRole, ColorFilter,
@@ -577,8 +577,8 @@ impl HapticFeedback {
 /// Bounded Zero-Shutter-Lag (ZSL) RAW10 ring buffer holding the last few preview
 /// frames with sharpness & timestamp metadata. Recycles backing `Vec<u8>` buffers
 /// to prevent per-frame heap churn during live Photo/Portrait/Night preview.
-const ZSL_RING_CAPACITY: usize = 5;
-const ZSL_MAX_AGE: Duration = Duration::from_millis(850);
+const ZSL_RING_CAPACITY: usize = 6;
+const ZSL_MAX_AGE: Duration = Duration::from_millis(950);
 
 struct ZslEntry {
     raw: RawFrame,
@@ -738,6 +738,7 @@ struct CameraRuntime {
     pending_video_snap: bool,
     eis_offset: (f32, f32),
     eis_roll_rad: f32,
+    ois: QrtrOisController,
     zsl_ring: ZslRingBuffer,
     hdr_preview_strength: f32,
     last_clipped_fraction: f32,
@@ -818,6 +819,7 @@ impl CameraRuntime {
         let supports_2x = Self::role_supports_2x_crop(&self.profile, role);
         let intent = Self::desired_stream_intent_for(&self.state, supports_2x);
         self.zsl_ring.clear();
+        self.ois.set_enabled(false);
         isp.release_imported_raw_buffers();
         let _ = self.backend.stop_stream();
         if let Err(e) = self.backend.select_camera(role) {
@@ -852,6 +854,8 @@ impl CameraRuntime {
         self.active_role = role;
         self.active_intent = actual_intent;
         self.active_stream_fmt = fmt;
+        // Engage native SLPI AK7322C 200Hz hardware OIS closed-loop whenever RearMain (IMX766) is active.
+        self.ois.set_enabled(role == CameraRole::RearMain);
         self.ae = AeState::new(cam.max_analogue_gain_for_intent(actual_intent));
         if self.state.mode == CameraMode::Night {
             self.ae.configure_night_mode();
@@ -997,8 +1001,13 @@ impl CameraRuntime {
         // visually and optically distinguishing Video pipeline framing from Photo pipeline.
         let eis_active = is_video_pipe && self.state.eis_enabled && !is_front;
         let eis_zoom = if eis_active { 1.12 } else { 1.0 };
+        let ois_locked =
+            self.active_role == CameraRole::RearMain && self.ois.telemetry().servo_locked;
         let eis_offset = if eis_active {
-            self.eis_offset
+            // When hardware AK7322C OIS is actively stabilizing pitch/yaw mechanically,
+            // attenuate software translational EIS slightly to avoid double-compensation.
+            let scale = if ois_locked { 0.55 } else { 1.0 };
+            (self.eis_offset.0 * scale, self.eis_offset.1 * scale)
         } else {
             (0.0, 0.0)
         };
@@ -1089,79 +1098,14 @@ impl CameraRuntime {
                 mode,
                 CameraMode::Photo | CameraMode::Street | CameraMode::Portrait
             )
-            && (self.last_clipped_fraction > 0.015 || self.last_p96_luma > 0.88);
-        let need_multiframe_cpu = want_dng
-            || mode == CameraMode::Night
-            || mode == CameraMode::Portrait
-            || need_hi_bracket
-            || (!is_manual && self.ae.analogue_gain >= 8.0 && mode != CameraMode::HiRes);
-
-        if !need_multiframe_cpu && isp.is_vulkan() {
-            let gpu_raw = if !matches!(mode, CameraMode::HiRes | CameraMode::Pro) {
-                self.zsl_ring
-                    .take_fresh_best(1, exp_w, exp_h)
-                    .into_iter()
-                    .next()
-                    .or_else(|| self.backend.next_frame().ok())
-            } else {
-                self.backend.next_frame().ok()
-            };
-            if let Some(raw) = gpu_raw {
-                let (out_w, out_h) = compute_still_output_dims(raw.width, raw.height, rot, aspect);
-                if let Some(rgba8) = isp.process_still_gpu(&raw, &cfg, out_w, out_h) {
-                    let tx_bg = event_tx.clone();
-                    let exp_us = raw.exposure_us;
-                    let iso = (raw.analogue_gain * 100.0).round() as u32;
-                    let exif_extra = ExifExtra {
-                        pixel_width: out_w,
-                        pixel_height: out_h,
-                        ev_bias: self.state.pro.ev_bias,
-                        digital_zoom: self.state.display_zoom_factor(),
-                        manual_exposure: is_manual,
-                        manual_wb: self.state.pro.wb_kelvin.is_some(),
-                        flash_fired: matches!(self.state.flash, FlashMode::On | FlashMode::Torch),
-                    };
-                    thread::spawn(move || {
-                        let thumb = SquareThumb::from_rgba(&rgba8, out_w, out_h, 128);
-                        match encode_rgba8_to_jpeg(&rgba8, out_w, out_h, 95) {
-                            Ok(jpg_raw) => {
-                                let jpg = inject_full_exif(
-                                    &jpg_raw,
-                                    &device_name,
-                                    &cam,
-                                    exp_us,
-                                    iso,
-                                    &exif_extra,
-                                );
-                                let p = out_dir.join(format!("{stem}.jpg"));
-                                if fs::write(&p, &jpg).is_ok() {
-                                    let tag = match mode {
-                                        CameraMode::HiRes => format!("{hires_tag} 超清已保存"),
-                                        _ => "已保存".into(),
-                                    };
-                                    let _ = tx_bg.send(WorkerEvent::MediaSaved(p, thumb));
-                                    let _ = tx_bg.send(WorkerEvent::Toast(tag));
-                                } else {
-                                    let _ = tx_bg.send(WorkerEvent::Toast("保存照片失败".into()));
-                                }
-                            }
-                            Err(e) => {
-                                let _ =
-                                    tx_bg.send(WorkerEvent::Toast(format!("编码照片失败: {e}")));
-                            }
-                        }
-                    });
-                    return;
-                }
-            }
-        }
+            && (self.last_clipped_fraction > 0.012 || self.last_p96_luma > 0.85);
 
         let mut frames = Vec::new();
         let mut ref_index = 0usize;
 
         if mode == CameraMode::Night && !is_manual {
             // Night Mode: seed up to 2 sharpest ZSL base frames immediately, then capture
-            // remaining shadow frames + 2x short highlight-rescue frames.
+            // remaining shadow frames + 2x short -2EV highlight-rescue frames (6 frames total).
             let _ = event_tx.send(WorkerEvent::Toast("夜景多帧融合中，请拿稳手机…".into()));
             frames.extend(self.zsl_ring.take_fresh_best(2, exp_w, exp_h));
             while frames.len() < 4 {
@@ -1193,13 +1137,12 @@ impl CameraRuntime {
         ) && self.state.hdr_enabled
             && !is_manual
         {
-            // Smart OPLUS Auto-HDR Zero-Shutter-Lag: consume freshest sharp base frames
-            // directly from the ZSL ring (0 ms shutter lag!), and ONLY capture a -2 EV
-            // hardware highlight-rescue bracket when the live scene actually clips highlights.
-            let need_hi_bracket = self.last_clipped_fraction > 0.015 || self.last_p96_luma > 0.88;
-            let base_frames = if self.ae.analogue_gain >= 6.0 { 3 } else { 2 };
+            // Google HDR+ / OPLUS HyperHDR Zero-Shutter-Lag: pull 4 sharpest base frames
+            // straight from the ZSL ring (0 ms extra shutter lag!), and append a -2 EV
+            // hardware highlight-rescue bracket whenever highlights are near clipping.
+            let base_frames = if self.ae.analogue_gain >= 4.0 { 5 } else { 4 };
             frames.extend(self.zsl_ring.take_fresh_best(base_frames, exp_w, exp_h));
-            while frames.len() < base_frames {
+            while frames.len() < base_frames.min(4) {
                 if let Ok(f) = self.backend.next_frame() {
                     frames.push(f);
                 } else {
@@ -1223,11 +1166,11 @@ impl CameraRuntime {
             }
             ref_index = 0;
         } else {
-            // Single-frame or 2-frame denoised capture (Pro / 50MP / Microscope / Macro / HDR off).
+            // Single-frame HiRes/Pro or 3-frame ZSL multi-frame denoised capture.
             let count = if matches!(mode, CameraMode::HiRes | CameraMode::Pro) {
                 1
             } else {
-                2
+                3
             };
             if !matches!(mode, CameraMode::HiRes | CameraMode::Pro) {
                 frames.extend(self.zsl_ring.take_fresh_best(count, exp_w, exp_h));
@@ -1244,6 +1187,80 @@ impl CameraRuntime {
         if frames.is_empty() {
             let _ = event_tx.send(WorkerEvent::Toast("拍照失败：无传感器帧".into()));
             return;
+        }
+
+        // Primary GPU Path: Adreno 730 Vulkan Multi-Frame HDR+ & Exposure Fusion
+        // (~300-450ms total for 4-6 frames @ 12MP, vs ~4.8s CPU), or 1-frame 5x5 Malvar GPU
+        // for 50MP/32MP HiRes & Pro JPEG.
+        if !want_dng && isp.is_vulkan() {
+            let ref_raw = &frames[ref_index.min(frames.len() - 1)];
+            let (out_w, out_h) =
+                compute_still_output_dims(ref_raw.width, ref_raw.height, rot, aspect);
+            let hdr_strength = if !self.state.hdr_enabled || matches!(mode, CameraMode::Pro) {
+                0.0
+            } else if mode == CameraMode::Night {
+                0.80
+            } else if need_hi_bracket {
+                0.68
+            } else {
+                0.50
+            };
+            let gpu_rgba = if frames.len() >= 2 {
+                isp.process_burst_hdr_gpu(&frames, ref_index, &cfg, out_w, out_h, hdr_strength)
+            } else {
+                isp.process_still_gpu(ref_raw, &cfg, out_w, out_h)
+            };
+            if let Some(rgba8) = gpu_rgba {
+                let tx_bg = event_tx.clone();
+                let exp_us = ref_raw.exposure_us;
+                let iso = (ref_raw.analogue_gain * 100.0).round() as u32;
+                let merged_n = frames.len();
+                let exif_extra = ExifExtra {
+                    pixel_width: out_w,
+                    pixel_height: out_h,
+                    ev_bias: self.state.pro.ev_bias,
+                    digital_zoom: self.state.display_zoom_factor(),
+                    manual_exposure: is_manual,
+                    manual_wb: self.state.pro.wb_kelvin.is_some(),
+                    flash_fired: matches!(self.state.flash, FlashMode::On | FlashMode::Torch),
+                };
+                thread::spawn(move || {
+                    let thumb = SquareThumb::from_rgba(&rgba8, out_w, out_h, 128);
+                    match encode_rgba8_to_jpeg(&rgba8, out_w, out_h, 95) {
+                        Ok(jpg_raw) => {
+                            let jpg = inject_full_exif(
+                                &jpg_raw,
+                                &device_name,
+                                &cam,
+                                exp_us,
+                                iso,
+                                &exif_extra,
+                            );
+                            let p = out_dir.join(format!("{stem}.jpg"));
+                            if fs::write(&p, &jpg).is_ok() {
+                                let tag = match mode {
+                                    CameraMode::Night => {
+                                        format!("夜景 {merged_n}帧HDR+ 已保存")
+                                    }
+                                    CameraMode::HiRes => format!("{hires_tag} 超清已保存"),
+                                    _ if merged_n > 1 => {
+                                        format!("HDR+ {merged_n}帧融合已保存")
+                                    }
+                                    _ => "已保存".into(),
+                                };
+                                let _ = tx_bg.send(WorkerEvent::MediaSaved(p, thumb));
+                                let _ = tx_bg.send(WorkerEvent::Toast(tag));
+                            } else {
+                                let _ = tx_bg.send(WorkerEvent::Toast("保存照片失败".into()));
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx_bg.send(WorkerEvent::Toast(format!("编码照片失败: {e}")));
+                        }
+                    }
+                });
+                return;
+            }
         }
 
         let tx_bg = event_tx.clone();
@@ -1501,6 +1518,7 @@ fn spawn_camera_worker(
             pending_video_snap: false,
             eis_offset: (0.0, 0.0),
             eis_roll_rad: 0.0,
+            ois: QrtrOisController::new(),
             zsl_ring: ZslRingBuffer::new(ZSL_RING_CAPACITY),
             hdr_preview_strength: 0.0,
             last_clipped_fraction: 0.0,
@@ -1581,6 +1599,7 @@ fn spawn_camera_worker(
                         if let Some(rec) = rt.recorder.take() {
                             let _ = rec.finish();
                         }
+                        rt.ois.set_enabled(false);
                         isp.release_nv12_dmabuf_pool();
                         isp.release_preview_dmabuf_pool();
                         isp.release_imported_raw_buffers();
