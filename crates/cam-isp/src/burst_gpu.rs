@@ -16,7 +16,7 @@
 
 use crate::shaders::{
     compile_wgsl_to_spirv, BURST_ALIGN_WGSL, BURST_MERGE_WGSL, BURST_PYRAMID_WGSL,
-    HDR_DEMOSAIC_RGB_WGSL, HDR_TONE_FINISH_WGSL,
+    HDR_DEMOSAIC_RGB_WGSL, HDR_DENOISE_WGSL, HDR_TONE_FINISH_WGSL,
 };
 use crate::vulkan::{build_uniforms, preview_dispatch_groups, MappedGpuBuffer, PreviewUniformsGpu};
 use crate::{IspConfig, IspError};
@@ -77,9 +77,27 @@ struct MergeUniformsGpu {
     _pad0: f32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DenoiseUniformsGpu {
+    width: u32,
+    height: u32,
+    step_px: u32,
+    _pad0: u32,
+    eff_gain: f32,
+    luma_nr: f32,
+    chroma_nr: f32,
+    luma_pass_scale: f32,
+    chroma_pass_scale: f32,
+    _pad1: f32,
+    _pad2: f32,
+    _pad3: f32,
+}
+
 const _: () = assert!(std::mem::size_of::<BurstPyrUniformsGpu>() == 48);
 const _: () = assert!(std::mem::size_of::<AlignUniformsGpu>() == 32);
 const _: () = assert!(std::mem::size_of::<MergeUniformsGpu>() == 64);
+const _: () = assert!(std::mem::size_of::<DenoiseUniformsGpu>() == 48);
 
 fn bayer_order_u32(b: BayerOrder) -> u32 {
     match b {
@@ -170,6 +188,7 @@ pub(crate) struct GpuBurstHdrEngine {
     align_pipeline: vk::Pipeline,
     merge_pipeline: vk::Pipeline,
     demosaic_pipeline: vk::Pipeline,
+    denoise_pipeline: vk::Pipeline,
     finish_pipeline: vk::Pipeline,
 
     desc_pool: vk::DescriptorPool,
@@ -200,6 +219,8 @@ impl GpuBurstHdrEngine {
             create_compute_pipeline(device, BURST_MERGE_WGSL, "burst_merge", pl_5)?;
         let demosaic_pipeline =
             create_compute_pipeline(device, HDR_DEMOSAIC_RGB_WGSL, "hdr_demosaic_rgb", pl_4)?;
+        let denoise_pipeline =
+            create_compute_pipeline(device, HDR_DENOISE_WGSL, "hdr_denoise", pl_4)?;
         let finish_pipeline =
             create_compute_pipeline(device, HDR_TONE_FINISH_WGSL, "hdr_tone_finish", pl_6)?;
 
@@ -273,6 +294,7 @@ impl GpuBurstHdrEngine {
             align_pipeline,
             merge_pipeline,
             demosaic_pipeline,
+            denoise_pipeline,
             finish_pipeline,
             desc_pool,
             sets_4,
@@ -292,6 +314,7 @@ impl GpuBurstHdrEngine {
             device.destroy_pipeline(self.align_pipeline, None);
             device.destroy_pipeline(self.merge_pipeline, None);
             device.destroy_pipeline(self.demosaic_pipeline, None);
+            device.destroy_pipeline(self.denoise_pipeline, None);
             device.destroy_pipeline(self.finish_pipeline, None);
             device.destroy_pipeline_layout(self.pl_4, None);
             device.destroy_pipeline_layout(self.pl_5, None);
@@ -598,11 +621,12 @@ impl GpuBurstHdrEngine {
         };
 
         // Transient GPU workspace (destroyed cleanly before returning -> 0 idle VRAM).
-        let mut transient: Vec<MappedGpuBuffer> = Vec::with_capacity(16);
+        let mut transient: Vec<MappedGpuBuffer> = Vec::with_capacity(18);
         let ref_raw_buf = mk_ssbo(raw_bytes)?;
         let alt_raw_buf = mk_ssbo(raw_bytes)?;
         let accum_buf = mk_ssbo((w as u64) * (h as u64) * 8)?; // vec2<f32>
         let hdr_rgb_buf = mk_ssbo((w as u64) * (h as u64) * 8)?; // vec2<u32> (f16x4)
+        let hdr_tmp_buf = mk_ssbo((w as u64) * (h as u64) * 8)?; // vec2<u32> (f16x4 ping-pong)
         let out_rgba_buf = mk_ssbo((dst_w as u64) * (dst_h as u64) * 4)?;
         let shift_a = mk_ssbo(tile_count * 16)?; // vec4<i32>
         let shift_b = mk_ssbo(tile_count * 16)?;
@@ -1105,11 +1129,13 @@ impl GpuBurstHdrEngine {
                 Self::submit_and_wait(device, queue, cb, fence)?;
             }
 
-            // --- Final Submission: 5x5 Malvar HDR Demosaic -> L0..L4 Log-Luma Pyramid -> Bilateral Denoise + Exposure Fusion Finish ---
+            // --- Final Submission: 5x5 Malvar+BPC HDR Demosaic -> 3-Pass À-Trous YCoCg Denoise ->
+            //     L0..L4 Log-Luma Pyramid -> Multi-Scale Exposure Fusion Finish ---
             let mut still_cfg = cfg.clone();
             still_cfg.is_video_pipeline = false;
             still_cfg.skip_stats = true;
             still_cfg.emit_nv12 = false;
+            let eff_gain = (iso_gain * still_cfg.digital_gain.max(1.0)).clamp(1.0, 512.0);
             let demosaic_u = build_uniforms(ref_frame, &still_cfg, dst_w, dst_h);
             let mut finish_u = demosaic_u;
             finish_u.ccm_row0[3] = l2.0 as f32;
@@ -1120,10 +1146,11 @@ impl GpuBurstHdrEngine {
                 hdr_strength.clamp(0.0, 1.0),
                 cfg.luma_nr_strength.clamp(0.0, 1.0),
                 cfg.chroma_nr_strength.clamp(0.0, 1.0),
-                iso_gain,
+                eff_gain,
             ];
 
             let prev_u_sz = std::mem::size_of::<PreviewUniformsGpu>() as u64;
+            let dn_u_sz = std::mem::size_of::<DenoiseUniformsGpu>() as u64;
             self.write_uniform_slot(0, &demosaic_u);
             self.bind_set_4(
                 device,
@@ -1135,7 +1162,40 @@ impl GpuBurstHdrEngine {
                 hdr_rgb_buf.buffer,
             );
 
-            // Reuse ref_l0..ref_l4 to store the HDR log-luminance pyramid for Exposure Fusion!
+            // 3-pass À-Trous edge-preserving Anscombe YCoCg wavelet denoise (step = 1, 2, 4).
+            let dn_passes = [
+                (1u32, 1.00f32, 1.00f32, hdr_rgb_buf.buffer, hdr_tmp_buf.buffer),
+                (2u32, 0.72f32, 1.15f32, hdr_tmp_buf.buffer, hdr_rgb_buf.buffer),
+                (4u32, 0.42f32, 1.30f32, hdr_rgb_buf.buffer, hdr_tmp_buf.buffer),
+            ];
+            for (pi, &(step_px, luma_ps, chroma_ps, src_b, dst_b)) in dn_passes.iter().enumerate() {
+                let dn_u = DenoiseUniformsGpu {
+                    width: w,
+                    height: h,
+                    step_px,
+                    _pad0: 0,
+                    eff_gain,
+                    luma_nr: cfg.luma_nr_strength.clamp(0.0, 1.0),
+                    chroma_nr: cfg.chroma_nr_strength.clamp(0.0, 1.0),
+                    luma_pass_scale: luma_ps,
+                    chroma_pass_scale: chroma_ps,
+                    _pad1: 0.0,
+                    _pad2: 0.0,
+                    _pad3: 0.0,
+                };
+                self.write_uniform_slot(1 + pi, &dn_u);
+                self.bind_set_4(
+                    device,
+                    self.sets_4[1 + pi],
+                    1 + pi,
+                    dn_u_sz,
+                    src_b,
+                    self.dummy_buf.buffer,
+                    dst_b,
+                );
+            }
+
+            // Reuse ref_l0..ref_l4 to store the denoised HDR log-luminance pyramid for Exposure Fusion!
             let lum_pyr_u = [
                 BurstPyrUniformsGpu {
                     mode: 2,
@@ -1209,43 +1269,16 @@ impl GpuBurstHdrEngine {
                 },
             ];
             for (i, u) in lum_pyr_u.iter().enumerate() {
-                self.write_uniform_slot(1 + i, u);
+                self.write_uniform_slot(4 + i, u);
             }
-            self.bind_set_4(
-                device,
-                self.sets_4[1],
-                1,
-                pyr_sz,
-                hdr_rgb_buf.buffer,
-                self.dummy_buf.buffer,
-                ref_l0.buffer,
-            );
-            self.bind_set_4(
-                device,
-                self.sets_4[2],
-                2,
-                pyr_sz,
-                self.dummy_buf.buffer,
-                ref_l0.buffer,
-                ref_l1.buffer,
-            );
-            self.bind_set_4(
-                device,
-                self.sets_4[3],
-                3,
-                pyr_sz,
-                self.dummy_buf.buffer,
-                ref_l1.buffer,
-                ref_l2.buffer,
-            );
             self.bind_set_4(
                 device,
                 self.sets_4[4],
                 4,
                 pyr_sz,
+                hdr_tmp_buf.buffer,
                 self.dummy_buf.buffer,
-                ref_l2.buffer,
-                ref_l3.buffer,
+                ref_l0.buffer,
             );
             self.bind_set_4(
                 device,
@@ -1253,17 +1286,44 @@ impl GpuBurstHdrEngine {
                 5,
                 pyr_sz,
                 self.dummy_buf.buffer,
+                ref_l0.buffer,
+                ref_l1.buffer,
+            );
+            self.bind_set_4(
+                device,
+                self.sets_4[6],
+                6,
+                pyr_sz,
+                self.dummy_buf.buffer,
+                ref_l1.buffer,
+                ref_l2.buffer,
+            );
+            self.bind_set_4(
+                device,
+                self.sets_4[7],
+                7,
+                pyr_sz,
+                self.dummy_buf.buffer,
+                ref_l2.buffer,
+                ref_l3.buffer,
+            );
+            self.bind_set_4(
+                device,
+                self.sets_4[8],
+                8,
+                pyr_sz,
+                self.dummy_buf.buffer,
                 ref_l3.buffer,
                 ref_l4.buffer,
             );
 
-            self.write_uniform_slot(6, &finish_u);
+            self.write_uniform_slot(9, &finish_u);
             self.bind_set_6(
                 device,
                 self.set_6,
-                6,
+                9,
                 prev_u_sz,
-                hdr_rgb_buf.buffer,
+                hdr_tmp_buf.buffer,
                 ref_l2.buffer,
                 ref_l4.buffer,
                 tone_lut_buf,
@@ -1283,7 +1343,7 @@ impl GpuBurstHdrEngine {
                     )
                     .map_err(|e| IspError::VulkanUnavailable(format!("burst fin begin_cb: {e}")))?;
 
-                // 1. 5x5 Malvar HDR Demosaic -> hdr_rgb_buf
+                // 1. 5x5 Malvar + BPC HDR Demosaic -> hdr_rgb_buf
                 device.cmd_bind_pipeline(
                     cb,
                     vk::PipelineBindPoint::COMPUTE,
@@ -1299,7 +1359,22 @@ impl GpuBurstHdrEngine {
                 );
                 device.cmd_dispatch(cb, w.div_ceil(16), h.div_ceil(16), 1);
 
-                // 2. Log-luminance Gaussian pyramid L0..L4 (mid=L2, coarse=L4)
+                // 2. 3-pass À-Trous multi-scale Anscombe YCoCg wavelet denoise -> hdr_tmp_buf
+                device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.denoise_pipeline);
+                for pi in 0..3 {
+                    Self::cmd_compute_barrier(device, cb);
+                    device.cmd_bind_descriptor_sets(
+                        cb,
+                        vk::PipelineBindPoint::COMPUTE,
+                        self.pl_4,
+                        0,
+                        &[self.sets_4[1 + pi]],
+                        &[],
+                    );
+                    device.cmd_dispatch(cb, w.div_ceil(16), h.div_ceil(16), 1);
+                }
+
+                // 3. Log-luminance Gaussian pyramid L0..L4 (mid=L2, coarse=L4)
                 let lum_dims = [l0, l1, l2, l3, l4];
                 device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pyr_pipeline);
                 for (i, &(dw, dh)) in lum_dims.iter().enumerate() {
@@ -1309,13 +1384,13 @@ impl GpuBurstHdrEngine {
                         vk::PipelineBindPoint::COMPUTE,
                         self.pl_4,
                         0,
-                        &[self.sets_4[1 + i]],
+                        &[self.sets_4[4 + i]],
                         &[],
                     );
                     device.cmd_dispatch(cb, dw.div_ceil(16), dh.div_ceil(16), 1);
                 }
 
-                // 3. Joint bilateral denoise + multi-scale Exposure Fusion + CAS + Stock tone + rotate -> RGBA8
+                // 4. Multi-scale Exposure Fusion + gain-adaptive CAS + Stock tone + rotate -> RGBA8
                 Self::cmd_compute_barrier(device, cb);
                 device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.finish_pipeline);
                 device.cmd_bind_descriptor_sets(
@@ -1344,6 +1419,7 @@ impl GpuBurstHdrEngine {
             alt_raw_buf,
             accum_buf,
             hdr_rgb_buf,
+            hdr_tmp_buf,
             out_rgba_buf,
             shift_a,
             shift_b,

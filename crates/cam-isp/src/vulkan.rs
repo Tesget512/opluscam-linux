@@ -507,7 +507,7 @@ pub(crate) fn build_uniforms(
             k2,
             cfg.focus_roi.0.clamp(0.05, 0.95),
             cfg.focus_roi.1.clamp(0.05, 0.95),
-            cfg.digital_gain.clamp(1.0, 8.0),
+            cfg.digital_gain.clamp(1.0, 12.0),
         ],
         wb_gains: [
             cfg.wb_gains.r,
@@ -533,7 +533,7 @@ pub(crate) fn build_uniforms(
             cfg.ccm[2][2],
             raw.white_level as f32,
         ],
-        nv12_layout: [0, 0, 0, 0],
+        nv12_layout: [0, 0, 0, (raw.analogue_gain.max(1.0) * 100.0).round() as u32],
         tuning_params: [
             cfg.hdr_preview_strength.clamp(0.0, 1.0),
             cfg.luma_nr_strength.clamp(0.0, 1.0),

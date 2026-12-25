@@ -97,95 +97,9 @@ fn sample_pyr_coarse(u: f32, v: f32) -> f32 {
     return mix(mix(c00, c10, fx), mix(c01, c11, fx), fy);
 }
 
-fn rgb_to_sqrt_ycocg(rgb: vec3<f32>) -> vec3<f32> {
-    let s = sqrt(max(rgb, vec3<f32>(0.0)));
-    let y = 0.25 * s.r + 0.50 * s.g + 0.25 * s.b;
-    let co = 0.50 * (s.r - s.b);
-    let cg = 0.50 * s.g - 0.25 * (s.r + s.b);
-    return vec3<f32>(y, co, cg);
-}
-
-fn sqrt_ycocg_to_rgb(yc: vec3<f32>) -> vec3<f32> {
-    let s = max(vec3<f32>(
-        yc.x + yc.y - yc.z,
-        yc.x + yc.z,
-        yc.x - yc.y - yc.z
-    ), vec3<f32>(0.0));
-    return s * s;
-}
-
-fn far_chroma_tap(ix: i32, iy: i32, c_y: f32, inv_sig_c2: f32) -> vec3<f32> {
-    let nb = read_hdr_pixel(ix, iy).rgb;
-    let n_yc = rgb_to_sqrt_ycocg(nb);
-    let dy = n_yc.x - c_y;
-    let wc = 0.45 * exp(-(dy * dy) * inv_sig_c2);
-    return vec3<f32>(n_yc.y * wc, n_yc.z * wc, wc);
-}
-
-// 9-tap Anscombe-domain YCoCg joint bilateral chroma + confidence-adaptive luma denoise.
-fn denoise_hdr_bilateral(ix: i32, iy: i32) -> vec3<f32> {
-    let center4 = read_hdr_pixel(ix, iy);
-    let conf = max(center4.w, 1.0);
-    let c_yc = rgb_to_sqrt_ycocg(center4.rgb);
-
-    let iso_gain = max(params.tuning_params.w, 1.0);
-    let iso_scale = clamp(sqrt(iso_gain) * 0.55, 0.55, 2.4);
-    let stack_inv = clamp(1.4 / sqrt(conf), 0.45, 1.4);
-
-    let chroma_nr = clamp(params.tuning_params.z, 0.0, 1.0);
-    let luma_nr = clamp(params.tuning_params.y, 0.0, 1.0);
-    // Wider edge-preserving chroma sigma removes dark blotches without bleeding across edges.
-    let sig_c = max(0.035 + 0.075 * chroma_nr * iso_scale * stack_inv, 0.025);
-    let inv_sig_c2 = 0.5 / (sig_c * sig_c);
-    // Tight luma sigma protects fine foliage/hair; activates mainly on high ISO or low-confidence moving ghosts.
-    let ghost_boost = select(0.55, 1.15, conf < 1.8);
-    let sig_y = max(0.010 + 0.024 * luma_nr * iso_scale * ghost_boost, 0.008);
-    let inv_sig_y2 = 0.5 / (sig_y * sig_y);
-    let do_luma = luma_nr > 0.05 && (iso_gain > 1.8 || conf < 2.2);
-
-    var sum_y = c_yc.x;
-    var w_y = 1.0;
-    var sum_co = c_yc.y;
-    var sum_cg = c_yc.z;
-    var w_c = 1.0;
-
-    for (var oy: i32 = -1; oy <= 1; oy = oy + 1) {
-        for (var ox: i32 = -1; ox <= 1; ox = ox + 1) {
-            if (ox == 0 && oy == 0) {
-                continue;
-            }
-            let sp = select(0.85, 0.60, ox != 0 && oy != 0);
-            let nb = read_hdr_pixel(ix + ox, iy + oy).rgb;
-            let n_yc = rgb_to_sqrt_ycocg(nb);
-            let dy = n_yc.x - c_yc.x;
-            let dy2 = dy * dy;
-
-            let wc = sp * exp(-dy2 * inv_sig_c2);
-            sum_co = sum_co + n_yc.y * wc;
-            sum_cg = sum_cg + n_yc.z * wc;
-            w_c = w_c + wc;
-
-            if (do_luma) {
-                let wy = sp * 0.45 * exp(-dy2 * inv_sig_y2);
-                sum_y = sum_y + n_yc.x * wy;
-                w_y = w_y + wy;
-            }
-        }
-    }
-
-    // Extra 4-tap radius-2 chroma smoothing for smooth bokeh/shadow walls.
-    if (chroma_nr > 0.15) {
-        let f0 = far_chroma_tap(ix - 2, iy, c_yc.x, inv_sig_c2);
-        let f1 = far_chroma_tap(ix + 2, iy, c_yc.x, inv_sig_c2);
-        let f2 = far_chroma_tap(ix, iy - 2, c_yc.x, inv_sig_c2);
-        let f3 = far_chroma_tap(ix, iy + 2, c_yc.x, inv_sig_c2);
-        let fsum = f0 + f1 + f2 + f3;
-        sum_co = sum_co + fsum.x;
-        sum_cg = sum_cg + fsum.y;
-        w_c = w_c + fsum.z;
-    }
-
-    return sqrt_ycocg_to_rgb(vec3<f32>(sum_y / w_y, sum_co / w_c, sum_cg / w_c));
+// Read pre-denoised linear HDR RGB from the 3-pass À-Trous YCoCg wavelet denoise stage.
+fn read_denoised_hdr(ix: i32, iy: i32) -> vec3<f32> {
+    return read_hdr_pixel(ix, iy).rgb;
 }
 
 fn tone_lookup_f(v: f32) -> f32 {
@@ -343,7 +257,7 @@ fn main(
             let sx = i32(clamp(floor(uv.x * f32(params.src_width)), 0.0, f32(params.src_width - 1u)));
             let sy = i32(clamp(floor(uv.y * f32(params.src_height)), 0.0, f32(params.src_height - 1u)));
 
-            rgb = denoise_hdr_bilateral(sx, sy);
+            rgb = read_denoised_hdr(sx, sy);
 
             // Multi-scale Exposure Fusion / Local Tone Mapping (L2 mid + L4 coarse envelope).
             let hdr = clamp(params.tuning_params.x, 0.0, 1.0);
@@ -352,21 +266,23 @@ fn main(
                 let log_y = log2(max(y_lin, 0.0) + 0.002);
                 let base_mid = sample_pyr_mid(uv.x, uv.y);
                 let base_coarse = sample_pyr_coarse(uv.x, uv.y);
-                let base = 0.40 * base_mid + 0.60 * base_coarse;
+                let base = 0.38 * base_mid + 0.62 * base_coarse;
                 let detail = log_y - base;
 
-                // Anchor true OLED blacks (< ~4% linear reflectance) so shadows never turn foggy grey.
-                let black_anchor = smoothstep(-7.8, -4.4, base);
-                let shadow_def = max(-1.10 - base, 0.0);
-                let lift_ev = min(shadow_def * (0.28 + 0.34 * hdr), 1.35 * hdr) * black_anchor;
-                // Smoothly pull back >1.0 HDR sky/lamp highlights back into printable tone range.
-                let hi_excess = max(base + 0.42, 0.0);
-                let pull_ev = hi_excess * (0.38 + 0.30 * hdr);
+                // Anchor only true sensor black noise floor (< 0.3% linear reflectance) so dim
+                // indoor walls & furniture lift cleanly while deep blacks stay rich and crisp.
+                let black_anchor = smoothstep(-8.8, -6.2, base);
+                let shadow_def = max(-0.85 - base, 0.0);
+                let max_lift = 1.45 + 1.85 * hdr;
+                let lift_ev = min(shadow_def * (0.40 + 0.36 * hdr), max_lift) * black_anchor;
+                // Smoothly pull back bright screens/lamps/skies (> ~0.68 linear) into legible detail.
+                let hi_excess = max(base + 0.55, 0.0);
+                let pull_ev = hi_excess * (0.52 + 0.34 * hdr);
 
                 let mapped_base = base + lift_ev - pull_ev;
-                let detail_boost = 1.0 + 0.10 * hdr;
+                let detail_boost = 1.0 + 0.14 * hdr;
                 let target_log_y = mapped_base + clamp(detail * detail_boost, -2.5, 2.5);
-                let gain = clamp(exp2(target_log_y - log_y), 0.22, 3.8);
+                let gain = clamp(exp2(target_log_y - log_y), 0.18, 6.5);
                 rgb = rgb * gain;
             }
             tile_g = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
@@ -378,7 +294,8 @@ fn main(
 
     var packed_rgba = 0xff000000u;
     if (valid) {
-        let sharp_str = params.wb_gains.w;
+        let eff_gain = max(params.tuning_params.w, 1.0);
+        let sharp_str = params.wb_gains.w * clamp(1.15 - 0.16 * log2(eff_gain), 0.35, 1.0);
         if (sharp_str > 0.02 && in_bounds) {
             let dim_x = select(params.dst_width, params.dst_height, is_rot90);
             let dim_y = select(params.dst_height, params.dst_width, is_rot90);
@@ -395,17 +312,30 @@ fn main(
             let l_b = tile_luma[ly_p * 16u + lid.x];
             let avg_n = 0.25 * (l_l + l_r + l_t + l_b);
             let diff = tile_g - avg_n;
-            let coring = 0.003 + params.tuning_params.y * 0.005;
+            // Gain-adaptive coring: only sharpen genuine optical edges, never high-ISO grain.
+            let coring = 0.004 + 0.0045 * sqrt(eff_gain) * (0.5 + params.tuning_params.y);
             if (abs(diff) > coring) {
-                let dark_gate = smoothstep(0.014, 0.075, tile_g);
-                let boost = clamp(diff * sharp_str * 1.25 * dark_gate, -0.16, 0.16);
-                let scale = clamp(1.0 + boost / max(tile_g, 0.02), 0.72, 1.34);
+                let dark_gate = smoothstep(0.020, 0.090, tile_g);
+                let boost = clamp(diff * sharp_str * 1.25 * dark_gate, -0.15, 0.15);
+                let scale = clamp(1.0 + boost / max(tile_g, 0.025), 0.74, 1.32);
                 rgb = rgb * scale;
             }
         }
 
         let toned = apply_oplus_vibrance(apply_tone_lut(rgb), 0.14);
-        let out_rgb = apply_color_filter(toned, du_orig, dv_orig) * fisheye_mask;
+        var out_rgb = apply_color_filter(toned, du_orig, dv_orig) * fisheye_mask;
+
+        // High-ISO shadow chroma stabilization: removes dirty olive-green/magenta tint in dark walls.
+        let chroma_nr = clamp(params.tuning_params.z, 0.0, 1.0);
+        if (eff_gain > 4.0 && in_bounds) {
+            let out_luma = dot(out_rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+            if (out_luma < 0.18) {
+                let gain_t = clamp((log2(eff_gain) - 2.0) / 4.0, 0.0, 1.0);
+                let floor_sat = 1.0 - 0.58 * chroma_nr * gain_t;
+                let damp = mix(floor_sat, 1.0, out_luma / 0.18);
+                out_rgb = mix(vec3<f32>(out_luma), out_rgb, damp);
+            }
+        }
 
         let r8 = u32(clamp(out_rgb.r, 0.0, 1.0) * 255.0 + 0.5);
         let g8 = u32(clamp(out_rgb.g, 0.0, 1.0) * 255.0 + 0.5);

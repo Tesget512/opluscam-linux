@@ -1098,17 +1098,24 @@ impl CameraRuntime {
                 mode,
                 CameraMode::Photo | CameraMode::Street | CameraMode::Portrait
             )
-            && (self.last_clipped_fraction > 0.012 || self.last_p96_luma > 0.85);
+            && (self.last_clipped_fraction > 0.005 || self.last_p96_luma > 0.72);
 
         let mut frames = Vec::new();
         let mut ref_index = 0usize;
 
         if mode == CameraMode::Night && !is_manual {
-            // Night Mode: seed up to 2 sharpest ZSL base frames immediately, then capture
-            // remaining shadow frames + 2x short -2EV highlight-rescue frames (6 frames total).
-            let _ = event_tx.send(WorkerEvent::Toast("夜景多帧融合中，请拿稳手机…".into()));
-            frames.extend(self.zsl_ring.take_fresh_best(2, exp_w, exp_h));
-            while frames.len() < 4 {
+            // Night Mode: seed up to 2 exposure-matched sharp ZSL frames, then capture
+            // fresh OIS-stabilized frames to reach 6 base frames + 2 short -2 EV highlight
+            // rescue brackets (8 frames total -> 6x variance reduction on Adreno 730 GPU).
+            let _ = event_tx.send(WorkerEvent::Toast("夜景 8帧HDR+ 融合中，请拿稳手机…".into()));
+            for f in self.zsl_ring.take_fresh_best(2, exp_w, exp_h) {
+                let prod = (f.exposure_us.max(1) as f64) * (f.analogue_gain.max(1.0) as f64);
+                let ratio = prod / base_exp_prod.max(1.0);
+                if (0.85..=1.18).contains(&ratio) {
+                    frames.push(f);
+                }
+            }
+            while frames.len() < 6 {
                 if let Ok(f) = self.backend.next_frame() {
                     frames.push(f);
                 } else {
@@ -1137,12 +1144,18 @@ impl CameraRuntime {
         ) && self.state.hdr_enabled
             && !is_manual
         {
-            // Google HDR+ / OPLUS HyperHDR Zero-Shutter-Lag: pull 4 sharpest base frames
-            // straight from the ZSL ring (0 ms extra shutter lag!), and append a -2 EV
-            // hardware highlight-rescue bracket whenever highlights are near clipping.
-            let base_frames = if self.ae.analogue_gain >= 4.0 { 5 } else { 4 };
+            // Google HDR+ / OPLUS HyperHDR Zero-Shutter-Lag: pull 4-6 sharpest base frames
+            // straight from the ZSL ring (more frames at high ISO for clean dark shadows),
+            // and append a -2 EV hardware highlight-rescue bracket whenever screens/lamps clip.
+            let base_frames = if self.ae.analogue_gain >= 8.0 {
+                6
+            } else if self.ae.analogue_gain >= 4.0 {
+                5
+            } else {
+                4
+            };
             frames.extend(self.zsl_ring.take_fresh_best(base_frames, exp_w, exp_h));
-            while frames.len() < base_frames.min(4) {
+            while frames.len() < base_frames {
                 if let Ok(f) = self.backend.next_frame() {
                     frames.push(f);
                 } else {
@@ -1199,8 +1212,10 @@ impl CameraRuntime {
             let hdr_strength = if !self.state.hdr_enabled || matches!(mode, CameraMode::Pro) {
                 0.0
             } else if mode == CameraMode::Night {
-                0.80
+                0.90
             } else if need_hi_bracket {
+                0.78
+            } else if self.ae.analogue_gain >= 8.0 {
                 0.68
             } else {
                 0.50
@@ -1940,13 +1955,22 @@ fn spawn_camera_worker(
                     rt.hdr_preview_strength = 0.0;
                 }
                 if !rt.state.ae_af_locked {
+                    let prev_exp = rt.ae.exposure_us.max(1) as f64;
+                    let prev_gain = rt.ae.analogue_gain.max(1.0) as f64;
                     rt.ae.update(&out.stats, rt.state.pro.ev_bias);
+                    let exp_ratio = (rt.ae.exposure_us.max(1) as f64) / prev_exp;
+                    let gain_ratio = (rt.ae.analogue_gain.max(1.0) as f64) / prev_gain;
+                    let ae_ramping = rt.ae.is_settling()
+                        || !(0.92..=1.08).contains(&exp_ratio)
+                        || !(0.92..=1.08).contains(&gain_ratio);
                     rt.awb.update_with_gain(
                         &out.stats,
                         is_video_pipe,
                         rt.ae.analogue_gain * rt.ae.digital_gain,
                     );
-                    if rt.state.pro.manual_focus_pos.is_none() {
+                    // Hold AF sweep while AE is ramping exposure/gain so rising sensor ISO
+                    // noise never corrupts the CDAF focus curve or traps VCM at macro!
+                    if rt.state.pro.manual_focus_pos.is_none() && !ae_ramping {
                         if let Some(af) = &mut rt.af {
                             if let Some(next_pos) =
                                 af.step_frame(out.stats.sharpness, out.stats.mean_luma)

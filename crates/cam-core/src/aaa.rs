@@ -7,8 +7,8 @@ pub const STAT_ZONES_Y: usize = 12;
 pub const STAT_ZONES_TOTAL: usize = STAT_ZONES_X * STAT_ZONES_Y;
 
 /// Maximum nonlinear digital gain lift applied after sensor exposure & analogue
-/// gain saturate (`8.0x = +3 EV` shadow lift without clipping light sources).
-pub const MAX_DIGITAL_GAIN: f32 = 8.0;
+/// gain saturate (`10.0x = +3.3 EV` shadow lift without clipping light sources).
+pub const MAX_DIGITAL_GAIN: f32 = 10.0;
 
 /// Per-frame GPU/CPU ISP statistics (16x12 AE/AWB grid, 256-bin luminance
 /// histogram, 96th-percentile highlight meter, and normalized CDAF sharpness).
@@ -360,9 +360,9 @@ impl AeState {
             self.target_luma = 0.21;
             self.max_digital_gain = 6.0;
         } else {
-            // Allow up to 1/16.7s (60 ms = 6x 50Hz cycles) handheld OIS exposure in dim rooms.
-            self.max_exposure_us = self.antibanding.snap_ceiling_us(66_000);
-            self.target_luma = 0.23;
+            // Allow up to 1/12.5s (80 ms = 8x 50Hz cycles) handheld OIS exposure in dim rooms.
+            self.max_exposure_us = self.antibanding.snap_ceiling_us(80_000);
+            self.target_luma = 0.26;
             self.max_digital_gain = MAX_DIGITAL_GAIN;
         }
         let (exp, gain, dig) = self.split_total(self.total_exposure());
@@ -374,9 +374,15 @@ impl AeState {
     /// Configures extended optical exposure ceiling for handheld multi-frame Night mode.
     pub fn configure_night_mode(&mut self) {
         self.video_mode = false;
-        self.max_exposure_us = self.antibanding.snap_ceiling_us(125_000);
-        self.target_luma = 0.25;
-        self.max_digital_gain = MAX_DIGITAL_GAIN;
+        self.max_exposure_us = self.antibanding.snap_ceiling_us(180_000);
+        self.target_luma = 0.30;
+        self.max_digital_gain = 12.0;
+    }
+
+    /// Returns `true` while AE is waiting for newly written sensor exposure/gain registers
+    /// to propagate through the CAMSS capture ring (AF must pause while settling).
+    pub fn is_settling(&self) -> bool {
+        self.settle_countdown > 0
     }
 
     /// On-sensor exposure product (`exposure_us * analogue_gain`).
@@ -440,21 +446,67 @@ impl AeState {
             return (self.exposure_us, self.analogue_gain);
         }
 
-        let desired_target = (self.target_luma * 2.0_f32.powf(ev_bias)).clamp(0.05, 0.58);
-        let measured = stats.mean_luma.max(0.002);
+        let desired_target = (self.target_luma * 2.0_f32.powf(ev_bias)).clamp(0.05, 0.62);
+
+        // Perceptual highlight-capped zone metering: prevents a bright laptop screen or
+        // lamp occupying 10-15% of the frame from hijacking linear mean metering and
+        // crushing an entire dim indoor room to pitch black.
+        let measured = if !stats.zone_rgb.is_empty()
+            && stats.zone_rgb.len() == stats.zone_counts.len()
+            && stats.mean_g > 1e-5
+        {
+            let lift_scale = (stats.mean_luma / stats.mean_g).clamp(0.5, 16.0);
+            let mut w_sum = 0.0_f64;
+            let mut capped_sum = 0.0_f64;
+            let mut log_sum = 0.0_f64;
+            for (idx, (rgb, &cnt)) in stats.zone_rgb.iter().zip(&stats.zone_counts).enumerate() {
+                if cnt == 0 {
+                    continue;
+                }
+                let zx = (idx % STAT_ZONES_X) as f64 / (STAT_ZONES_X - 1) as f64 - 0.5;
+                let zy = (idx / STAT_ZONES_X) as f64 / (STAT_ZONES_Y - 1) as f64 - 0.5;
+                let center_w = 1.0 + 0.85 * (-4.5 * (zx * zx + zy * zy)).exp();
+                let raw_y = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+                let z_luma = (raw_y * lift_scale) as f64;
+                let cap = if self.video_mode { 0.72 } else { 0.55 };
+                let z_cap = z_luma.min(cap);
+                capped_sum += z_cap * center_w;
+                log_sum += z_cap.max(0.003).ln() * center_w;
+                w_sum += center_w;
+            }
+            if w_sum > 0.0 {
+                let capped_mean = (capped_sum / w_sum) as f32;
+                let log_mean = (log_sum / w_sum).exp() as f32;
+                let blend = if self.video_mode {
+                    0.35 * log_mean + 0.65 * capped_mean
+                } else {
+                    0.55 * log_mean + 0.45 * capped_mean
+                };
+                blend.max(0.002)
+            } else {
+                stats.mean_luma.max(0.002)
+            }
+        } else {
+            stats.mean_luma.max(0.002)
+        };
         let by_mean = desired_target / measured;
 
-        // Soft highlight protection using 96th percentile: only pull back when a broad
-        // bright region approaches sensor saturation, never crush dark rooms for a small lamp.
+        // Highlight guard: in Photo/Night HDR we capture a -2 EV short bracket to rescue
+        // specular screens/lamps, so only pull back when a broad bright region (>22-32%) clips.
         let p96 = if stats.p96_luma > 0.0 {
             stats.p96_luma
         } else {
             (measured * 2.2).min(1.0)
         };
         let highlight_cap = if ev_bias > 0.1 { 0.97 } else { 0.92 };
-        let by_highlights = if stats.clipped_fraction > 0.18 {
+        let (soft_clip, hard_clip) = if self.video_mode {
+            (0.12_f32, 0.24_f32)
+        } else {
+            (0.22_f32, 0.34_f32)
+        };
+        let by_highlights = if stats.clipped_fraction > hard_clip {
             (highlight_cap / p96.max(0.05)).min(0.85)
-        } else if stats.clipped_fraction > 0.08 && by_mean > 1.0 {
+        } else if stats.clipped_fraction > soft_clip && by_mean > 1.0 {
             (highlight_cap / p96.max(0.05)).max(1.0)
         } else {
             4.0
@@ -792,6 +844,7 @@ pub struct HybridAfController {
     caf_cooldown: u32,
     caf_trigger_frames: u32,
     video_mode: bool,
+    is_macro_mode: bool,
 }
 
 impl HybridAfController {
@@ -827,6 +880,7 @@ impl HybridAfController {
             caf_cooldown: 0,
             caf_trigger_frames: 0,
             video_mode: false,
+            is_macro_mode: false,
         }
     }
 
@@ -863,11 +917,13 @@ impl HybridAfController {
 
     /// Triggers fast directional hybrid AF over the calibrated infinity..macro range.
     pub fn trigger(&mut self) -> u32 {
+        self.is_macro_mode = false;
         self.trigger_bounded(self.cal.infinity_dac, self.cal.macro_dac)
     }
 
     /// Triggers close-range macro AF in the upper half of calibrated VCM travel.
     pub fn trigger_macro(&mut self) -> u32 {
+        self.is_macro_mode = true;
         let span = self.cal.macro_dac.saturating_sub(self.cal.infinity_dac);
         let lo = self.cal.infinity_dac + (span * 52) / 100;
         self.trigger_bounded(lo, self.cal.macro_dac)
@@ -1056,7 +1112,24 @@ impl HybridAfController {
     }
 
     fn finish_lock(&mut self, luma: f32) -> Option<u32> {
-        let peak = self.parabolic_peak();
+        let mut peak = self.parabolic_peak();
+        let peak_ratio = if self.min_sharpness.is_finite() && self.min_sharpness > 1e-6 {
+            self.best_sharpness / self.min_sharpness
+        } else {
+            1.0
+        };
+        // Low-light / flat-contrast safety guard: never lock at extreme close-up macro
+        // (e.g. DAC 843 = 5cm) on a noisy dark room curve without a strong unmistakable peak.
+        if !self.is_macro_mode {
+            let safe_hyperfocal = self.cal.middle_dac.clamp(self.range_lo, self.range_hi);
+            let macro_guard = self.cal.middle_dac.saturating_add(220);
+            if self.best_sharpness <= 1e-4
+                || peak_ratio < 1.12
+                || (peak > macro_guard && peak_ratio < 1.45)
+            {
+                peak = safe_hyperfocal;
+            }
+        }
         self.phase = HybridAfPhase::Locked;
         self.current_pos = peak;
         self.locked_sharpness = self.best_sharpness.max(0.0);
@@ -1377,9 +1450,9 @@ mod tests {
         assert_eq!(exp30, 20_000);
         assert!((gain30 - 1.25).abs() < 1e-3);
 
-        // Photo snaps ceiling to 60,000 us (6 cycles of 10ms).
+        // Photo snaps ceiling to 80,000 us (8 cycles of 10ms with 200Hz OIS).
         ae.configure_pipeline(false, 30);
-        assert_eq!(ae.max_exposure_us, 60_000);
+        assert_eq!(ae.max_exposure_us, 80_000);
         let (exp_p, gain_p, _) = ae.split_total(45_000.0);
         assert_eq!(exp_p, 40_000);
         assert!((gain_p - 1.125).abs() < 1e-3);

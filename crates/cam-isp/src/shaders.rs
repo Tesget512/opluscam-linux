@@ -14,6 +14,7 @@ pub const BURST_PYRAMID_WGSL: &str = include_str!("../shaders/burst_pyramid.wgsl
 pub const BURST_ALIGN_WGSL: &str = include_str!("../shaders/burst_align.wgsl");
 pub const BURST_MERGE_WGSL: &str = include_str!("../shaders/burst_merge.wgsl");
 pub const HDR_DEMOSAIC_RGB_WGSL: &str = include_str!("../shaders/hdr_demosaic_rgb.wgsl");
+pub const HDR_DENOISE_WGSL: &str = include_str!("../shaders/hdr_denoise.wgsl");
 pub const HDR_TONE_FINISH_WGSL: &str = include_str!("../shaders/hdr_tone_finish.wgsl");
 
 /// Compiles a WGSL compute shader into validated SPIR-V 1.3 words for Vulkan 1.1+.
@@ -56,6 +57,8 @@ mod tests {
             compile_wgsl_to_spirv(BURST_MERGE_WGSL).expect("burst_merge WGSL must compile");
         let spv_hdm = compile_wgsl_to_spirv(HDR_DEMOSAIC_RGB_WGSL)
             .expect("hdr_demosaic_rgb WGSL must compile");
+        let spv_hdn =
+            compile_wgsl_to_spirv(HDR_DENOISE_WGSL).expect("hdr_denoise WGSL must compile");
         let spv_htone =
             compile_wgsl_to_spirv(HDR_TONE_FINISH_WGSL).expect("hdr_tone_finish WGSL must compile");
         assert_eq!(spv1[0], 0x0723_0203); // SPIR-V magic
@@ -69,6 +72,7 @@ mod tests {
         assert_eq!(spv_balign[0], 0x0723_0203);
         assert_eq!(spv_bmerge[0], 0x0723_0203);
         assert_eq!(spv_hdm[0], 0x0723_0203);
+        assert_eq!(spv_hdn[0], 0x0723_0203);
         assert_eq!(spv_htone[0], 0x0723_0203);
         assert!(spv1.len() > 64);
         assert!(spv2.len() > 64);
@@ -81,6 +85,7 @@ mod tests {
         assert!(spv_balign.len() > 64);
         assert!(spv_bmerge.len() > 64);
         assert!(spv_hdm.len() > 64);
+        assert!(spv_hdn.len() > 64);
         assert!(spv_htone.len() > 64);
     }
 }

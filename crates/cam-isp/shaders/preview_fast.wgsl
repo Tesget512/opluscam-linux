@@ -428,27 +428,53 @@ fn main(
 
             let af_u = params.dist_k2_af_roi.y;
             let af_v = params.dist_k2_af_roi.z;
-            if (abs(du_orig - af_u) < 0.16 && abs(dv_orig - af_v) < 0.16) {
-                let sx_m = select(0u, sx - 2u, sx >= 2u);
-                let sx_p = min(sx + 2u, params.src_width - 1u);
-                let sy_m = select(0u, sy - 2u, sy >= 2u);
-                let sy_p = min(sy + 2u, params.src_height - 1u);
-                let ql = sample_bayer_quad_dn(sx_m, sy);
-                let qr = sample_bayer_quad_dn(sx_p, sy);
-                let qt = sample_bayer_quad_dn(sx, sy_m);
-                let qb = sample_bayer_quad_dn(sx, sy_p);
-                let g0 = max(0.5 * (q0.y + q0.z) - params.black_level, 0.0) * params.inv_white_span;
-                let gl = max(0.5 * (ql.y + ql.z) - params.black_level, 0.0) * params.inv_white_span;
-                let gr = max(0.5 * (qr.y + qr.z) - params.black_level, 0.0) * params.inv_white_span;
-                let gt = max(0.5 * (qt.y + qt.z) - params.black_level, 0.0) * params.inv_white_span;
-                let gb = max(0.5 * (qb.y + qb.z) - params.black_level, 0.0) * params.inv_white_span;
+            if (abs(du_orig - af_u) < 0.18 && abs(dv_orig - af_v) < 0.18) {
+                // Noise-resistant 2x2-smoothed green gradient at stride +/-4px with gain-scaled
+                // coring so ISO 6400 sensor shot noise NEVER masquerades as optical focus sharpness.
+                let sx_m4 = select(0u, sx - 4u, sx >= 4u);
+                let sx_m2 = select(0u, sx - 2u, sx >= 2u);
+                let sx_p2 = min(sx + 2u, params.src_width - 1u);
+                let sx_p4 = min(sx + 4u, params.src_width - 1u);
+                let sy_m4 = select(0u, sy - 4u, sy >= 4u);
+                let sy_m2 = select(0u, sy - 2u, sy >= 2u);
+                let sy_p2 = min(sy + 2u, params.src_height - 1u);
+                let sy_p4 = min(sy + 4u, params.src_height - 1u);
+
+                let q_r1 = sample_bayer_quad_dn(sx_p2, sy);
+                let q_b1 = sample_bayer_quad_dn(sx, sy_p2);
+                let q_l2 = sample_bayer_quad_dn(sx_m4, sy);
+                let q_l1 = sample_bayer_quad_dn(sx_m2, sy);
+                let q_r2 = sample_bayer_quad_dn(sx_p4, sy);
+                let q_t2 = sample_bayer_quad_dn(sx, sy_m4);
+                let q_t1 = sample_bayer_quad_dn(sx, sy_m2);
+                let q_b2 = sample_bayer_quad_dn(sx, sy_p4);
+
+                let g0 = (max(0.5 * (q0.y + q0.z) - params.black_level, 0.0)
+                    + max(0.5 * (q_r1.y + q_r1.z) - params.black_level, 0.0)
+                    + max(0.5 * (q_b1.y + q_b1.z) - params.black_level, 0.0))
+                    * (params.inv_white_span * 0.333333);
+                let gl = (max(0.5 * (q_l2.y + q_l2.z) - params.black_level, 0.0)
+                    + max(0.5 * (q_l1.y + q_l1.z) - params.black_level, 0.0))
+                    * (params.inv_white_span * 0.5);
+                let gr = (max(0.5 * (q_r1.y + q_r1.z) - params.black_level, 0.0)
+                    + max(0.5 * (q_r2.y + q_r2.z) - params.black_level, 0.0))
+                    * (params.inv_white_span * 0.5);
+                let gt = (max(0.5 * (q_t2.y + q_t2.z) - params.black_level, 0.0)
+                    + max(0.5 * (q_t1.y + q_t1.z) - params.black_level, 0.0))
+                    * (params.inv_white_span * 0.5);
+                let gb = (max(0.5 * (q_b1.y + q_b1.z) - params.black_level, 0.0)
+                    + max(0.5 * (q_b2.y + q_b2.z) - params.black_level, 0.0))
+                    * (params.inv_white_span * 0.5);
+
                 let gx_v = abs(gr - gl);
                 let gy_v = abs(gb - gt);
                 let lap = abs(4.0 * g0 - gl - gr - gt - gb) * 0.5;
-                let raw_e = max(0.0, (gx_v + gy_v + lap) - 0.008);
+                let iso_g = max(f32(params.nv12_layout.w) * 0.01, 1.0);
+                let noise_floor = 0.008 + 0.0045 * sqrt(iso_g * digital);
+                let raw_e = max(0.0, (gx_v + gy_v + lap) - noise_floor);
                 let energy = min(raw_e * raw_e * 65536.0 + raw_e * 2048.0, 65535.0);
                 atomicAdd(&wg_sharp, u32(energy));
-                atomicAdd(&wg_sluma, u32(g0 * 4096.0 + 1.0));
+                atomicAdd(&wg_sluma, u32(g0 * 4096.0 + 48.0));
             }
         }
 

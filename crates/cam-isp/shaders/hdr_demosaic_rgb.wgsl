@@ -38,11 +38,28 @@ struct PreviewUniforms {
 @group(0) @binding(2) var<storage, read> lsc_grid: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read_write> hdr_rgb: array<vec2<u32>>;
 
-fn read_hdr_bayer(ix: i32, iy: i32) -> f32 {
+fn read_hdr_bayer_raw(ix: i32, iy: i32) -> f32 {
     let cx = u32(clamp(ix, 0, i32(params.src_width) - 1));
     let cy = u32(clamp(iy, 0, i32(params.src_height) - 1));
     let a = accum[cy * params.src_width + cx];
     return max(0.0, a.x / max(a.y, 1e-4));
+}
+
+// Bayer-domain Bad-Pixel / Hot-Pixel Correction (BPC): eliminates isolated high-ISO
+// hot pixels and white sparkles before 5x5 Malvar demosaic without softening real edges.
+fn read_hdr_bayer(ix: i32, iy: i32) -> f32 {
+    let c = read_hdr_bayer_raw(ix, iy);
+    let n0 = read_hdr_bayer_raw(ix - 2, iy);
+    let n1 = read_hdr_bayer_raw(ix + 2, iy);
+    let n2 = read_hdr_bayer_raw(ix, iy - 2);
+    let n3 = read_hdr_bayer_raw(ix, iy + 2);
+    let nb_max = max(max(n0, n1), max(n2, n3));
+    let nb_min = min(min(n0, n1), min(n2, n3));
+    let nb_mid = 0.5 * (nb_max + nb_min);
+    if (c > nb_max * 1.45 + 0.035 || c < nb_min * 0.50 - 0.020) {
+        return nb_mid;
+    }
+    return c;
 }
 
 fn sample_lsc(u: f32, v: f32) -> vec3<f32> {
