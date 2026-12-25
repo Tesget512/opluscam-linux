@@ -1074,13 +1074,8 @@ impl CameraRuntime {
                         let thumb = SquareThumb::from_rgba(&rgba8, out_w, out_h, 128);
                         match encode_rgba8_to_jpeg(&rgba8, out_w, out_h, 95) {
                             Ok(jpg_raw) => {
-                                let jpg = inject_basic_exif(
-                                    &jpg_raw,
-                                    &device_name,
-                                    &cam,
-                                    exp_us,
-                                    iso,
-                                );
+                                let jpg =
+                                    inject_basic_exif(&jpg_raw, &device_name, &cam, exp_us, iso);
                                 let p = out_dir.join(format!("{stem}.jpg"));
                                 if fs::write(&p, &jpg).is_ok() {
                                     let tag = match mode {
@@ -1094,7 +1089,8 @@ impl CameraRuntime {
                                 }
                             }
                             Err(e) => {
-                                let _ = tx_bg.send(WorkerEvent::Toast(format!("编码照片失败: {e}")));
+                                let _ =
+                                    tx_bg.send(WorkerEvent::Toast(format!("编码照片失败: {e}")));
                             }
                         }
                     });

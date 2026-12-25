@@ -817,8 +817,10 @@ impl VulkanPreviewIsp {
 
         let spv_still = compile_wgsl_to_spirv(STILL_PHOTO_WGSL)?;
         let still_module = unsafe {
-            device
-                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&spv_still), None)
+            device.create_shader_module(
+                &vk::ShaderModuleCreateInfo::default().code(&spv_still),
+                None,
+            )
         }
         .map_err(|e| IspError::Shader(format!("still_photo vkCreateShaderModule: {e}")))?;
         let still_stage = vk::PipelineShaderStageCreateInfo::default()
