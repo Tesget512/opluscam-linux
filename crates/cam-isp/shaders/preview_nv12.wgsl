@@ -36,7 +36,7 @@ struct PreviewUniforms {
     ccm_row1: vec4<f32>,       // [m10, m11, m12, eis_v]
     ccm_row2: vec4<f32>,       // [m20, m21, m22, white_level]
     nv12_layout: vec4<u32>,    // [stride_words, y_rows, 0, 0]
-    tuning_params: vec4<f32>,  // [hdr_preview_strength, luma_nr, chroma_nr, 0.0]
+    tuning_params: vec4<f32>,  // [hdr_preview_strength, luma_nr, chroma_nr, eis_roll_rad]
 }
 
 struct PreviewStats {
@@ -249,9 +249,22 @@ fn map_sensor_uv(px_f: f32, py_f: f32, crop_x: f32, crop_y: f32) -> vec3<f32> {
         sv = du;
     }
 
+    let roll = params.tuning_params.w;
+    var su_r = su;
+    var sv_r = sv;
+    if (abs(roll) > 1e-4) {
+        let aspect_s = f32(params.src_width) / max(f32(params.src_height), 1.0);
+        let dx_s = (su - 0.5) * aspect_s;
+        let dy_s = sv - 0.5;
+        let cr = cos(roll);
+        let sr = sin(roll);
+        su_r = (dx_s * cr - dy_s * sr) / aspect_s + 0.5;
+        sv_r = dx_s * sr + dy_s * cr + 0.5;
+    }
+
     let zoom = max(params.digital_zoom, 1.0);
     let eis_off = vec2<f32>(params.ccm_row0.w, params.ccm_row1.w);
-    var uv = vec2<f32>((su - 0.5) / zoom + 0.5, (sv - 0.5) / zoom + 0.5) + eis_off;
+    var uv = vec2<f32>((su_r - 0.5) / zoom + 0.5, (sv_r - 0.5) / zoom + 0.5) + eis_off;
     var fisheye_mask = 1.0;
 
     if (params.undistort_mode == 1u) {
@@ -260,8 +273,8 @@ fn map_sensor_uv(px_f: f32, py_f: f32, crop_x: f32, crop_y: f32) -> vec3<f32> {
         let f_rect = max(params.dist_cal_frect_k1.z, 100.0);
         let k1 = params.dist_cal_frect_k1.w;
         let k2 = params.dist_k2_af_roi.x;
-        let x_rect = ((su - 0.5) / zoom) * cal_w;
-        let y_rect = ((sv - 0.5) / zoom) * cal_h;
+        let x_rect = ((su_r - 0.5) / zoom) * cal_w;
+        let y_rect = ((sv_r - 0.5) / zoom) * cal_h;
         let r_rect = length(vec2<f32>(x_rect, y_rect));
         let theta = atan2(r_rect, f_rect);
         let t2 = theta * theta;

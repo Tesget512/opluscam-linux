@@ -254,14 +254,20 @@ impl StillCapturePipeline {
             );
         }
 
-        // Stage 6: Upright orientation, optical ultrawide undistortion, zoom, aspect crop & color look.
-        let (out_w, out_h, final_rgb) = orient_undistort_crop(
+        // Stage 6: Upright orientation, optical ultrawide undistortion (linear-space bicubic),
+        // zoom, aspect crop & color look.
+        let (out_w, out_h, mut final_rgb) = orient_undistort_crop(
             &srgb_rgb,
             hdr.width,
             hdr.height,
             &req.isp_config,
             req.aspect,
         );
+
+        // Stage 6b: Edge-aware foreground saliency & depth bokeh blur for Portrait mode.
+        if req.mode == CameraMode::Portrait && out_w >= 32 && out_h >= 32 {
+            apply_portrait_bokeh(&mut final_rgb, out_w, out_h, req.isp_config.focus_roi);
+        }
 
         let thumb = build_square_thumb_rgba(&final_rgb, out_w, out_h, 128);
         let jpeg_raw = encode_rgb8_to_jpeg(
@@ -982,9 +988,109 @@ fn apply_filter_rgb(rgb: [f32; 3], filter: ColorFilter, du: f32, dv: f32) -> [f3
     }
 }
 
-/// Applies upright rotation, optional Kannala-Brandt 150-deg undistortion, digital
-/// zoom, target aspect ratio crop, circular fisheye mask, and color filter with
-/// bilinear interpolation (multi-threaded).
+#[inline]
+fn srgb_u8_to_linear(v: u8) -> f32 {
+    let x = v as f32 / 255.0;
+    if x <= 0.04045 {
+        x / 12.92
+    } else {
+        ((x + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[inline]
+fn linear_to_srgb_f32(x: f32) -> f32 {
+    let c = x.clamp(0.0, 1.0);
+    if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// Catmull-Rom cubic interpolation weights for fractional offset `t in [0, 1]`.
+#[inline]
+fn catmull_rom_weights(t: f32) -> [f32; 4] {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    [
+        -0.5 * t + t2 - 0.5 * t3,
+        1.0 - 2.5 * t2 + 1.5 * t3,
+        0.5 * t + 2.0 * t2 - 1.5 * t3,
+        -0.5 * t2 + 0.5 * t3,
+    ]
+}
+
+/// Samples `src_rgb` with 4x4 Catmull-Rom bicubic filtering in linear light space
+/// (eliminating sRGB gamma-darkening halos and keeping S5KJN1 ultrawide corners sharp).
+fn sample_bicubic_linear(
+    src_rgb: &[u8],
+    src_w: usize,
+    src_h: usize,
+    fx_all: f32,
+    fy_all: f32,
+    srgb_lut: &[f32; 256],
+) -> [f32; 3] {
+    let ix = fx_all.floor() as isize;
+    let iy = fy_all.floor() as isize;
+    let wx = catmull_rom_weights(fx_all - ix as f32);
+    let wy = catmull_rom_weights(fy_all - iy as f32);
+
+    let max_x = (src_w - 1) as isize;
+    let max_y = (src_h - 1) as isize;
+    let xs = [
+        (ix - 1).clamp(0, max_x) as usize,
+        ix.clamp(0, max_x) as usize,
+        (ix + 1).clamp(0, max_x) as usize,
+        (ix + 2).clamp(0, max_x) as usize,
+    ];
+    let ys = [
+        (iy - 1).clamp(0, max_y) as usize,
+        iy.clamp(0, max_y) as usize,
+        (iy + 1).clamp(0, max_y) as usize,
+        (iy + 2).clamp(0, max_y) as usize,
+    ];
+
+    let mut acc = [0.0_f32; 3];
+    let mut lo = [1.0_f32; 3];
+    let mut hi = [0.0_f32; 3];
+    for (ky, &sy) in ys.iter().enumerate() {
+        let wy_k = wy[ky];
+        let row = sy * src_w;
+        for (kx, &sx) in xs.iter().enumerate() {
+            let w = wy_k * wx[kx];
+            let base = (row + sx) * 3;
+            let lr = srgb_lut[src_rgb[base] as usize];
+            let lg = srgb_lut[src_rgb[base + 1] as usize];
+            let lb = srgb_lut[src_rgb[base + 2] as usize];
+            acc[0] += lr * w;
+            acc[1] += lg * w;
+            acc[2] += lb * w;
+            if (ky == 1 || ky == 2) && (kx == 1 || kx == 2) {
+                lo[0] = lo[0].min(lr);
+                lo[1] = lo[1].min(lg);
+                lo[2] = lo[2].min(lb);
+                hi[0] = hi[0].max(lr);
+                hi[1] = hi[1].max(lg);
+                hi[2] = hi[2].max(lb);
+            }
+        }
+    }
+    // Gentle overshoot clamp (allows subtle sharpening without dark/bright ringing halos).
+    let clamp_ch = |v: f32, mn: f32, mx: f32| {
+        let pad = (mx - mn) * 0.15;
+        linear_to_srgb_f32(v.clamp((mn - pad).max(0.0), (mx + pad).min(1.0)))
+    };
+    [
+        clamp_ch(acc[0], lo[0], hi[0]),
+        clamp_ch(acc[1], lo[1], hi[1]),
+        clamp_ch(acc[2], lo[2], hi[2]),
+    ]
+}
+
+/// Applies upright rotation, optional Kannala-Brandt / radial-LUT 150-deg undistortion
+/// with linear-space 4x4 Catmull-Rom bicubic resampling, digital zoom, target aspect
+/// ratio crop, circular fisheye mask, and color filter (multi-threaded).
 fn orient_undistort_crop(
     src_rgb: &[u8],
     src_w: usize,
@@ -1015,6 +1121,11 @@ fn orient_undistort_crop(
         (dst_r / src_r, 1.0_f32)
     };
     let zoom = cfg.digital_zoom.max(1.0);
+    let use_bicubic = cfg.undistort.is_some() || zoom > 1.01;
+    let mut srgb_lut = [0.0_f32; 256];
+    for (i, slot) in srgb_lut.iter_mut().enumerate() {
+        *slot = srgb_u8_to_linear(i as u8);
+    }
 
     let mut out = vec![0_u8; out_w * out_h * 3];
     let workers = std::thread::available_parallelism()
@@ -1024,6 +1135,7 @@ fn orient_undistort_crop(
 
     std::thread::scope(|scope| {
         let mut y0 = 0;
+        let lut_ref = &srgb_lut;
         for chunk in out.chunks_mut(rows_per * out_w * 3) {
             let start_y = y0;
             let count = chunk.len() / (out_w * 3);
@@ -1056,8 +1168,7 @@ fn orient_undistort_crop(
                             let y_rect = ((sv - 0.5) / zoom) * cal_h;
                             let r_rect = x_rect.hypot(y_rect);
                             let theta = r_rect.atan2(f_rect);
-                            let t2 = theta * theta;
-                            let theta_d = theta * (1.0 + dist.k1 * t2 + dist.k2 * t2 * t2);
+                            let theta_d = dist.map_theta(theta);
                             let scale = if r_rect > 1e-4 {
                                 theta_d / r_rect
                             } else {
@@ -1082,23 +1193,30 @@ fn orient_undistort_crop(
                         {
                             let fx_all = u_raw * (src_w - 1) as f32;
                             let fy_all = v_raw * (src_h - 1) as f32;
-                            let x0 = (fx_all as usize).min(src_w - 1);
-                            let y0s = (fy_all as usize).min(src_h - 1);
-                            let x1 = (x0 + 1).min(src_w - 1);
-                            let y1s = (y0s + 1).min(src_h - 1);
-                            let fx = fx_all - x0 as f32;
-                            let fy = fy_all - y0s as f32;
-                            let sample = |ch: usize| {
-                                let c00 = src_rgb[(y0s * src_w + x0) * 3 + ch] as f32;
-                                let c10 = src_rgb[(y0s * src_w + x1) * 3 + ch] as f32;
-                                let c01 = src_rgb[(y1s * src_w + x0) * 3 + ch] as f32;
-                                let c11 = src_rgb[(y1s * src_w + x1) * 3 + ch] as f32;
-                                let top = c00 + (c10 - c00) * fx;
-                                let bot = c01 + (c11 - c01) * fx;
-                                (top + (bot - top) * fy) / 255.0
+                            let sampled = if use_bicubic && src_w >= 4 && src_h >= 4 {
+                                sample_bicubic_linear(
+                                    src_rgb, src_w, src_h, fx_all, fy_all, lut_ref,
+                                )
+                            } else {
+                                let x0 = (fx_all as usize).min(src_w - 1);
+                                let y0s = (fy_all as usize).min(src_h - 1);
+                                let x1 = (x0 + 1).min(src_w - 1);
+                                let y1s = (y0s + 1).min(src_h - 1);
+                                let fx = fx_all - x0 as f32;
+                                let fy = fy_all - y0s as f32;
+                                let sample = |ch: usize| {
+                                    let c00 = src_rgb[(y0s * src_w + x0) * 3 + ch] as f32;
+                                    let c10 = src_rgb[(y0s * src_w + x1) * 3 + ch] as f32;
+                                    let c01 = src_rgb[(y1s * src_w + x0) * 3 + ch] as f32;
+                                    let c11 = src_rgb[(y1s * src_w + x1) * 3 + ch] as f32;
+                                    let top = c00 + (c10 - c00) * fx;
+                                    let bot = c01 + (c11 - c01) * fx;
+                                    (top + (bot - top) * fy) / 255.0
+                                };
+                                [sample(0), sample(1), sample(2)]
                             };
                             let mut c = apply_filter_rgb(
-                                [sample(0), sample(1), sample(2)],
+                                sampled,
                                 cfg.color_filter,
                                 du_orig,
                                 dv_orig,
@@ -1125,6 +1243,266 @@ fn orient_undistort_crop(
     });
 
     (out_w, out_h, out)
+}
+
+/// Fast multi-threaded edge-aware Portrait bokeh blur:
+/// 1. Estimates a soft foreground saliency matte on a compact proxy grid combining
+///    portrait head-and-shoulders spatial prior centered at `focus_roi`, local
+///    contrast/sharpness energy, and joint bilateral color-affinity refinement.
+/// 2. Computes a 2-level separable bokeh blur on a half-res working buffer (with
+///    subtle specular bokeh highlight lift) and blends smoothly from crisp subject
+///    (`0.0`) to natural creamy background (`1.0`).
+pub fn apply_portrait_bokeh(rgb: &mut [u8], w: usize, h: usize, focus_roi: (f32, f32)) {
+    if w < 32 || h < 32 || rgb.len() < w * h * 3 {
+        return;
+    }
+
+    // Step 1: Compact proxy grid (~160px long edge) for edge-aware foreground matte.
+    let scale = (w.max(h) as f32 / 160.0).max(1.0);
+    let mw = ((w as f32 / scale).round() as usize).clamp(16, w);
+    let mh = ((h as f32 / scale).round() as usize).clamp(16, h);
+    let mut proxy_rgb = vec![[0.0_f32; 3]; mw * mh];
+    let mut proxy_luma = vec![0.0_f32; mw * mh];
+    for my in 0..mh {
+        let sy = (my * h / mh).min(h - 1);
+        for mx in 0..mw {
+            let sx = (mx * w / mw).min(w - 1);
+            let si = (sy * w + sx) * 3;
+            let r = rgb[si] as f32 / 255.0;
+            let g = rgb[si + 1] as f32 / 255.0;
+            let b = rgb[si + 2] as f32 / 255.0;
+            proxy_rgb[my * mw + mx] = [r, g, b];
+            proxy_luma[my * mw + mx] = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        }
+    }
+
+    let cx = focus_roi.0.clamp(0.15, 0.85);
+    let cy = focus_roi.1.clamp(0.15, 0.85);
+    // Reference foreground color sampled from the focus ROI core.
+    let mut fg_col = [0.0_f32; 3];
+    let mut fg_cnt = 0.0_f32;
+    let c_mx = (cx * (mw - 1) as f32).round() as isize;
+    let c_my = (cy * (mh - 1) as f32).round() as isize;
+    for oy in -4..=4 {
+        let py = (c_my + oy).clamp(0, mh as isize - 1) as usize;
+        for ox in -4..=4 {
+            let px = (c_mx + ox).clamp(0, mw as isize - 1) as usize;
+            let c = proxy_rgb[py * mw + px];
+            fg_col[0] += c[0];
+            fg_col[1] += c[1];
+            fg_col[2] += c[2];
+            fg_cnt += 1.0;
+        }
+    }
+    if fg_cnt > 0.0 {
+        fg_col[0] /= fg_cnt;
+        fg_col[1] /= fg_cnt;
+        fg_col[2] /= fg_cnt;
+    }
+
+    // Build initial foreground probability (0=background, 1=subject).
+    let mut matte = vec![0.0_f32; mw * mh];
+    for my in 0..mh {
+        let ny = (my as f32 + 0.5) / mh as f32;
+        for mx in 0..mw {
+            let nx = (mx as f32 + 0.5) / mw as f32;
+            // Vertical portrait oval (wider below focus center to retain shoulders).
+            let rx = if ny > cy { 0.34 } else { 0.26 };
+            let ry = 0.36;
+            let d = ((nx - cx) / rx).hypot((ny - cy) / ry);
+            let spatial = (1.0 - ((d - 0.58) / 0.52).clamp(0.0, 1.0)).powf(1.3);
+
+            // Local focus sharpness bonus inside portrait neighborhood.
+            let xm = mx.saturating_sub(1);
+            let xp = (mx + 1).min(mw - 1);
+            let ym = my.saturating_sub(1);
+            let yp = (my + 1).min(mh - 1);
+            let grad = (proxy_luma[my * mw + xp] - proxy_luma[my * mw + xm]).abs()
+                + (proxy_luma[yp * mw + mx] - proxy_luma[ym * mw + mx]).abs();
+            let sharp_bonus = (grad * 1.4).clamp(0.0, 0.25) * (1.0 - (d / 1.4).clamp(0.0, 1.0));
+
+            // Color affinity with focus subject core (helps separate subject from background).
+            let c = proxy_rgb[my * mw + mx];
+            let cdist2 = (c[0] - fg_col[0]).powi(2)
+                + (c[1] - fg_col[1]).powi(2)
+                + (c[2] - fg_col[2]).powi(2);
+            let color_aff = (-cdist2 * 7.5).exp() * 0.28 * (1.0 - (d / 1.35).clamp(0.0, 1.0));
+
+            matte[my * mw + mx] = (spatial + sharp_bonus + color_aff).clamp(0.0, 1.0);
+        }
+    }
+
+    // Joint bilateral refinement on matte so subject edges stay crisp without haloing.
+    let mut refined = vec![0.0_f32; mw * mh];
+    for my in 0..mh {
+        for mx in 0..mw {
+            let c0 = proxy_rgb[my * mw + mx];
+            let mut sum = 0.0_f32;
+            let mut wsum = 0.0_f32;
+            for oy in -3..=3_isize {
+                let ny = (my as isize + oy).clamp(0, mh as isize - 1) as usize;
+                for ox in -3..=3_isize {
+                    let nx = (mx as isize + ox).clamp(0, mw as isize - 1) as usize;
+                    let c1 = proxy_rgb[ny * mw + nx];
+                    let cd2 = (c0[0] - c1[0]).powi(2)
+                        + (c0[1] - c1[1]).powi(2)
+                        + (c0[2] - c1[2]).powi(2);
+                    let sp2 = (ox * ox + oy * oy) as f32;
+                    let wgt = (-sp2 * 0.11 - cd2 * 24.0).exp();
+                    sum += matte[ny * mw + nx] * wgt;
+                    wsum += wgt;
+                }
+            }
+            refined[my * mw + mx] = if wsum > 1e-6 {
+                (sum / wsum).clamp(0.0, 1.0)
+            } else {
+                matte[my * mw + mx]
+            };
+        }
+    }
+
+    // Step 2: Half-res bokeh blur buffer (separable 3-pass box blur approximates circular Gaussian
+    // bokeh with subtle specular highlight emphasis, running fast on ARM64).
+    let bw = (w / 2).max(16);
+    let bh = (h / 2).max(16);
+    let mut blur_buf = vec![0.0_f32; bw * bh * 3];
+    for by in 0..bh {
+        let sy = (by * 2).min(h - 1);
+        for bx in 0..bw {
+            let sx = (bx * 2).min(w - 1);
+            let si = (sy * w + sx) * 3;
+            let di = (by * bw + bx) * 3;
+            let r = rgb[si] as f32;
+            let g = rgb[si + 1] as f32;
+            let b = rgb[si + 2] as f32;
+            // Subtle specular bokeh bloom for bright background lights (>215).
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            let hi = if luma > 215.0 { 1.12 } else { 1.0 };
+            blur_buf[di] = (r * hi).min(275.0);
+            blur_buf[di + 1] = (g * hi).min(275.0);
+            blur_buf[di + 2] = (b * hi).min(275.0);
+        }
+    }
+
+    let rad = ((bw.max(bh) as f32) * 0.011).round().clamp(3.0, 20.0) as usize;
+    let mut tmp = vec![0.0_f32; bw * bh * 3];
+    for _ in 0..3 {
+        // Horizontal box pass
+        let inv = 1.0 / (2 * rad + 1) as f32;
+        for y in 0..bh {
+            let row = y * bw * 3;
+            let mut acc = [0.0_f32; 3];
+            for kx in 0..=rad {
+                let c = kx.min(bw - 1);
+                for ch in 0..3 {
+                    acc[ch] += blur_buf[row + c * 3 + ch];
+                }
+            }
+            for ch in 0..3 {
+                acc[ch] += blur_buf[row + ch] * rad as f32;
+            }
+            for x in 0..bw {
+                let d = row + x * 3;
+                for ch in 0..3 {
+                    tmp[d + ch] = acc[ch] * inv;
+                }
+                let rem_x = x.saturating_sub(rad);
+                let add_x = (x + rad + 1).min(bw - 1);
+                for ch in 0..3 {
+                    acc[ch] += blur_buf[row + add_x * 3 + ch] - blur_buf[row + rem_x * 3 + ch];
+                }
+            }
+        }
+        // Vertical box pass
+        for x in 0..bw {
+            let mut acc = [0.0_f32; 3];
+            for ky in 0..=rad {
+                let r = ky.min(bh - 1) * bw * 3 + x * 3;
+                for ch in 0..3 {
+                    acc[ch] += tmp[r + ch];
+                }
+            }
+            for ch in 0..3 {
+                acc[ch] += tmp[x * 3 + ch] * rad as f32;
+            }
+            for y in 0..bh {
+                let d = (y * bw + x) * 3;
+                for ch in 0..3 {
+                    blur_buf[d + ch] = acc[ch] * inv;
+                }
+                let rem_y = y.saturating_sub(rad) * bw * 3 + x * 3;
+                let add_y = (y + rad + 1).min(bh - 1) * bw * 3 + x * 3;
+                for ch in 0..3 {
+                    acc[ch] += tmp[add_y + ch] - tmp[rem_y + ch];
+                }
+            }
+        }
+    }
+
+    // Step 3: Multi-threaded composite blending crisp foreground with smooth bokeh background.
+    let workers = std::thread::available_parallelism()
+        .map_or(2, |n| n.get())
+        .clamp(1, 6);
+    let rows_per = h.div_ceil(workers);
+    std::thread::scope(|scope| {
+        let mut y0 = 0;
+        let matte_ref = &refined;
+        let blur_ref = &blur_buf;
+        for chunk in rgb.chunks_mut(rows_per * w * 3) {
+            let start_y = y0;
+            let count = chunk.len() / (w * 3);
+            y0 += count;
+            scope.spawn(move || {
+                for ly in 0..count {
+                    let y = start_y + ly;
+                    let fy_m = (y as f32 / h as f32) * (mh - 1) as f32;
+                    let my0 = (fy_m as usize).min(mh - 2);
+                    let my_t = fy_m - my0 as f32;
+
+                    let fy_b = (y as f32 / h as f32) * (bh - 1) as f32;
+                    let by0 = (fy_b as usize).min(bh - 2);
+                    let by_t = fy_b - by0 as f32;
+
+                    let row = ly * w * 3;
+                    for x in 0..w {
+                        let fx_m = (x as f32 / w as f32) * (mw - 1) as f32;
+                        let mx0 = (fx_m as usize).min(mw - 2);
+                        let mx_t = fx_m - mx0 as f32;
+                        let m00 = matte_ref[my0 * mw + mx0];
+                        let m10 = matte_ref[my0 * mw + mx0 + 1];
+                        let m01 = matte_ref[(my0 + 1) * mw + mx0];
+                        let m11 = matte_ref[(my0 + 1) * mw + mx0 + 1];
+                        let fg = (m00 + (m10 - m00) * mx_t) * (1.0 - my_t)
+                            + (m01 + (m11 - m01) * mx_t) * my_t;
+                        let bg_alpha = (1.0 - fg).clamp(0.0, 1.0);
+                        if bg_alpha <= 0.02 {
+                            continue;
+                        }
+
+                        let fx_b = (x as f32 / w as f32) * (bw - 1) as f32;
+                        let bx0 = (fx_b as usize).min(bw - 2);
+                        let bx_t = fx_b - bx0 as f32;
+                        let i00 = (by0 * bw + bx0) * 3;
+                        let i10 = (by0 * bw + bx0 + 1) * 3;
+                        let i01 = ((by0 + 1) * bw + bx0) * 3;
+                        let i11 = ((by0 + 1) * bw + bx0 + 1) * 3;
+
+                        let d = row + x * 3;
+                        for ch in 0..3 {
+                            let b_top = blur_ref[i00 + ch]
+                                + (blur_ref[i10 + ch] - blur_ref[i00 + ch]) * bx_t;
+                            let b_bot = blur_ref[i01 + ch]
+                                + (blur_ref[i11 + ch] - blur_ref[i01 + ch]) * bx_t;
+                            let bv = (b_top + (b_bot - b_top) * by_t).clamp(0.0, 255.0);
+                            let orig = chunk[d + ch] as f32;
+                            chunk[d + ch] =
+                                (orig + (bv - orig) * bg_alpha).round().clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                }
+            });
+        }
+    });
 }
 
 fn build_square_thumb_rgba(rgb: &[u8], w: usize, h: usize, side: u32) -> (u32, u32, Vec<u8>) {
@@ -1193,9 +1571,36 @@ pub fn encode_rgba8_to_jpeg(
     encode_rgb8_to_jpeg(&rgb, width, height, quality)
 }
 
-/// Inserts a standard APP1 EXIF segment (Make, Model, Software, ExposureTime,
-/// FNumber, ISOSpeedRatings, FocalLength) right after JPEG SOI `0xFFD8`.
-fn inject_basic_exif(
+/// Formats current UTC timestamp as standard EXIF `"YYYY:MM:DD HH:MM:SS"` using
+/// Howard Hinnant's exact civil-from-days algorithm (zero external crate deps).
+fn exif_datetime_now() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs()) as i64;
+    let days = secs.div_euclid(86_400);
+    let sod = secs.rem_euclid(86_400);
+    let hh = sod / 3600;
+    let mm = (sod % 3600) / 60;
+    let ss = sod % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}:{m:02}:{d:02} {hh:02}:{mm:02}:{ss:02}")
+}
+
+/// Inserts a rich standard APP1 EXIF 2.32 segment (`Make`, `Model`, `Orientation`,
+/// `Software`, `DateTime`, `ExposureTime`, `FNumber`, `ISOSpeedRatings`,
+/// `DateTimeOriginal`, `FocalLength`, `FocalLengthIn35mmFilm`, `LensModel`) right
+/// after JPEG SOI `0xFFD8` with strictly sorted TIFF IFD tags.
+pub fn inject_basic_exif(
     jpeg: &[u8],
     device_name: &str,
     cam: &CameraProfile,
@@ -1209,21 +1614,15 @@ fn inject_basic_exif(
     let mut model = device_name.as_bytes().to_vec();
     model.push(0);
     let sw = b"OplusCam Linux\0";
-
-    // Build little-endian TIFF header + IFD0 (4 tags) + ExifIFD (4 tags).
-    let mut tiff = Vec::with_capacity(256);
-    tiff.extend_from_slice(b"II");
-    tiff.extend_from_slice(&42u16.to_le_bytes());
-    tiff.extend_from_slice(&8u32.to_le_bytes()); // offset to IFD0
-
-    // IFD0: 4 entries (Make, Model, Software, ExifIFDPointer) -> 2 + 4*12 + 4 = 54 bytes -> ends at 62
-    let ifd0_count: u16 = 4;
-    tiff.extend_from_slice(&ifd0_count.to_le_bytes());
-    let data_start: u32 = 8 + 2 + 4 * 12 + 4; // 62
-    let make_off = data_start;
-    let model_off = make_off + make.len() as u32;
-    let sw_off = model_off + model.len() as u32;
-    let exif_ifd_off = (sw_off + sw.len() as u32 + 1) & !1;
+    let dt_str = exif_datetime_now();
+    let mut datetime = dt_str.into_bytes();
+    datetime.push(0);
+    let mut lens_model = format!(
+        "{} {:.0}mm f/{:.1} ({})",
+        device_name, cam.equiv_35mm_mm, cam.aperture_f, cam.sensor_entity
+    )
+    .into_bytes();
+    lens_model.push(0);
 
     let push_entry = |buf: &mut Vec<u8>, tag: u16, ty: u16, cnt: u32, val: u32| {
         buf.extend_from_slice(&tag.to_le_bytes());
@@ -1231,47 +1630,243 @@ fn inject_basic_exif(
         buf.extend_from_slice(&cnt.to_le_bytes());
         buf.extend_from_slice(&val.to_le_bytes());
     };
+
+    // Little-endian TIFF header + IFD0 (6 sorted entries) + IFD0 strings + ExifIFD (7 sorted entries) + Exif payloads.
+    let mut tiff = Vec::with_capacity(512);
+    tiff.extend_from_slice(b"II");
+    tiff.extend_from_slice(&42u16.to_le_bytes());
+    tiff.extend_from_slice(&8u32.to_le_bytes()); // offset to IFD0
+
+    let ifd0_count: u16 = 6;
+    tiff.extend_from_slice(&ifd0_count.to_le_bytes());
+    let data_start: u32 = 8 + 2 + (ifd0_count as u32) * 12 + 4;
+    let make_off = data_start;
+    let model_off = make_off + make.len() as u32;
+    let sw_off = model_off + model.len() as u32;
+    let dt_off = sw_off + sw.len() as u32;
+    let exif_ifd_off = (dt_off + datetime.len() as u32 + 1) & !1;
+
+    // IFD0 tags in ascending order: Make, Model, Orientation=1, Software, DateTime, ExifIFDPointer.
     push_entry(&mut tiff, 0x010F, 2, make.len() as u32, make_off);
     push_entry(&mut tiff, 0x0110, 2, model.len() as u32, model_off);
+    push_entry(&mut tiff, 0x0112, 3, 1, 1); // Orientation = 1 (Top-Left upright)
     push_entry(&mut tiff, 0x0131, 2, sw.len() as u32, sw_off);
+    push_entry(&mut tiff, 0x0132, 2, datetime.len() as u32, dt_off);
     push_entry(&mut tiff, 0x8769, 4, 1, exif_ifd_off);
     tiff.extend_from_slice(&0u32.to_le_bytes()); // next IFD
 
     tiff.extend_from_slice(make);
     tiff.extend_from_slice(&model);
     tiff.extend_from_slice(sw);
+    tiff.extend_from_slice(&datetime);
     if tiff.len() & 1 != 0 {
         tiff.push(0);
     }
 
-    // ExifIFD: ExposureTime (0x829A), FNumber (0x829D), ISO (0x8827), FocalLength (0x920A)
-    let exif_count: u16 = 4;
+    // ExifIFD (7 sorted entries):
+    // ExposureTime (0x829A), FNumber (0x829D), ISOSpeedRatings (0x8827),
+    // DateTimeOriginal (0x9003), FocalLength (0x920A),
+    // FocalLengthIn35mmFilm (0xA405), LensModel (0xA434).
+    let exif_count: u16 = 7;
     tiff.extend_from_slice(&exif_count.to_le_bytes());
-    let rat_start = exif_ifd_off + 2 + 4 * 12 + 4;
+    let rat_start = exif_ifd_off + 2 + (exif_count as u32) * 12 + 4;
+    let lens_off = rat_start + 24;
+
     push_entry(&mut tiff, 0x829A, 5, 1, rat_start);
     push_entry(&mut tiff, 0x829D, 5, 1, rat_start + 8);
     push_entry(&mut tiff, 0x8827, 3, 1, iso.clamp(50, 64000));
+    push_entry(&mut tiff, 0x9003, 2, datetime.len() as u32, dt_off);
     push_entry(&mut tiff, 0x920A, 5, 1, rat_start + 16);
+    push_entry(
+        &mut tiff,
+        0xA405,
+        3,
+        1,
+        (cam.equiv_35mm_mm.round() as u32).clamp(1, 2000),
+    );
+    push_entry(&mut tiff, 0xA434, 2, lens_model.len() as u32, lens_off);
     tiff.extend_from_slice(&0u32.to_le_bytes());
 
-    // Rationals: exposure_us / 1_000_000, f_number * 100 / 100, focal_mm * 100 / 100
+    // Rationals: exposure_us / 1_000_000, f_number * 100 / 100, focal_mm * 100 / 100.
     tiff.extend_from_slice(&(exposure_us.clamp(10, 10_000_000) as u32).to_le_bytes());
     tiff.extend_from_slice(&1_000_000u32.to_le_bytes());
     tiff.extend_from_slice(&((cam.aperture_f * 100.0).round() as u32).to_le_bytes());
     tiff.extend_from_slice(&100u32.to_le_bytes());
     tiff.extend_from_slice(&((cam.focal_length_mm * 100.0).round() as u32).to_le_bytes());
     tiff.extend_from_slice(&100u32.to_le_bytes());
+    tiff.extend_from_slice(&lens_model);
 
+    inject_raw_app1_exif(jpeg, &tiff)
+}
+
+/// Inserts a raw TIFF EXIF payload as an APP1 (`0xFFE1`) segment right after JPEG SOI.
+pub fn inject_raw_app1_exif(jpeg: &[u8], tiff: &[u8]) -> Vec<u8> {
+    if jpeg.len() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8 {
+        return jpeg.to_vec();
+    }
     let payload_len = 6 + tiff.len(); // "Exif\0\0" + tiff
+    if payload_len + 2 > u16::MAX as usize {
+        return jpeg.to_vec();
+    }
     let seg_len = (payload_len + 2) as u16;
     let mut out = Vec::with_capacity(jpeg.len() + payload_len + 4);
     out.extend_from_slice(&jpeg[..2]);
     out.extend_from_slice(&[0xFF, 0xE1]);
     out.extend_from_slice(&seg_len.to_be_bytes());
     out.extend_from_slice(b"Exif\0\0");
-    out.extend_from_slice(&tiff);
+    out.extend_from_slice(tiff);
     out.extend_from_slice(&jpeg[2..]);
     out
+}
+
+/// Extracts the raw TIFF EXIF bytes from the first `Exif\0\0` APP1 segment of a JPEG.
+pub fn extract_jpeg_exif_tiff(jpeg: &[u8]) -> Option<Vec<u8>> {
+    if jpeg.len() < 12 || jpeg[0] != 0xFF || jpeg[1] != 0xD8 {
+        return None;
+    }
+    let mut pos = 2usize;
+    while pos + 4 <= jpeg.len() {
+        if jpeg[pos] != 0xFF {
+            break;
+        }
+        let marker = jpeg[pos + 1];
+        if marker == 0xDA || marker == 0xD9 {
+            break;
+        }
+        let len = u16::from_be_bytes([jpeg[pos + 2], jpeg[pos + 3]]) as usize;
+        if len < 2 || pos + 2 + len > jpeg.len() {
+            break;
+        }
+        let payload = &jpeg[pos + 4..pos + 2 + len];
+        if marker == 0xE1 && payload.len() > 14 && &payload[..6] == b"Exif\0\0" {
+            return Some(payload[6..].to_vec());
+        }
+        pos += 2 + len;
+    }
+    None
+}
+
+/// Parsed JPEG EXIF metadata fields for Gallery EXIF inspector and verification tests.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ParsedExif {
+    pub make: Option<String>,
+    pub model: Option<String>,
+    pub software: Option<String>,
+    pub orientation: Option<u16>,
+    pub date_time: Option<String>,
+    pub date_time_original: Option<String>,
+    pub lens_model: Option<String>,
+    pub exposure_time_s: Option<f64>,
+    pub f_number: Option<f64>,
+    pub iso: Option<u32>,
+    pub focal_length_mm: Option<f64>,
+    pub focal_length_35mm: Option<u16>,
+}
+
+/// Pure-Rust JPEG APP1/TIFF EXIF parser supporting both little-endian (`II`) and
+/// big-endian (`MM`) byte orders.
+pub fn parse_jpeg_exif(jpeg: &[u8]) -> Option<ParsedExif> {
+    let tiff = extract_jpeg_exif_tiff(jpeg)?;
+    if tiff.len() < 8 {
+        return None;
+    }
+    let le = match &tiff[..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let r16 = |off: usize| -> Option<u16> {
+        let s = tiff.get(off..off + 2)?;
+        Some(if le {
+            u16::from_le_bytes([s[0], s[1]])
+        } else {
+            u16::from_be_bytes([s[0], s[1]])
+        })
+    };
+    let r32 = |off: usize| -> Option<u32> {
+        let s = tiff.get(off..off + 4)?;
+        Some(if le {
+            u32::from_le_bytes([s[0], s[1], s[2], s[3]])
+        } else {
+            u32::from_be_bytes([s[0], s[1], s[2], s[3]])
+        })
+    };
+    let r_ascii = |cnt: u32, val_off: usize, raw_val: u32| -> Option<String> {
+        let n = cnt as usize;
+        if n == 0 {
+            return None;
+        }
+        let slice = if n <= 4 {
+            tiff.get(val_off..val_off + n)?
+        } else {
+            let off = raw_val as usize;
+            tiff.get(off..off + n)?
+        };
+        let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+        let s = String::from_utf8_lossy(&slice[..end]).trim().to_string();
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
+    };
+    let r_rat = |raw_val: u32| -> Option<f64> {
+        let off = raw_val as usize;
+        let num = r32(off)? as f64;
+        let den = r32(off + 4)? as f64;
+        if den > 0.0 {
+            Some(num / den)
+        } else {
+            None
+        }
+    };
+    let r_short = |val_off: usize| -> Option<u16> { r16(val_off) };
+
+    if r16(2)? != 42 {
+        return None;
+    }
+    let ifd0_off = r32(4)? as usize;
+    let mut parsed = ParsedExif::default();
+    let mut exif_ifd_off: Option<usize> = None;
+
+    let parse_ifd = |ifd_off: usize,
+                     parsed: &mut ParsedExif,
+                     exif_ptr: &mut Option<usize>| {
+        let Some(count) = r16(ifd_off) else {
+            return;
+        };
+        for i in 0..count as usize {
+            let eoff = ifd_off + 2 + i * 12;
+            let (Some(tag), Some(ty), Some(cnt), Some(val)) =
+                (r16(eoff), r16(eoff + 2), r32(eoff + 4), r32(eoff + 8))
+            else {
+                break;
+            };
+            match tag {
+                0x010F if ty == 2 => parsed.make = r_ascii(cnt, eoff + 8, val),
+                0x0110 if ty == 2 => parsed.model = r_ascii(cnt, eoff + 8, val),
+                0x0112 if ty == 3 => parsed.orientation = r_short(eoff + 8),
+                0x0131 if ty == 2 => parsed.software = r_ascii(cnt, eoff + 8, val),
+                0x0132 if ty == 2 => parsed.date_time = r_ascii(cnt, eoff + 8, val),
+                0x8769 if ty == 4 => *exif_ptr = Some(val as usize),
+                0x829A if ty == 5 => parsed.exposure_time_s = r_rat(val),
+                0x829D if ty == 5 => parsed.f_number = r_rat(val),
+                0x8827 if ty == 3 => parsed.iso = r_short(eoff + 8).map(u32::from),
+                0x9003 if ty == 2 => parsed.date_time_original = r_ascii(cnt, eoff + 8, val),
+                0x920A if ty == 5 => parsed.focal_length_mm = r_rat(val),
+                0xA405 if ty == 3 => parsed.focal_length_35mm = r_short(eoff + 8),
+                0xA434 if ty == 2 => parsed.lens_model = r_ascii(cnt, eoff + 8, val),
+                _ => {}
+            }
+        }
+    };
+
+    parse_ifd(ifd0_off, &mut parsed, &mut exif_ifd_off);
+    if let Some(ex_off) = exif_ifd_off {
+        let mut ignored = None;
+        parse_ifd(ex_off, &mut parsed, &mut ignored);
+    }
+    Some(parsed)
 }
 
 #[cfg(test)]
@@ -1303,5 +1898,79 @@ mod quad_bayer_tests {
         assert!((r[idx] - 0.33).abs() < 0.01, "R={}", r[idx]);
         assert!((g[idx] - 0.50).abs() < 0.01, "G={}", g[idx]);
         assert!((b[idx] - 0.31).abs() < 0.01, "B={}", b[idx]);
+    }
+
+    #[test]
+    fn portrait_bokeh_keeps_center_subject_sharp_and_blurs_background() {
+        let w = 96usize;
+        let h = 128usize;
+        let mut rgb = vec![0u8; w * h * 3];
+        // High-frequency checkerboard across entire frame (both subject center and background).
+        for y in 0..h {
+            for x in 0..w {
+                let v = if ((x / 2) + (y / 2)) % 2 == 0 {
+                    220u8
+                } else {
+                    40u8
+                };
+                let i = (y * w + x) * 3;
+                rgb[i] = v;
+                rgb[i + 1] = v;
+                rgb[i + 2] = v;
+            }
+        }
+        let region_contrast = |buf: &[u8], x0: usize, y0: usize, x1: usize, y1: usize| -> f64 {
+            let mut sum = 0.0;
+            let mut cnt = 0.0;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let a = buf[(y * w + x) * 3] as f64;
+                    let b = buf[(y * w + (x + 1).min(w - 1)) * 3] as f64;
+                    sum += (a - b).abs();
+                    cnt += 1.0;
+                }
+            }
+            sum / cnt.max(1.0)
+        };
+        let bg_before = region_contrast(&rgb, 4, 4, 24, 24);
+        let fg_before = region_contrast(&rgb, 40, 56, 56, 72);
+        apply_portrait_bokeh(&mut rgb, w, h, (0.5, 0.5));
+        let bg_after = region_contrast(&rgb, 4, 4, 24, 24);
+        let fg_after = region_contrast(&rgb, 40, 56, 56, 72);
+
+        assert!(
+            fg_after > fg_before * 0.85,
+            "foreground subject must remain crisp: before={fg_before} after={fg_after}"
+        );
+        assert!(
+            bg_after < bg_before * 0.55,
+            "background must be softly blurred: before={bg_before} after={bg_after}"
+        );
+    }
+
+    #[test]
+    fn enriched_exif_roundtrips_all_standard_fields() {
+        let toml_text = include_str!("../../../configs/profiles/realme-gt2-pro-ferrari.toml");
+        let profile = cam_core::DeviceProfile::from_toml_str(toml_text).unwrap();
+        let cam = profile.camera_by_role(cam_core::CameraRole::RearMain).unwrap();
+        let rgb = vec![128u8; 32 * 32 * 3];
+        let jpg = encode_rgb8_to_jpeg(&rgb, 32, 32, 92).unwrap();
+        let with_exif = inject_basic_exif(&jpg, &profile.device.name, cam, 4000, 200);
+        let parsed = parse_jpeg_exif(&with_exif).expect("valid EXIF");
+
+        assert_eq!(parsed.make.as_deref(), Some("realme"));
+        assert_eq!(parsed.model.as_deref(), Some("Realme GT2 Pro"));
+        assert_eq!(parsed.orientation, Some(1));
+        assert_eq!(parsed.software.as_deref(), Some("OplusCam Linux"));
+        assert!(parsed.date_time_original.as_deref().is_some_and(|s| s.len() == 19));
+        assert_eq!(parsed.iso, Some(200));
+        assert!((parsed.exposure_time_s.unwrap() - 0.004).abs() < 1e-6);
+        assert!((parsed.f_number.unwrap() - 1.8).abs() < 0.02);
+        assert!((parsed.focal_length_mm.unwrap() - 5.59).abs() < 0.02);
+        assert_eq!(parsed.focal_length_35mm, Some(24));
+        assert!(parsed
+            .lens_model
+            .as_deref()
+            .is_some_and(|s| s.contains("24mm") && s.contains("imx766")));
     }
 }

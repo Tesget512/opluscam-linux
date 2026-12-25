@@ -446,14 +446,24 @@ button.gallery-danger-btn {
     background-color: rgba(20, 20, 24, 0.94);
     border: 1px solid rgba(255, 255, 255, 0.14);
     border-radius: 20px;
-    padding: 18px 22px;
-    margin: 16px;
+    padding: 16px 20px;
+    margin: 14px;
+}
+
+.gallery-info-header {
+    color: #ffc800;
+    font-size: 15px;
+    font-weight: 700;
 }
 
 .gallery-info-text {
     color: rgba(255, 255, 255, 0.90);
-    font-size: 15.5px;
+    font-size: 14.5px;
     line-height: 1.5;
+}
+
+.vf-switching {
+    opacity: 0.78;
 }
 
 .debug-hud {

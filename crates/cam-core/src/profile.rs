@@ -101,6 +101,38 @@ pub struct DistortionModel {
     pub k2: f32,
     pub k3: f32,
     pub k4: f32,
+    /// Optional factory per-radius distortion scale LUT (`theta_d / theta`) sampled
+    /// uniformly across `theta in [0 .. fov_deg/2]` (derived from `distortionParams.bin`).
+    #[serde(default)]
+    pub radial_lut: Vec<f32>,
+}
+
+impl DistortionModel {
+    /// Evaluates distorted incidence angle `theta_d` from rectilinear incidence
+    /// angle `theta` (radians) using either the per-radius calibrated LUT when
+    /// present or the full 4-term Kannala-Brandt odd polynomial `k1..k4`.
+    #[inline]
+    pub fn map_theta(&self, theta: f32) -> f32 {
+        if !self.radial_lut.is_empty() {
+            let max_theta = (self.fov_deg.clamp(40.0, 175.0) * 0.5).to_radians();
+            let u = (theta / max_theta.max(1e-4)).clamp(0.0, 1.0);
+            let n = self.radial_lut.len();
+            if n == 1 {
+                return theta * self.radial_lut[0];
+            }
+            let pos = u * (n - 1) as f32;
+            let idx = (pos.floor() as usize).min(n - 2);
+            let frac = pos - idx as f32;
+            let scale =
+                self.radial_lut[idx] + (self.radial_lut[idx + 1] - self.radial_lut[idx]) * frac;
+            return theta * scale;
+        }
+        let t2 = theta * theta;
+        let t4 = t2 * t2;
+        let t6 = t4 * t2;
+        let t8 = t4 * t4;
+        theta * (1.0 + self.k1 * t2 + self.k2 * t4 + self.k3 * t6 + self.k4 * t8)
+    }
 }
 
 /// One declarative sensor readout mode (e.g. 4:3 Photo 30fps, 16:9 4K60 Video,
@@ -435,5 +467,11 @@ mod tests {
         );
         assert!(uw.is_quad_bayer_mode(8160, 6144));
         assert!(!uw.is_quad_bayer_mode(4080, 3072));
+        let dist = uw.distortion.as_ref().expect("ultrawide distortion model");
+        assert!(dist.radial_lut.len() >= 17);
+        assert!((dist.map_theta(0.0) - 0.0).abs() < 1e-6);
+        let th_mid = dist.map_theta(0.6);
+        let th_edge = dist.map_theta(1.1);
+        assert!(th_mid > 0.5 && th_edge > th_mid);
     }
 }

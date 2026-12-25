@@ -490,8 +490,21 @@ fn build_uniforms(raw: &RawFrame, cfg: &IspConfig, dst_w: u32, dst_h: u32) -> Pr
             cfg.hdr_preview_strength.clamp(0.0, 1.0),
             cfg.luma_nr_strength.clamp(0.0, 1.0),
             cfg.chroma_nr_strength.clamp(0.0, 1.0),
-            0.0,
+            cfg.eis_roll_rad.clamp(-0.08, 0.08),
         ],
+    }
+}
+
+/// Computes coalesced Vulkan workgroup dispatch `(gx, gy)` for `preview_fast` /
+/// `nv12_to_preview_rgba`: swaps X/Y workgroups when `rotation_cw == 90 || 270`
+/// so `lid.x` sweeps horizontally along landscape sensor/NV12 scanlines.
+#[inline]
+fn preview_dispatch_groups(dst_w: u32, dst_h: u32, rotation_cw: u32) -> (u32, u32) {
+    let rot = rotation_cw % 360;
+    if rot == 90 || rot == 270 {
+        (dst_h.div_ceil(16), dst_w.div_ceil(16))
+    } else {
+        (dst_w.div_ceil(16), dst_h.div_ceil(16))
     }
 }
 
@@ -1841,11 +1854,13 @@ impl VulkanPreviewIsp {
                 self.uniform_buf.ptr,
                 std::mem::size_of::<PreviewUniformsGpu>(),
             );
-            std::ptr::write_bytes(
-                self.stats_buf.ptr,
-                0,
-                std::mem::size_of::<PreviewStatsGpu>(),
-            );
+            if !cfg.skip_stats {
+                std::ptr::write_bytes(
+                    self.stats_buf.ptr,
+                    0,
+                    std::mem::size_of::<PreviewStatsGpu>(),
+                );
+            }
         }
 
         unsafe {
@@ -1872,12 +1887,8 @@ impl VulkanPreviewIsp {
                 &[self.preview_desc_set],
                 &[],
             );
-            self.device.cmd_dispatch(
-                self.command_buffer,
-                dst_w.div_ceil(16),
-                dst_h.div_ceil(16),
-                1,
-            );
+            let (gx, gy) = preview_dispatch_groups(dst_w, dst_h, cfg.rotation_cw);
+            self.device.cmd_dispatch(self.command_buffer, gx, gy, 1);
             self.device
                 .end_command_buffer(self.command_buffer)
                 .map_err(|e| IspError::VulkanUnavailable(format!("end_command_buffer: {e}")))?;
@@ -1896,11 +1907,15 @@ impl VulkanPreviewIsp {
         }
 
         let mut rgba8 = vec![0u8; out_bytes as usize];
-        let gpu_stats = unsafe {
+        unsafe {
             std::ptr::copy_nonoverlapping(self.out_buf.ptr, rgba8.as_mut_ptr(), out_bytes as usize);
-            std::ptr::read(self.stats_buf.ptr.cast::<PreviewStatsGpu>())
+        }
+        let stats = if cfg.skip_stats {
+            FrameStats::default()
+        } else {
+            let gpu_stats = unsafe { std::ptr::read(self.stats_buf.ptr.cast::<PreviewStatsGpu>()) };
+            decode_gpu_stats(&gpu_stats)
         };
-        let stats = decode_gpu_stats(&gpu_stats);
         let nv12 = if cfg.emit_nv12 {
             Some(rgba8_to_nv12_bt709(
                 &rgba8,
@@ -2078,8 +2093,8 @@ impl VulkanPreviewIsp {
                 &[self.tap_desc_set],
                 &[],
             );
-            self.device
-                .cmd_dispatch(self.command_buffer, pw.div_ceil(16), ph.div_ceil(16), 1);
+            let (gx, gy) = preview_dispatch_groups(pw, ph, preview_cfg.rotation_cw);
+            self.device.cmd_dispatch(self.command_buffer, gx, gy, 1);
 
             self.device
                 .end_command_buffer(self.command_buffer)
@@ -2288,8 +2303,8 @@ impl VulkanPreviewIsp {
                 &[self.tap_desc_set],
                 &[],
             );
-            self.device
-                .cmd_dispatch(self.command_buffer, pw.div_ceil(16), ph.div_ceil(16), 1);
+            let (gx, gy) = preview_dispatch_groups(pw, ph, preview_cfg.rotation_cw);
+            self.device.cmd_dispatch(self.command_buffer, gx, gy, 1);
 
             self.device
                 .end_command_buffer(self.command_buffer)
@@ -2404,12 +2419,8 @@ impl VulkanPreviewIsp {
                 &[desc_set],
                 &[],
             );
-            self.device.cmd_dispatch(
-                self.command_buffer,
-                dst_w.div_ceil(16),
-                dst_h.div_ceil(16),
-                1,
-            );
+            let (gx, gy) = preview_dispatch_groups(dst_w, dst_h, cfg.rotation_cw);
+            self.device.cmd_dispatch(self.command_buffer, gx, gy, 1);
             self.device
                 .end_command_buffer(self.command_buffer)
                 .map_err(|e| IspError::VulkanUnavailable(format!("end_command_buffer: {e}")))?;
@@ -2610,8 +2621,8 @@ impl VulkanPreviewIsp {
                 &[self.tap_desc_set],
                 &[],
             );
-            self.device
-                .cmd_dispatch(self.command_buffer, pw.div_ceil(16), ph.div_ceil(16), 1);
+            let (gx, gy) = preview_dispatch_groups(pw, ph, preview_cfg.rotation_cw);
+            self.device.cmd_dispatch(self.command_buffer, gx, gy, 1);
 
             self.device
                 .end_command_buffer(self.command_buffer)

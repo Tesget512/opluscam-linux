@@ -128,7 +128,8 @@ pub fn build_bitstream_remuxer_args(
             "-b:a".into(),
             "128k".into(),
             "-af".into(),
-            "aresample=async=1:first_pts=0".into(),
+            "highpass=f=80,alimiter=limit=0.95:attack=5:release=50,aresample=async=1:first_pts=0"
+                .into(),
             "-shortest".into(),
         ]);
     }
@@ -1345,6 +1346,11 @@ mod tests {
         assert!(
             args.iter().any(|a| a.contains("first_pts=0")),
             "audio filter should anchor PTS at 0 matching 0-based genpts video: {args:?}"
+        );
+        assert!(
+            args.iter()
+                .any(|a| a.contains("highpass=f=80") && a.contains("alimiter=")),
+            "audio filter should include wind-noise highpass and soft limiter: {args:?}"
         );
         assert!(args.iter().any(|a| a == "-avoid_negative_ts"));
         assert!(args.iter().any(|a| a == "-max_interleave_delta"));

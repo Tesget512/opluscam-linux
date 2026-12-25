@@ -24,13 +24,14 @@ use crate::sensor_level::AttitudeMonitor;
 use crate::state::CameraUiState;
 use crate::viewfinder::{DmabufFrameDesc, ViewfinderTransport};
 use cam_backend::{
-    CameraBackend, CaptureControls, GyroEisController, GyroEisFilter, MockReplayBackend,
-    MockSceneConfig, StreamFormat, V4l2McBackend,
+    CameraBackend, CaptureControls, EisTransform, GyroEisController, GyroEisFilter,
+    MockReplayBackend, MockSceneConfig, StreamFormat, V4l2McBackend,
 };
 use cam_core::{
     AeState, AspectRatio, AwbController, AwbGains, CameraMode, CameraRole, ColorFilter,
     DeviceProfile, FlashMode, FocalPreset, FrameStats, GridStyle, HybridAfController,
-    HybridAfPhase, SensorCalibration, StillFormat, StreamIntent, VideoCodec, VideoProfile,
+    HybridAfPhase, RawFrame, SensorCalibration, StillFormat, StreamIntent, VideoCodec,
+    VideoProfile,
 };
 use cam_isp::{IspConfig, LensShadingGrid, DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR};
 use cam_photo::capture::encode_rgba8_to_jpeg;
@@ -45,6 +46,7 @@ use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::AdwApplicationWindowExt;
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -200,6 +202,7 @@ enum WorkerEvent {
     Toast(String),
     RecordingState(bool),
     MediaSaved(PathBuf, Option<SquareThumb>),
+    SwitchingLens(bool),
 }
 
 // ============================================================================
@@ -278,15 +281,15 @@ fn set_pro_btn_text(btn: &gtk4::Button, title: &str, val: &str) {
     }
 }
 
-/// Computes industry-standard upright viewfinder dimensions differentiated by
-/// Photo vs. Video mode and target FPS (NEVER 4K on the viewfinder!).
-/// - Photo (30fps): razor-sharp native 1080px short-edge (`1080x1440` 4:3, etc.).
-/// - 60fps Video (`1080p60` / `4K60` / `720p60`): `720x1280` (16:9) for locked 60fps.
-/// - 30fps Video (`1080p30` / `4K30` / `21:9 Cinema`): `900x1600` (16:9) / `688x1600` (21:9).
+/// Computes exact RMX3301 stock upright viewfinder dimensions (4-pixel width
+/// aligned for 16-byte RGBA8, NEVER 4K on the viewfinder):
+/// - Photo / Portrait / Night / Pro (4:3): `1080x1440` (`specific_preview_ratio_size.standard`).
+/// - Video 1080P30/60 & 4K30/60 (16:9): `1080x1920` (`support_default_preview_sizes = 1920x1080`).
+/// - 1:1 / Full / 21:9: `1200x1200` / `1080x2412` / `1080x2520`.
 pub(crate) fn preview_dims_for_mode(
     aspect: AspectRatio,
-    is_video: bool,
-    target_fps: u32,
+    _is_video: bool,
+    _target_fps: u32,
     is_vulkan: bool,
 ) -> (u32, u32) {
     if !is_vulkan {
@@ -298,32 +301,23 @@ pub(crate) fn preview_dims_for_mode(
             AspectRatio::Full => (432, 960),
         };
     }
-    if is_video {
-        if target_fps >= 50 {
-            match aspect {
-                AspectRatio::Ratio4x3 => (720, 960),
-                AspectRatio::Ratio1x1 => (720, 720),
-                AspectRatio::Ratio16x9 => (720, 1280),
-                AspectRatio::Ratio21x9 => (552, 1280),
-                AspectRatio::Full => (576, 1280),
-            }
-        } else {
-            match aspect {
-                AspectRatio::Ratio4x3 => (900, 1200),
-                AspectRatio::Ratio1x1 => (900, 900),
-                AspectRatio::Ratio16x9 => (900, 1600),
-                AspectRatio::Ratio21x9 => (688, 1600),
-                AspectRatio::Full => (720, 1600),
-            }
-        }
-    } else {
-        match aspect {
-            AspectRatio::Ratio4x3 => (1080, 1440),
-            AspectRatio::Ratio1x1 => (1080, 1080),
-            AspectRatio::Ratio16x9 => (1080, 1920),
-            AspectRatio::Ratio21x9 => (824, 1920),
-            AspectRatio::Full => (864, 1920),
-        }
+    match aspect {
+        AspectRatio::Ratio4x3 => (1080, 1440),
+        AspectRatio::Ratio1x1 => (1200, 1200),
+        AspectRatio::Ratio16x9 => (1080, 1920),
+        AspectRatio::Ratio21x9 => (1080, 2520),
+        AspectRatio::Full => (1080, 2412),
+    }
+}
+
+/// 35mm-equivalent focal length for each Realme GT2 Pro camera role, used for
+/// dynamic per-lens EIS FOV scaling.
+fn equiv_35mm_for_role(role: CameraRole) -> f32 {
+    match role {
+        CameraRole::RearUltrawide => 15.0,
+        CameraRole::RearWide => 24.0,
+        CameraRole::RearMicroscope => 24.0,
+        CameraRole::Front => 26.0,
     }
 }
 
@@ -347,11 +341,10 @@ struct SteinerGyroEis {
     claimed: Cell<bool>,
     active: Arc<AtomicBool>,
     filter: Arc<Mutex<GyroEisFilter>>,
-    shared_offset: Arc<Mutex<(f32, f32)>>,
 }
 
 impl SteinerGyroEis {
-    fn try_connect(shared_offset: Arc<Mutex<(f32, f32)>>) -> Option<Self> {
+    fn try_connect(filter: Arc<Mutex<GyroEisFilter>>) -> Option<Self> {
         let proxy = gio::DBusProxy::for_bus_sync(
             gio::BusType::System,
             gio::DBusProxyFlags::NONE,
@@ -370,11 +363,9 @@ impl SteinerGyroEis {
             return None;
         }
         let active = Arc::new(AtomicBool::new(false));
-        let filter = Arc::new(Mutex::new(GyroEisFilter::default()));
         let last_ts = RefCell::new(None::<Instant>);
         let active_cb = Arc::clone(&active);
         let filter_cb = Arc::clone(&filter);
-        let off_cb = Arc::clone(&shared_offset);
         proxy.connect_local("g-properties-changed", false, move |args| {
             if !active_cb.load(Ordering::Relaxed) {
                 *last_ts.borrow_mut() = None;
@@ -382,7 +373,7 @@ impl SteinerGyroEis {
             }
             let changed = args.get(1).and_then(|v| v.get::<glib::Variant>().ok())?;
             let dict = glib::VariantDict::new(Some(&changed));
-            if let Ok(Some((wx, wy, _wz))) = dict.lookup::<(f64, f64, f64)>("RotationRate") {
+            if let Ok(Some((wx, wy, wz))) = dict.lookup::<(f64, f64, f64)>("RotationRate") {
                 let now = Instant::now();
                 let dt = {
                     let mut prev = last_ts.borrow_mut();
@@ -393,10 +384,7 @@ impl SteinerGyroEis {
                     d
                 };
                 if let Ok(mut f) = filter_cb.lock() {
-                    let uv = f.update(wx as f32, wy as f32, dt);
-                    if let Ok(mut g) = off_cb.lock() {
-                        *g = uv;
-                    }
+                    let _ = f.update_3dof_at(wx as f32, wy as f32, wz as f32, dt, now);
                 }
             }
             None
@@ -406,7 +394,6 @@ impl SteinerGyroEis {
             claimed: Cell::new(false),
             active,
             filter,
-            shared_offset,
         })
     }
 
@@ -440,9 +427,6 @@ impl SteinerGyroEis {
             if let Ok(mut f) = self.filter.lock() {
                 f.reset();
             }
-            if let Ok(mut g) = self.shared_offset.lock() {
-                *g = (0.0, 0.0);
-            }
         }
     }
 }
@@ -450,6 +434,146 @@ impl SteinerGyroEis {
 impl Drop for SteinerGyroEis {
     fn drop(&mut self) {
         self.set_active(false);
+    }
+}
+
+/// Non-blocking fail-silent haptic feedback client over Denial's `org.hapticd`
+/// system D-Bus service (`/org/hapticd/Haptics`, `org.hapticd.Haptics1`).
+struct HapticFeedback {
+    proxy: gio::DBusProxy,
+}
+
+impl HapticFeedback {
+    fn try_connect() -> Option<Self> {
+        let proxy = gio::DBusProxy::for_bus_sync(
+            gio::BusType::System,
+            gio::DBusProxyFlags::DO_NOT_LOAD_PROPERTIES
+                | gio::DBusProxyFlags::DO_NOT_CONNECT_SIGNALS,
+            None,
+            "org.hapticd",
+            "/org/hapticd/Haptics",
+            "org.hapticd.Haptics1",
+            gio::Cancellable::NONE,
+        )
+        .ok()?;
+        Some(Self { proxy })
+    }
+
+    fn play_pattern(&self, pattern: &[(u32, f64)]) {
+        let pat: Vec<(u32, f64)> = pattern.to_vec();
+        let args = ("", pat).to_variant();
+        self.proxy.call(
+            "PlayPattern",
+            Some(&args),
+            gio::DBusCallFlags::NONE,
+            150,
+            gio::Cancellable::NONE,
+            |_| {},
+        );
+    }
+
+    fn shutter_click(&self) {
+        self.play_pattern(&[(16, 0.55)]);
+    }
+
+    fn video_toggle(&self, starting: bool) {
+        if starting {
+            self.play_pattern(&[(18, 0.65)]);
+        } else {
+            self.play_pattern(&[(14, 0.48), (32, 0.0), (14, 0.36)]);
+        }
+    }
+}
+
+/// Bounded Zero-Shutter-Lag (ZSL) RAW10 ring buffer holding the last few preview
+/// frames with sharpness & timestamp metadata. Recycles backing `Vec<u8>` buffers
+/// to prevent per-frame heap churn during live Photo/Portrait/Night preview.
+const ZSL_RING_CAPACITY: usize = 5;
+const ZSL_MAX_AGE: Duration = Duration::from_millis(850);
+
+struct ZslEntry {
+    raw: RawFrame,
+    captured_at: Instant,
+    sharpness: f32,
+}
+
+struct ZslRingBuffer {
+    entries: VecDeque<ZslEntry>,
+    max_entries: usize,
+}
+
+impl ZslRingBuffer {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            entries: VecDeque::with_capacity(max_entries + 1),
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Reclaims the oldest buffer when the ring is full so the caller can reuse its
+    /// heap allocation without allocating a fresh 15 MiB vector on every preview frame.
+    fn take_recycle_buf(&mut self) -> Vec<u8> {
+        if self.entries.len() >= self.max_entries {
+            self.entries
+                .pop_front()
+                .map(|mut e| {
+                    e.raw.data.clear();
+                    e.raw.data
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn push(&mut self, raw: RawFrame, captured_at: Instant) {
+        while self.entries.len() >= self.max_entries {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(ZslEntry {
+            raw,
+            captured_at,
+            sharpness: 0.0,
+        });
+    }
+
+    fn set_latest_sharpness(&mut self, sharpness: f32) {
+        if let Some(back) = self.entries.back_mut() {
+            back.sharpness = sharpness;
+        }
+    }
+
+    /// Consumes up to `count` freshest valid frames matching `(exp_w, exp_h)` and
+    /// orders them sharpest-first so index `0` is the crispest burst reference.
+    fn take_fresh_best(&mut self, count: usize, exp_w: u32, exp_h: u32) -> Vec<RawFrame> {
+        if count == 0 {
+            return Vec::new();
+        }
+        let mut valid: Vec<ZslEntry> = self
+            .entries
+            .drain(..)
+            .filter(|e| {
+                e.captured_at.elapsed() <= ZSL_MAX_AGE
+                    && e.raw.width == exp_w
+                    && e.raw.height == exp_h
+                    && !e.raw.data.is_empty()
+            })
+            .collect();
+        if valid.len() > count {
+            // Keep the newest `count` frames, then sort sharpest-first.
+            let drop_n = valid.len() - count;
+            valid.drain(..drop_n);
+        }
+        valid.sort_by(|a, b| {
+            b.sharpness
+                .partial_cmp(&a.sharpness)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        valid.into_iter().map(|e| e.raw).collect()
     }
 }
 
@@ -524,6 +648,8 @@ struct CameraRuntime {
     last_timelapse_push: Option<Instant>,
     pending_video_snap: bool,
     eis_offset: (f32, f32),
+    eis_roll_rad: f32,
+    zsl_ring: ZslRingBuffer,
     hdr_preview_strength: f32,
     fps_counter: u32,
     fps_tick: Instant,
@@ -559,6 +685,7 @@ impl CameraRuntime {
     ) {
         let role = self.state.focal.target_role();
         let intent = Self::desired_stream_intent_for(&self.state);
+        self.zsl_ring.clear();
         let _ = self.backend.stop_stream();
         if let Err(e) = self.backend.select_camera(role) {
             let _ = event_tx.send(WorkerEvent::Toast(format!("切换镜头失败: {e}")));
@@ -731,6 +858,7 @@ impl CameraRuntime {
         } else {
             (0.0, 0.0)
         };
+        let eis_roll_rad = if eis_active { self.eis_roll_rad } else { 0.0 };
         let fp = self.state.focus_point.map_or((0.5, 0.5), |p| (p.x, p.y));
         let tuning = &self.awb.calibration.tuning;
         IspConfig {
@@ -743,6 +871,7 @@ impl CameraRuntime {
                 c.is_quad_bayer_mode(self.active_stream_fmt.width, self.active_stream_fmt.height)
             }),
             eis_offset,
+            eis_roll_rad,
             sharpen_strength: if is_video_pipe {
                 tuning.sharpen_video
             } else {
@@ -806,13 +935,19 @@ impl CameraRuntime {
 
         let mut frames = Vec::new();
         let mut ref_index = 0usize;
+        let exp_w = self.active_stream_fmt.width;
+        let exp_h = self.active_stream_fmt.height;
 
         if mode == CameraMode::Night && !is_manual {
-            // Night Mode: 4x base/long shadow frames + 2x short highlight-rescue frames.
+            // Night Mode: seed up to 2 sharpest ZSL base frames immediately, then capture
+            // remaining shadow frames + 2x short highlight-rescue frames.
             let _ = event_tx.send(WorkerEvent::Toast("夜景多帧融合中，请拿稳手机…".into()));
-            for _ in 0..4 {
+            frames.extend(self.zsl_ring.take_fresh_best(2, exp_w, exp_h));
+            while frames.len() < 4 {
                 if let Ok(f) = self.backend.next_frame() {
                     frames.push(f);
+                } else {
+                    break;
                 }
             }
             let (sh_exp, sh_gain, _) = self.ae.split_total(base_exp_prod * 0.25);
@@ -837,11 +972,16 @@ impl CameraRuntime {
         ) && self.state.hdr_enabled
             && !is_manual
         {
-            // HDR+ Photo: 4x base frames in dim indoor light (2x in daylight) + 1x -2EV highlight-rescue bracket
+            // Zero-Shutter-Lag HDR+ Photo: consume freshest sharp base frames directly
+            // from the ZSL ring (eliminating the 150-400 ms base burst freeze!), then
+            // capture only the single -2EV highlight-rescue bracket.
             let base_frames = if self.ae.analogue_gain >= 6.0 { 4 } else { 2 };
-            for _ in 0..base_frames {
+            frames.extend(self.zsl_ring.take_fresh_best(base_frames, exp_w, exp_h));
+            while frames.len() < base_frames {
                 if let Ok(f) = self.backend.next_frame() {
                     frames.push(f);
+                } else {
+                    break;
                 }
             }
             let (sh_exp, sh_gain, _) = self.ae.split_total(base_exp_prod * 0.25);
@@ -865,9 +1005,14 @@ impl CameraRuntime {
             } else {
                 2
             };
-            for _ in 0..count {
+            if !matches!(mode, CameraMode::HiRes | CameraMode::Pro) {
+                frames.extend(self.zsl_ring.take_fresh_best(count, exp_w, exp_h));
+            }
+            while frames.len() < count {
                 if let Ok(f) = self.backend.next_frame() {
                     frames.push(f);
+                } else {
+                    break;
                 }
             }
         }
@@ -1069,7 +1214,7 @@ fn spawn_camera_worker(
     event_tx: mpsc::Sender<WorkerEvent>,
     latest_frame: Arc<Mutex<Option<LiveFrame>>>,
     use_dmabuf_vf: Arc<AtomicBool>,
-    steiner_eis_offset: Arc<Mutex<(f32, f32)>>,
+    steiner_eis_filter: Arc<Mutex<GyroEisFilter>>,
     eis_wanted: Arc<AtomicBool>,
     has_steiner_gyro: bool,
 ) -> JoinHandle<()> {
@@ -1118,6 +1263,8 @@ fn spawn_camera_worker(
             last_timelapse_push: None,
             pending_video_snap: false,
             eis_offset: (0.0, 0.0),
+            eis_roll_rad: 0.0,
+            zsl_ring: ZslRingBuffer::new(ZSL_RING_CAPACITY),
             hdr_preview_strength: 0.0,
             fps_counter: 0,
             fps_tick: Instant::now(),
@@ -1143,7 +1290,9 @@ fn spawn_camera_worker(
                                 != (rt.state.mode == CameraMode::Night);
                         rt.state = *new_st;
                         if need_reopen {
+                            let _ = event_tx.send(WorkerEvent::SwitchingLens(true));
                             rt.open_active_camera(&mut isp, &event_tx);
+                            let _ = event_tx.send(WorkerEvent::SwitchingLens(false));
                         } else {
                             if mode_changed {
                                 if rt.state.mode == CameraMode::Night {
@@ -1203,13 +1352,41 @@ fn spawn_camera_worker(
                 }
             }
 
-            let raw = match isp.capture_raw_into_isp(rt.backend.as_mut()) {
+            let want_zsl = !rt.state.is_video_shutter()
+                && !matches!(rt.state.mode, CameraMode::HiRes | CameraMode::Pro)
+                && rt.recorder.is_none();
+            let mut zsl_buf = if want_zsl {
+                rt.zsl_ring.take_recycle_buf()
+            } else {
+                Vec::new()
+            };
+            let raw = match if want_zsl {
+                isp.capture_raw_into_isp_with_zsl(rt.backend.as_mut(), Some(&mut zsl_buf))
+            } else {
+                isp.capture_raw_into_isp(rt.backend.as_mut())
+            } {
                 Ok(f) => f,
                 Err(_) => {
                     thread::sleep(Duration::from_millis(20));
                     continue;
                 }
             };
+            let frame_ts = Instant::now();
+            if want_zsl && !zsl_buf.is_empty() {
+                let zsl_raw = RawFrame {
+                    width: raw.width,
+                    height: raw.height,
+                    bytes_per_line: raw.bytes_per_line,
+                    bayer: raw.bayer,
+                    black_level: raw.black_level,
+                    white_level: raw.white_level,
+                    exposure_us: raw.exposure_us,
+                    analogue_gain: raw.analogue_gain,
+                    timestamp_ns: raw.timestamp_ns,
+                    data: zsl_buf,
+                };
+                rt.zsl_ring.push(zsl_raw, frame_ts);
+            }
 
             let cam_rot = rt
                 .backend
@@ -1232,24 +1409,37 @@ fn spawn_camera_worker(
                 preview_dims_for_mode(aspect, is_video_pipe, video_target_fps, is_vulkan_isp)
             };
 
-            // Live Hardware Gyroscope EIS (STRICTLY Video mode with eis_enabled && !front).
+            // Live 3-DOF Hardware Gyroscope EIS (STRICTLY Video mode with eis_enabled && !front)
+            // with dynamic per-lens / per-zoom FOV scaling and frame-timestamp interpolation.
             let eis_active =
                 is_video_pipe && rt.state.eis_enabled && rt.active_role != CameraRole::Front;
             eis_wanted.store(eis_active, Ordering::Relaxed);
             if let Some(iio) = &iio_gyro {
                 iio.set_active(eis_active);
             }
-            rt.eis_offset = if eis_active {
-                let (du, dv) = if has_steiner_gyro {
-                    steiner_eis_offset.lock().map(|g| *g).unwrap_or((0.0, 0.0))
+            if eis_active {
+                let equiv_mm = equiv_35mm_for_role(rt.active_role);
+                let dzoom = rt.state.effective_digital_zoom();
+                let aspect_wh = pw as f32 / ph.max(1) as f32;
+                let tf: EisTransform = if has_steiner_gyro {
+                    steiner_eis_filter
+                        .lock()
+                        .map(|mut f| {
+                            f.set_fov_for_lens(equiv_mm, dzoom, aspect_wh);
+                            f.sample_at(frame_ts)
+                        })
+                        .unwrap_or_default()
+                } else if let Some(iio) = iio_gyro.as_ref() {
+                    iio.set_fov_for_lens(equiv_mm, dzoom, aspect_wh);
+                    iio.current_transform()
                 } else {
-                    iio_gyro
-                        .as_ref()
-                        .map_or((0.0, 0.0), GyroEisController::current_offset)
+                    EisTransform::default()
                 };
-                map_portrait_eis_to_sensor_uv(du, dv, cam_rot)
+                rt.eis_offset = map_portrait_eis_to_sensor_uv(tf.offset_u, tf.offset_v, cam_rot);
+                rt.eis_roll_rad = tf.roll_rad;
             } else {
-                (0.0, 0.0)
+                rt.eis_offset = (0.0, 0.0);
+                rt.eis_roll_rad = 0.0;
             };
 
             let mut cfg = rt.build_isp_config(cam_rot, false);
@@ -1469,6 +1659,9 @@ fn spawn_camera_worker(
 
             if !skip_stats {
                 cached_stats = out.stats.clone();
+                if want_zsl {
+                    rt.zsl_ring.set_latest_sharpness(out.stats.sharpness);
+                }
                 // OPLUS Live Auto-HDR dynamic-range detector (Photo mode only):
                 // smoothly ramps local shadow lift & highlight protection when raw p96
                 // is bright relative to mean luminance.
@@ -1752,12 +1945,18 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
         let (event_tx, event_rx) = mpsc::channel::<WorkerEvent>();
         let latest_frame: Arc<Mutex<Option<LiveFrame>>> = Arc::new(Mutex::new(None));
         let use_dmabuf_vf = Arc::new(AtomicBool::new(cfg!(all(unix, feature = "vulkan"))));
-        let steiner_eis_offset: Arc<Mutex<(f32, f32)>> = Arc::new(Mutex::new((0.0, 0.0)));
+        let steiner_eis_filter: Arc<Mutex<GyroEisFilter>> =
+            Arc::new(Mutex::new(GyroEisFilter::default()));
         let eis_wanted = Arc::new(AtomicBool::new(false));
         let steiner_gyro = if is_audit {
             None
         } else {
-            SteinerGyroEis::try_connect(Arc::clone(&steiner_eis_offset)).map(Rc::new)
+            SteinerGyroEis::try_connect(Arc::clone(&steiner_eis_filter)).map(Rc::new)
+        };
+        let haptics = if is_audit {
+            None
+        } else {
+            HapticFeedback::try_connect().map(Rc::new)
         };
         let has_steiner_gyro = steiner_gyro.is_some();
 
@@ -1771,7 +1970,7 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
                 event_tx,
                 Arc::clone(&latest_frame),
                 Arc::clone(&use_dmabuf_vf),
-                Arc::clone(&steiner_eis_offset),
+                Arc::clone(&steiner_eis_filter),
                 Arc::clone(&eis_wanted),
                 has_steiner_gyro,
             ))))
@@ -3460,21 +3659,28 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
             let hud_state = Rc::clone(&hud_state);
             let hud_area = hud_area.clone();
             let attitude = Rc::clone(&attitude);
+            let haptics_s = haptics.as_ref().map(Rc::clone);
             let cmd_tx = cmd_tx.clone();
             btn_shutter.connect_clicked(move |_| {
                 shutter_vis_c.borrow_mut().pressed = false;
                 shutter_area_c.queue_draw();
-                let (is_vid, timer_sec) = {
+                let (is_vid, was_rec, timer_sec) = {
                     let st = ui_state.borrow();
-                    (st.is_video_shutter(), st.timer_sec)
+                    (st.is_video_shutter(), st.recording, st.timer_sec)
                 };
                 if is_vid {
+                    if let Some(h) = haptics_s.as_ref() {
+                        h.video_toggle(!was_rec);
+                    }
                     let rot = attitude
                         .as_ref()
                         .as_ref()
                         .map_or(90, |a| a.snapshot().video_rotation_deg);
                     let _ = cmd_tx.send(WorkerCommand::ToggleRecording { rotation_deg: rot });
                 } else if timer_sec == 0 {
+                    if let Some(h) = haptics_s.as_ref() {
+                        h.shutter_click();
+                    }
                     hud_state.borrow_mut().shutter_flash_at = Some(Instant::now());
                     hud_area.queue_draw();
                     let _ = cmd_tx.send(WorkerCommand::CaptureStill);
@@ -3485,9 +3691,13 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
                     let hs = Rc::clone(&hud_state);
                     let ha = hud_area.clone();
                     let tx = cmd_tx.clone();
+                    let haptics_t = haptics_s.as_ref().map(Rc::clone);
                     glib::timeout_add_local(Duration::from_secs(1), move || {
                         let cur = rem.get();
                         if cur <= 1 {
+                            if let Some(h) = haptics_t.as_ref() {
+                                h.shutter_click();
+                            }
                             {
                                 let mut h = hs.borrow_mut();
                                 h.countdown_value = None;
@@ -3595,11 +3805,7 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
             let bz_b = Rc::clone(&base_zoom);
             pinch.connect_begin(move |_, _| {
                 let st = ui_b.borrow();
-                let disp = match st.focal {
-                    FocalPreset::Ultrawide06x => 0.6,
-                    _ => st.effective_digital_zoom(),
-                };
-                bz_b.set(disp);
+                bz_b.set(st.display_zoom_factor());
             });
             let ui_u = Rc::clone(&ui_state);
             let bz_u = Rc::clone(&base_zoom);
@@ -3776,6 +3982,7 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
             // HUD labels responsive at all times.
             {
                 let rec_timer_ctrl = rec_timer_lbl.clone();
+                let picture_ctrl = picture.clone();
                 let ui_state_ctrl = Rc::clone(&ui_state);
                 let debug_hud_ctrl = debug_hud_lbl.clone();
                 let latest_frame_ctrl = Arc::clone(&latest_frame);
@@ -3798,6 +4005,15 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
                                 if let Some(t) = thumb {
                                     *thumb_data.borrow_mut() = Some(t);
                                     thumb_area.queue_draw();
+                                }
+                            }
+                            WorkerEvent::SwitchingLens(switching) => {
+                                // Retain the last rendered paintable on `picture` while dimming
+                                // gently so lens switches never produce a harsh black flash.
+                                if switching {
+                                    picture_ctrl.add_css_class("vf-switching");
+                                } else {
+                                    picture_ctrl.remove_css_class("vf-switching");
                                 }
                             }
                         }
@@ -3984,31 +4200,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn preview_dims_separate_photo_30fps_video_and_60fps_video_never_4k() {
-        // Photo keeps native 1080px short edge.
+    fn preview_dims_match_stock_rmx3301_resolutions_and_alignment() {
+        // Photo 4:3 matches stock `specific_preview_ratio_size.standard` (1080x1440).
         assert_eq!(
             preview_dims_for_mode(AspectRatio::Ratio4x3, false, 30, true),
             (1080, 1440)
         );
-        assert_eq!(
-            preview_dims_for_mode(AspectRatio::Ratio16x9, false, 30, true),
-            (1080, 1920)
-        );
-
-        // 60fps Video (1080p60 / 4K60) uses crisp 720x1280 for locked 60fps.
+        // Video 1080p30/60 & 4K30/60 match stock `support_default_preview_sizes` (1080x1920).
         assert_eq!(
             preview_dims_for_mode(AspectRatio::Ratio16x9, true, 60, true),
-            (720, 1280)
+            (1080, 1920)
         );
-
-        // 30fps Video (1080p30 / 4K30 / 21:9 Cinema) uses 900x1600 / 688x1600 (NEVER 4K).
         assert_eq!(
             preview_dims_for_mode(AspectRatio::Ratio16x9, true, 30, true),
-            (900, 1600)
+            (1080, 1920)
+        );
+        assert_eq!(
+            preview_dims_for_mode(AspectRatio::Ratio1x1, false, 30, true),
+            (1200, 1200)
+        );
+        assert_eq!(
+            preview_dims_for_mode(AspectRatio::Full, false, 30, true),
+            (1080, 2412)
         );
         assert_eq!(
             preview_dims_for_mode(AspectRatio::Ratio21x9, true, 24, true),
-            (688, 1600)
+            (1080, 2520)
         );
 
         for aspect in [
@@ -4021,13 +4238,48 @@ mod tests {
             for fps in [24, 30, 60] {
                 let (w, h) = preview_dims_for_mode(aspect, true, fps, true);
                 assert!(
-                    w * h <= 900 * 1600,
-                    "video viewfinder must never exceed 900x1600"
+                    w * h <= 1080 * 2520,
+                    "viewfinder must remain stock-sized (never 4K)"
                 );
                 assert_eq!(w % 4, 0);
                 assert_eq!(h % 2, 0);
             }
         }
+    }
+
+    #[test]
+    fn zsl_ring_orders_sharpest_first_and_recycles_buffers() {
+        let mut ring = ZslRingBuffer::new(3);
+        let mk = |tag: u8| RawFrame {
+            width: 64,
+            height: 48,
+            bytes_per_line: 80,
+            bayer: cam_core::BayerOrder::Rggb,
+            black_level: 64.0,
+            white_level: 1023.0,
+            exposure_us: 10_000,
+            analogue_gain: 1.0,
+            timestamp_ns: tag as u64,
+            data: vec![tag; 48 * 80],
+        };
+        let now = Instant::now();
+        ring.push(mk(1), now);
+        ring.set_latest_sharpness(12.0);
+        ring.push(mk(2), now);
+        ring.set_latest_sharpness(48.5);
+        ring.push(mk(3), now);
+        ring.set_latest_sharpness(22.0);
+
+        // Ring is full: recycling reclaims oldest buffer capacity.
+        let recycled = ring.take_recycle_buf();
+        assert!(recycled.capacity() >= 48 * 80);
+        ring.push(mk(4), now);
+        ring.set_latest_sharpness(31.0);
+
+        let best = ring.take_fresh_best(2, 64, 48);
+        assert_eq!(best.len(), 2);
+        assert_eq!(best[0].timestamp_ns, 4, "sharpest among newest 2 goes first");
+        assert_eq!(best[1].timestamp_ns, 3);
     }
 
     #[test]

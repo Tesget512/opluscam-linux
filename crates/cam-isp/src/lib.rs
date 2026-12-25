@@ -98,6 +98,8 @@ pub struct IspConfig {
     pub skip_stats: bool,
     /// Real-time EIS translational stabilization offset in normalized sensor UV (`[-0.06, 0.06]`).
     pub eis_offset: (f32, f32),
+    /// Real-time EIS roll stabilization angle in radians (`[-0.08, 0.08]`).
+    pub eis_roll_rad: f32,
     /// Edge-aware micro-sharpening strength (`0.0 ..= 0.8`).
     pub sharpen_strength: f32,
     /// OPLUS Live Auto-HDR / Local Tone preview strength (`0.0 ..= 1.0`, Photo mode).
@@ -140,6 +142,7 @@ impl Default for IspConfig {
             is_quad_bayer: false,
             skip_stats: false,
             eis_offset: (0.0, 0.0),
+            eis_roll_rad: 0.0,
             sharpen_strength: 0.30,
             hdr_preview_strength: 0.0,
             luma_nr_strength: 0.32,

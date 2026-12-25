@@ -91,6 +91,7 @@ struct DecodedThumb {
 enum DecodeRequest {
     Full { path: PathBuf, is_video: bool },
     Thumb { path: PathBuf, is_video: bool },
+    RotateCw90 { path: PathBuf },
 }
 
 enum DecodeResult {
@@ -100,6 +101,11 @@ enum DecodeResult {
     },
     Thumb {
         path: PathBuf,
+        thumb: Option<DecodedThumb>,
+    },
+    Rotated {
+        path: PathBuf,
+        image: Option<DecodedImage>,
         thumb: Option<DecodedThumb>,
     },
 }
@@ -184,28 +190,112 @@ fn crop_square_thumb_bgra(src: &[u8], src_w: u32, src_h: u32, out_px: u32) -> Op
     })
 }
 
-/// Extracts a concise ASCII EXIF summary (camera model/software if present in APP1)
-/// from the first 64 KiB of a JPEG without any external dependency.
-fn probe_jpeg_exif_hint(path: &Path) -> Option<String> {
+/// Formats rich EXIF metadata lines from a JPEG's APP1 TIFF segment using our
+/// pure-Rust binary EXIF parser (Model, LensModel, DateTimeOriginal, ExposureTime,
+/// FNumber, ISO, FocalLength, Orientation) plus DNG sidecar badge.
+fn format_jpeg_exif_lines(path: &Path) -> Option<String> {
     let bytes = fs::read(path).ok()?;
-    let head = &bytes[..bytes.len().min(65536)];
-    if head.len() < 16 || head[0] != 0xFF || head[1] != 0xD8 {
-        return None;
-    }
-    let mut hints = Vec::new();
-    let needle = b"OplusCam";
-    if head.windows(needle.len()).any(|w| w == needle) {
-        hints.push("OplusCam Linux");
+    let mut lines = Vec::new();
+    if let Some(ex) = cam_photo::capture::parse_jpeg_exif(&bytes) {
+        if let Some(dt) = ex.date_time_original.or(ex.date_time) {
+            lines.push(format!("拍摄时间：{dt}"));
+        }
+        if let Some(model) = ex.model {
+            let make_prefix = ex
+                .make
+                .filter(|m| !model.to_ascii_lowercase().contains(&m.to_ascii_lowercase()))
+                .map(|m| format!("{m} "))
+                .unwrap_or_default();
+            lines.push(format!("设备：{make_prefix}{model}"));
+        }
+        if let Some(lens) = ex.lens_model {
+            lines.push(format!("镜头：{lens}"));
+        }
+        let mut shot_parts = Vec::new();
+        if let Some(f) = ex.f_number {
+            shot_parts.push(format!("f/{f:.1}"));
+        }
+        if let Some(exp) = ex.exposure_time_s {
+            if exp > 0.0 && exp < 0.5 {
+                shot_parts.push(format!("1/{:.0}s", (1.0 / exp).round()));
+            } else {
+                shot_parts.push(format!("{exp:.2}s"));
+            }
+        }
+        if let Some(iso) = ex.iso {
+            shot_parts.push(format!("ISO {iso}"));
+        }
+        if let Some(fl) = ex.focal_length_mm {
+            if let Some(eq) = ex.focal_length_35mm {
+                shot_parts.push(format!("{fl:.2}mm ({eq}mm)"));
+            } else {
+                shot_parts.push(format!("{fl:.2}mm"));
+            }
+        }
+        if !shot_parts.is_empty() {
+            lines.push(format!("参数：{}", shot_parts.join("  ·  ")));
+        }
+        if let Some(orient) = ex.orientation {
+            lines.push(format!("方向：EXIF Orientation {orient}"));
+        }
     }
     let dng_path = path.with_extension("dng");
     if dng_path.exists() {
-        hints.push("含 DNG RAW");
+        lines.push("RAW 伴生文件：含 10-bit DNG".into());
     }
-    if hints.is_empty() {
+    if lines.is_empty() {
         None
     } else {
-        Some(hints.join(" · "))
+        Some(lines.join("\n"))
     }
+}
+
+/// Rotates a photo 90 degrees clockwise on disk (preserving original EXIF segment),
+/// then returns the refreshed display image and square filmstrip thumbnail.
+fn rotate_photo_90_cw_on_disk(path: &Path) -> (Option<DecodedImage>, Option<DecodedThumb>) {
+    let orig_bytes = fs::read(path).ok();
+    let orig_exif = orig_bytes
+        .as_deref()
+        .and_then(cam_photo::capture::extract_jpeg_exif_tiff);
+    let Some(tex) = gdk::Texture::from_filename(path).ok() else {
+        return (None, None);
+    };
+    let w = tex.width().max(1) as usize;
+    let h = tex.height().max(1) as usize;
+    let mut bgra = vec![0u8; w * h * 4];
+    tex.download(&mut bgra, w * 4);
+
+    // 90 degrees clockwise pixel transpose: dst(new_w = h, new_h = w),
+    // dst_x = h - 1 - src_y, dst_y = src_x.
+    let new_w = h;
+    let new_h = w;
+    let mut rot_rgb = vec![0u8; new_w * new_h * 3];
+    for sy in 0..h {
+        let dx = h - 1 - sy;
+        for sx in 0..w {
+            let dy = sx;
+            let si = (sy * w + sx) * 4;
+            let di = (dy * new_w + dx) * 3;
+            // GDK download is BGRA8 (B=0, G=1, R=2, A=3).
+            rot_rgb[di] = bgra[si + 2];
+            rot_rgb[di + 1] = bgra[si + 1];
+            rot_rgb[di + 2] = bgra[si];
+        }
+    }
+    let Ok(mut jpg) =
+        cam_photo::capture::encode_rgb8_to_jpeg(&rot_rgb, new_w as u32, new_h as u32, 95)
+    else {
+        return (None, None);
+    };
+    if let Some(tiff) = orig_exif {
+        jpg = cam_photo::capture::inject_raw_app1_exif(&jpg, &tiff);
+    }
+    if fs::write(path, &jpg).is_err() {
+        return (None, None);
+    }
+    let full = decode_full_media(path, false);
+    let thumb = decode_thumb_media(path, false);
+    (full, thumb)
 }
 
 /// Probes video resolution, FPS, codec, and duration via `ffprobe` on worker thread.
@@ -358,8 +448,8 @@ fn decode_full_media(path: &Path, is_video: bool) -> Option<DecodedImage> {
     let bytes = fs::metadata(path).map_or(0, |m| m.len());
     let size_str = format_bytes(bytes);
     let mp = (orig_w as f64 * orig_h as f64) / 1_000_000.0;
-    let exif_line = probe_jpeg_exif_hint(path)
-        .map(|h| format!("\n来源：{h}"))
+    let exif_line = format_jpeg_exif_lines(path)
+        .map(|h| format!("\n{h}"))
         .unwrap_or_default();
     let meta_summary = format!("{orig_w}×{orig_h} · {size_str}");
     let meta_detail = format!(
@@ -503,6 +593,10 @@ impl GalleryOverlay {
                         let thumb = decode_thumb_media(&path, is_video);
                         let _ = res_tx.send(DecodeResult::Thumb { path, thumb });
                     }
+                    DecodeRequest::RotateCw90 { path } => {
+                        let (image, thumb) = rotate_photo_90_cw_on_disk(&path);
+                        let _ = res_tx.send(DecodeResult::Rotated { path, image, thumb });
+                    }
                 }
             }
         });
@@ -632,19 +726,29 @@ impl GalleryOverlay {
         top_bar.append(&btn_info);
         root.add_overlay(&top_bar);
 
-        // Info details card overlay
-        let info_card = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+        // Slide-up EXIF Details Drawer (Revealer + close header)
+        let info_revealer = gtk4::Revealer::new();
+        info_revealer.set_transition_type(gtk4::RevealerTransitionType::SlideUp);
+        info_revealer.set_transition_duration(220);
+        info_revealer.set_reveal_child(false);
+        info_revealer.set_halign(gtk4::Align::Fill);
+        info_revealer.set_valign(gtk4::Align::End);
+        info_revealer.set_margin_bottom(172);
+
+        let info_card = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
         info_card.add_css_class("gallery-info-card");
-        info_card.set_halign(gtk4::Align::Fill);
-        info_card.set_valign(gtk4::Align::End);
-        info_card.set_margin_bottom(172);
-        info_card.set_visible(false);
+        let info_hdr = gtk4::Label::new(Some("EXIF 详细信息"));
+        info_hdr.add_css_class("gallery-info-header");
+        info_hdr.set_halign(gtk4::Align::Start);
         let info_lbl = gtk4::Label::new(Some(""));
         info_lbl.add_css_class("gallery-info-text");
         info_lbl.set_halign(gtk4::Align::Start);
         info_lbl.set_wrap(true);
+        info_lbl.set_selectable(true);
+        info_card.append(&info_hdr);
         info_card.append(&info_lbl);
-        root.add_overlay(&info_card);
+        info_revealer.set_child(Some(&info_card));
+        root.add_overlay(&info_revealer);
 
         // Bottom Dock: Filmstrip Thumbnail Strip + Action Bar
         let bottom_bar = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
@@ -665,7 +769,7 @@ impl GalleryOverlay {
         strip_scroll.set_child(Some(&strip_box));
         bottom_bar.append(&strip_scroll);
 
-        let action_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+        let action_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         action_row.set_halign(gtk4::Align::Fill);
 
         let btn_prev = gtk4::Button::with_label("上一张");
@@ -675,6 +779,10 @@ impl GalleryOverlay {
         let btn_zoom = gtk4::Button::with_label("放大");
         btn_zoom.add_css_class("gallery-action-btn");
         btn_zoom.set_hexpand(true);
+
+        let btn_rotate = gtk4::Button::with_label("旋转 90°");
+        btn_rotate.add_css_class("gallery-action-btn");
+        btn_rotate.set_hexpand(true);
 
         let btn_delete = gtk4::Button::with_label("删除");
         btn_delete.add_css_class("gallery-danger-btn");
@@ -686,6 +794,7 @@ impl GalleryOverlay {
 
         action_row.append(&btn_prev);
         action_row.append(&btn_zoom);
+        action_row.append(&btn_rotate);
         action_row.append(&btn_delete);
         action_row.append(&btn_next);
         bottom_bar.append(&action_row);
@@ -738,8 +847,9 @@ impl GalleryOverlay {
             let lbl_title = lbl_title.clone();
             let lbl_sub = lbl_sub.clone();
             let info_lbl = info_lbl.clone();
-            let info_card = info_card.clone();
+            let info_rev = info_revealer.clone();
             let btn_zoom = btn_zoom.clone();
+            let btn_rotate = btn_rotate.clone();
             let btn_delete = btn_delete.clone();
             let btn_prev = btn_prev.clone();
             let btn_next = btn_next.clone();
@@ -754,10 +864,11 @@ impl GalleryOverlay {
                     stage_stack.set_visible_child_name("empty");
                     lbl_title.set_text("相册");
                     lbl_sub.set_text("0 / 0");
-                    info_card.set_visible(false);
+                    info_rev.set_reveal_child(false);
                     btn_prev.set_sensitive(false);
                     btn_next.set_sensitive(false);
                     btn_zoom.set_sensitive(false);
+                    btn_rotate.set_sensitive(false);
                     btn_delete.set_sensitive(false);
                     return;
                 }
@@ -791,6 +902,8 @@ impl GalleryOverlay {
                 if item.is_video {
                     btn_zoom.set_sensitive(true);
                     btn_zoom.set_label("外部播放");
+                    btn_rotate.set_sensitive(false);
+                    btn_rotate.set_visible(false);
                     let gfile = gio::File::for_path(&item.path);
                     video_widget.set_file(Some(&gfile));
                     stage_stack.set_visible_child_name("video");
@@ -810,6 +923,8 @@ impl GalleryOverlay {
                     video_widget.set_file(gio::File::NONE);
                     btn_zoom.set_sensitive(true);
                     btn_zoom.set_label("放大");
+                    btn_rotate.set_visible(true);
+                    btn_rotate.set_sensitive(true);
                     stage_stack.set_visible_child_name("photo");
                     lbl_title.set_text(&format!("照片  {} / {}", idx + 1, list.len()));
                     if let Some(img) = cached {
@@ -825,14 +940,14 @@ impl GalleryOverlay {
                         }
                         lbl_sub.set_text(&format!("{name} · {size_str}"));
                         info_lbl.set_text(&format!(
-                            "文件：{name}\n大小：{size_str}\n正在读取分辨率与信息…\n路径：{}",
+                            "文件：{name}\n大小：{size_str}\n正在读取分辨率与 EXIF 信息…\n路径：{}",
                             item.path.display()
                         ));
                         request_full_decode(item);
                     }
                     photo_canvas.queue_draw();
                 }
-                info_card.set_visible(info_visible.get());
+                info_rev.set_reveal_child(info_visible.get());
             })
         };
 
@@ -991,6 +1106,38 @@ impl GalleryOverlay {
                                 }
                             }
                         }
+                        DecodeResult::Rotated { path, image, thumb } => {
+                            full_inflight.borrow_mut().remove(&path);
+                            thumb_inflight.borrow_mut().remove(&path);
+                            if let Some(th) = thumb {
+                                thumb_cache.borrow_mut().insert(path.clone(), th);
+                                for (p, _, da) in strip_buttons.borrow().iter() {
+                                    if p == &path {
+                                        da.queue_draw();
+                                    }
+                                }
+                            }
+                            if let Some(img) = image {
+                                {
+                                    let mut cache = full_cache.borrow_mut();
+                                    cache.insert(path.clone(), img.clone());
+                                }
+                                if root_p.is_visible() {
+                                    let is_active = items
+                                        .borrow()
+                                        .get(current_idx.get())
+                                        .is_some_and(|it| it.path == path);
+                                    if is_active {
+                                        lbl_sub.set_text(&img.meta_summary);
+                                        info_lbl.set_text(&img.meta_detail);
+                                        if img.disp_w > 0 && img.disp_h > 0 {
+                                            canvas_state.borrow_mut().set_decoded(&img);
+                                            photo_canvas.queue_draw();
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 glib::ControlFlow::Continue
@@ -1092,7 +1239,7 @@ impl GalleryOverlay {
             let info_vis = Rc::clone(&info_visible);
             let top_b = top_bar.clone();
             let bot_b = bottom_bar.clone();
-            let info_c = info_card.clone();
+            let info_rev = info_revealer.clone();
             let btn_z = btn_zoom.clone();
             tap.connect_released(move |_, n_press, tx, ty| {
                 if n_press >= 2 {
@@ -1127,7 +1274,7 @@ impl GalleryOverlay {
                     bot_b.set_visible(vis);
                     if !vis {
                         info_vis.set(false);
-                        info_c.set_visible(false);
+                        info_rev.set_reveal_child(false);
                     }
                 }
             });
@@ -1138,13 +1285,13 @@ impl GalleryOverlay {
             let root_c = root.clone();
             let video_c = video_widget.clone();
             let info_vis = Rc::clone(&info_visible);
-            let info_c = info_card.clone();
+            let info_rev = info_revealer.clone();
             let conf = Rc::clone(&confirm_delete);
             let btn_d = btn_delete.clone();
             Rc::new(move || {
                 video_c.set_file(gio::File::NONE);
                 info_vis.set(false);
-                info_c.set_visible(false);
+                info_rev.set_reveal_child(false);
                 conf.set(false);
                 btn_d.set_label("删除");
                 root_c.set_visible(false);
@@ -1154,7 +1301,7 @@ impl GalleryOverlay {
         let back_fn: Rc<dyn Fn() -> bool> = {
             let root_b = root.clone();
             let info_vis = Rc::clone(&info_visible);
-            let info_c = info_card.clone();
+            let info_rev = info_revealer.clone();
             let conf = Rc::clone(&confirm_delete);
             let btn_d = btn_delete.clone();
             let close = Rc::clone(&close_fn);
@@ -1164,7 +1311,7 @@ impl GalleryOverlay {
                 }
                 if info_vis.get() {
                     info_vis.set(false);
-                    info_c.set_visible(false);
+                    info_rev.set_reveal_child(false);
                     return true;
                 }
                 if conf.get() {
@@ -1186,11 +1333,33 @@ impl GalleryOverlay {
         }
         {
             let info_vis = Rc::clone(&info_visible);
-            let info_c = info_card.clone();
+            let info_rev = info_revealer.clone();
             btn_info.connect_clicked(move |_| {
                 let next = !info_vis.get();
                 info_vis.set(next);
-                info_c.set_visible(next);
+                info_rev.set_reveal_child(next);
+            });
+        }
+        {
+            let items_r = Rc::clone(&items);
+            let idx_r = Rc::clone(&current_idx);
+            let full_inflight = Rc::clone(&full_inflight);
+            let req_tx_r = req_tx.clone();
+            let lbl_sub_r = lbl_sub.clone();
+            btn_rotate.connect_clicked(move |_| {
+                let photo_path = items_r
+                    .borrow()
+                    .get(idx_r.get())
+                    .filter(|it| !it.is_video)
+                    .map(|it| it.path.clone());
+                if let Some(p) = photo_path {
+                    if full_inflight.borrow().contains(&p) {
+                        return;
+                    }
+                    full_inflight.borrow_mut().insert(p.clone());
+                    lbl_sub_r.set_text("正在旋转 90°…");
+                    let _ = req_tx_r.send(DecodeRequest::RotateCw90 { path: p });
+                }
             });
         }
         {

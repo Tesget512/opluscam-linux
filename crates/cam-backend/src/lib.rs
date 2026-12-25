@@ -92,7 +92,9 @@ pub trait CameraBackend: Send {
 }
 
 pub use flash::{FlashController, SysfsFlashController};
-pub use gyro_eis::{GyroEisController, GyroEisFilter, EIS_MAX_UV_OFFSET};
+pub use gyro_eis::{
+    EisTransform, GyroEisController, GyroEisFilter, EIS_MAX_ROLL_RAD, EIS_MAX_UV_OFFSET,
+};
 pub use libcamera::{LibcameraBackend, LibcameraStreamPolicy};
 pub use mock::{MockReplayBackend, MockSceneConfig};
 pub use v4l2_mc::{

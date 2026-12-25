@@ -242,10 +242,221 @@ fn align_pyramid(reference: &[Plane], alt: &[Plane], max_shift: i32) -> (i32, i3
     }
 }
 
+/// Per-frame local tile displacement field in 2x2 Bayer cell coordinates
+/// (each tile covers `tile_cells x tile_cells` = `64x64` full-res sensor pixels).
+#[derive(Clone, Debug)]
+struct LocalTileField {
+    tile_cells: usize,
+    grid_w: usize,
+    grid_h: usize,
+    shifts: Vec<(i32, i32)>,
+}
+
+impl LocalTileField {
+    fn uniform(cw: usize, ch: usize, tile_cells: usize, shift: (i32, i32)) -> Self {
+        let tc = tile_cells.max(8);
+        let grid_w = cw.div_ceil(tc).max(1);
+        let grid_h = ch.div_ceil(tc).max(1);
+        Self {
+            tile_cells: tc,
+            grid_w,
+            grid_h,
+            shifts: vec![shift; grid_w * grid_h],
+        }
+    }
+
+    /// Bilinearly interpolates the local tile displacement field at cell `(cx, cy)`
+    /// and rounds to the nearest integer 2x2 Bayer cell offset (preserving CFA phase).
+    #[inline]
+    fn sample_cell_shift(&self, cx: usize, cy: usize) -> (i32, i32) {
+        if self.grid_w == 1 && self.grid_h == 1 {
+            return self.shifts[0];
+        }
+        let tc = self.tile_cells as f32;
+        let fx = ((cx as f32 + 0.5) / tc - 0.5).clamp(0.0, (self.grid_w - 1) as f32);
+        let fy = ((cy as f32 + 0.5) / tc - 0.5).clamp(0.0, (self.grid_h - 1) as f32);
+        let x0 = fx.floor() as usize;
+        let y0 = fy.floor() as usize;
+        let x1 = (x0 + 1).min(self.grid_w - 1);
+        let y1 = (y0 + 1).min(self.grid_h - 1);
+        let tx = fx - x0 as f32;
+        let ty = fy - y0 as f32;
+
+        let s00 = self.shifts[y0 * self.grid_w + x0];
+        let s10 = self.shifts[y0 * self.grid_w + x1];
+        let s01 = self.shifts[y1 * self.grid_w + x0];
+        let s11 = self.shifts[y1 * self.grid_w + x1];
+
+        let dx = (s00.0 as f32 * (1.0 - tx) + s10.0 as f32 * tx) * (1.0 - ty)
+            + (s01.0 as f32 * (1.0 - tx) + s11.0 as f32 * tx) * ty;
+        let dy = (s00.1 as f32 * (1.0 - tx) + s10.1 as f32 * tx) * (1.0 - ty)
+            + (s01.1 as f32 * (1.0 - tx) + s11.1 as f32 * tx) * ty;
+        (dx.round() as i32, dy.round() as i32)
+    }
+}
+
+/// Evaluates exposure-normalized local L1 residual on a single tile inside `log_guide`.
+#[allow(clippy::too_many_arguments)]
+fn tile_l1_cost(
+    a: &Plane,
+    b: &Plane,
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+    dx: i32,
+    dy: i32,
+    step: usize,
+) -> f32 {
+    let mut sum = 0.0_f32;
+    let mut cnt = 0_u32;
+    let bw = b.width as i32;
+    let bh = b.height as i32;
+    for y in (y0..y1).step_by(step) {
+        let by = (y as i32 + dy).clamp(0, bh - 1) as usize;
+        for x in (x0..x1).step_by(step) {
+            let bx = (x as i32 + dx).clamp(0, bw - 1) as usize;
+            sum += (a.at(x, y) - b.at(bx, by)).abs();
+            cnt += 1;
+        }
+    }
+    if cnt == 0 {
+        f32::MAX
+    } else {
+        sum / cnt as f32
+    }
+}
+
+/// Stage 2 coarse-to-fine local tile alignment (`64x64` full-res sensor pixels =
+/// `32x32` Bayer cells per tile) initialized from global pyramid `(gdx, gdy)`.
+/// Compensates hand roll, perspective warp, and subtle local motion while keeping
+/// low-texture flat tiles locked cleanly to the global prior.
+fn align_local_tiles(
+    ref_pyr: &[Plane],
+    alt_pyr: &[Plane],
+    global_shift: (i32, i32),
+    tile_cells: usize,
+) -> LocalTileField {
+    let a0 = &ref_pyr[0];
+    let b0 = &alt_pyr[0];
+    let tc = tile_cells.max(8);
+    let mut field = LocalTileField::uniform(a0.width, a0.height, tc, global_shift);
+    if a0.width < tc * 2 || a0.height < tc * 2 {
+        return field;
+    }
+
+    let has_l1 = ref_pyr.len() >= 2 && alt_pyr.len() >= 2;
+    let workers = std::thread::available_parallelism()
+        .map_or(2, |n| n.get())
+        .clamp(1, 6);
+    let rows_per = field.grid_h.div_ceil(workers);
+    let grid_w = field.grid_w;
+
+    std::thread::scope(|scope| {
+        let mut ty0 = 0;
+        for row_chunk in field.shifts.chunks_mut(rows_per * grid_w) {
+            let start_ty = ty0;
+            let count_ty = row_chunk.len() / grid_w;
+            ty0 += count_ty;
+            scope.spawn(move || {
+                for lty in 0..count_ty {
+                    let ty = start_ty + lty;
+                    let cy0 = ty * tc;
+                    let cy1 = (cy0 + tc).min(a0.height);
+                    for tx in 0..grid_w {
+                        let cx0 = tx * tc;
+                        let cx1 = (cx0 + tc).min(a0.width);
+
+                        // Level-1 coarse local refinement (±3 half-res cells) around global prior.
+                        let (mut best_dx, mut best_dy) = global_shift;
+                        if has_l1 {
+                            let a1 = &ref_pyr[1];
+                            let b1 = &alt_pyr[1];
+                            let lx0 = (cx0 / 2).min(a1.width.saturating_sub(1));
+                            let ly0 = (cy0 / 2).min(a1.height.saturating_sub(1));
+                            let lx1 = (cx1 / 2).max(lx0 + 1).min(a1.width);
+                            let ly1 = (cy1 / 2).max(ly0 + 1).min(a1.height);
+                            let gx1 = global_shift.0 / 2;
+                            let gy1 = global_shift.1 / 2;
+                            let base_cost = tile_l1_cost(a1, b1, lx0, ly0, lx1, ly1, gx1, gy1, 1);
+                            let mut b_cost = base_cost;
+                            let mut b1_dx = gx1;
+                            let mut b1_dy = gy1;
+                            for oy in -3..=3 {
+                                for ox in -3..=3 {
+                                    if ox == 0 && oy == 0 {
+                                        continue;
+                                    }
+                                    let c = tile_l1_cost(
+                                        a1,
+                                        b1,
+                                        lx0,
+                                        ly0,
+                                        lx1,
+                                        ly1,
+                                        gx1 + ox,
+                                        gy1 + oy,
+                                        1,
+                                    );
+                                    if c < b_cost {
+                                        b_cost = c;
+                                        b1_dx = gx1 + ox;
+                                        b1_dy = gy1 + oy;
+                                    }
+                                }
+                            }
+                            if b_cost < base_cost * 0.93 {
+                                best_dx = b1_dx * 2;
+                                best_dy = b1_dy * 2;
+                            }
+                        }
+
+                        // Level-0 fine local refinement (±2 cells) with strict regularization on flat tiles.
+                        let global_cost = tile_l1_cost(
+                            a0,
+                            b0,
+                            cx0,
+                            cy0,
+                            cx1,
+                            cy1,
+                            global_shift.0,
+                            global_shift.1,
+                            2,
+                        );
+                        let mut best_cost =
+                            tile_l1_cost(a0, b0, cx0, cy0, cx1, cy1, best_dx, best_dy, 2);
+                        let (seed_dx, seed_dy) = (best_dx, best_dy);
+                        for oy in -2..=2 {
+                            for ox in -2..=2 {
+                                let cdx = seed_dx + ox;
+                                let cdy = seed_dy + oy;
+                                let c = tile_l1_cost(a0, b0, cx0, cy0, cx1, cy1, cdx, cdy, 2);
+                                if c < best_cost {
+                                    best_cost = c;
+                                    best_dx = cdx;
+                                    best_dy = cdy;
+                                }
+                            }
+                        }
+
+                        row_chunk[lty * grid_w + tx] = if best_cost < global_cost * 0.90 {
+                            (best_dx, best_dy)
+                        } else {
+                            global_shift
+                        };
+                    }
+                }
+            });
+        }
+    });
+
+    field
+}
+
 /// Aligns and fuses a single-exposure or multi-exposure bracketed RAW10 burst into
 /// a 32-bit float linear-radiance HDR Bayer mosaic normalized to the reference frame's
-/// exposure. Short exposures automatically rescue clipped highlights (>1.0 up to ~4.0),
-/// while normal/long exposures stack to dramatically suppress shadow noise.
+/// exposure. Combines 5-level global pyramid alignment with coarse-to-fine 64x64 local
+/// tile refinement and robust Tukey/Cauchy ghost rejection for moving subjects & hand roll.
 pub fn merge_hdr_mosaic(
     frames: &[RawFrame],
     ref_index: usize,
@@ -303,8 +514,10 @@ pub fn merge_hdr_mosaic(
 
     let (ref_green, ref_clipped) = extract_cell_green(&unpacked_frames[ref_idx], w, h, reference);
     let ref_pyr = build_pyramid(log_guide(&ref_green, 1.0), 5);
+    let tile_cells = if w >= 512 { 32 } else { 16 }; // 64x64 full-res pixels on phone captures
 
     let mut shifts_cell = vec![(0_i32, 0_i32); frames.len()];
+    let mut local_fields = Vec::with_capacity(frames.len());
     let mut clipped_masks = Vec::with_capacity(frames.len());
     let mut rel_exposures = Vec::with_capacity(frames.len());
 
@@ -314,6 +527,7 @@ pub fn merge_hdr_mosaic(
         rel_exposures.push(rel);
         if idx == ref_idx {
             clipped_masks.push(ref_clipped.clone());
+            local_fields.push(LocalTileField::uniform(cw, ch, tile_cells, (0, 0)));
         } else {
             let (g, clip) = extract_cell_green(unp, w, h, f);
             let pyr = build_pyramid(log_guide(&g, rel), 5);
@@ -322,7 +536,10 @@ pub fn merge_hdr_mosaic(
             } else {
                 cfg.search_radius
             };
-            shifts_cell[idx] = align_pyramid(&ref_pyr, &pyr, max_r);
+            let gshift = align_pyramid(&ref_pyr, &pyr, max_r);
+            shifts_cell[idx] = gshift;
+            let field = align_local_tiles(&ref_pyr, &pyr, gshift, tile_cells);
+            local_fields.push(field);
             clipped_masks.push(clip);
         }
     }
@@ -331,10 +548,11 @@ pub fn merge_hdr_mosaic(
     let mut shortest_clipped = vec![false; cw * ch];
     for (idx, clip) in clipped_masks.iter().enumerate() {
         if (rel_exposures[idx] - shortest_rel).abs() <= shortest_rel * 0.15 {
-            let (dx, dy) = shifts_cell[idx];
+            let field = &local_fields[idx];
             for cy in 0..ch {
-                let sy = (cy as i32 + dy).clamp(0, ch as i32 - 1) as usize;
                 for cx in 0..cw {
+                    let (dx, dy) = field.sample_cell_shift(cx, cy);
+                    let sy = (cy as i32 + dy).clamp(0, ch as i32 - 1) as usize;
                     let sx = (cx as i32 + dx).clamp(0, cw as i32 - 1) as usize;
                     shortest_clipped[cy * cw + cx] |= clip[sy * cw + sx];
                 }
@@ -342,8 +560,12 @@ pub fn merge_hdr_mosaic(
         }
     }
 
-    // Multi-threaded linear-radiance exposure-weighted HDR accumulation with Cauchy ghost rejection.
-    let inv_sigma2 = 1.0 / (cfg.robust_sigma.max(0.02) * cfg.robust_sigma.max(0.02));
+    // Multi-threaded linear-radiance exposure-weighted HDR accumulation with
+    // bilinearly interpolated local tile warps and Tukey/Cauchy robust ghost rejection.
+    let sigma = cfg.robust_sigma.max(0.02);
+    let inv_sigma2 = 1.0 / (sigma * sigma);
+    let tukey_c = sigma * 3.0;
+    let inv_tukey_c2 = 1.0 / (tukey_c * tukey_c);
     let mut mosaic = vec![0.0_f32; w * h];
     let workers = std::thread::available_parallelism()
         .map_or(2, |n| n.get())
@@ -357,7 +579,7 @@ pub fn merge_hdr_mosaic(
             let chunk_rows = chunk.len() / w;
             start_row += chunk_rows;
             let unpacked_ref = &unpacked_frames;
-            let shifts_ref = &shifts_cell;
+            let fields_ref = &local_fields;
             let clips_ref = &clipped_masks;
             let rels_ref = &rel_exposures;
             let ref_unp = &unpacked_frames[ref_idx];
@@ -379,7 +601,11 @@ pub fn merge_hdr_mosaic(
                         let mut fallback_den = 0.0_f32;
 
                         for (fi, unp) in unpacked_ref.iter().enumerate() {
-                            let (dx_c, dy_c) = shifts_ref[fi];
+                            let (dx_c, dy_c) = if fi == ref_idx {
+                                (0, 0)
+                            } else {
+                                fields_ref[fi].sample_cell_shift(cx, cy)
+                            };
                             let sx = fold_even(x as isize + (dx_c as isize) * 2, w);
                             let sy = fold_even(y as isize + (dy_c as isize) * 2, h);
                             let scx = (sx / 2).min(cw - 1);
@@ -397,12 +623,20 @@ pub fn merge_hdr_mosaic(
                             if is_clipped {
                                 continue;
                             }
-                            // Exposure-proportional SNR weight (longer unclipped exposures carry more photons).
+                            // Exposure-proportional SNR weight with Tukey biweight + Cauchy
+                            // hybrid ghost rejection cleanly zeroing moving foreground outliers.
                             let mut weight = rel;
                             if !ref_is_clipped && fi != ref_idx {
                                 let diff = radiance - ref_val;
-                                let robust = 1.0 / (1.0 + diff * diff * inv_sigma2);
-                                weight *= robust;
+                                let d2 = diff * diff;
+                                let tukey = if d2 < tukey_c * tukey_c {
+                                    let u = 1.0 - d2 * inv_tukey_c2;
+                                    u * u
+                                } else {
+                                    0.0
+                                };
+                                let cauchy = 1.0 / (1.0 + d2 * inv_sigma2);
+                                weight *= 0.75 * tukey + 0.25 * cauchy;
                             }
                             num += radiance * weight;
                             den += weight;
@@ -488,4 +722,74 @@ pub fn merge_bayer_burst(
         frame_count: hdr.frame_count,
         estimated_shifts: hdr.estimated_shifts,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pack_test_raw(w: usize, h: usize, vals: &[u16]) -> RawFrame {
+        let stride = rdi_bytes_per_line(w as u32);
+        let mut data = vec![0u8; stride * h];
+        for y in 0..h {
+            pack_raw10_line(
+                &vals[y * w..(y + 1) * w],
+                &mut data[y * stride..(y + 1) * stride],
+            )
+            .unwrap();
+        }
+        RawFrame {
+            width: w as u32,
+            height: h as u32,
+            stride,
+            bayer: BayerOrder::Rggb,
+            bit_depth: 10,
+            black_level: 64,
+            white_level: 1000,
+            exposure_us: 10_000,
+            analogue_gain: 1.0,
+            timestamp_ns: 0,
+            sequence: 0,
+            data,
+        }
+    }
+
+    #[test]
+    fn local_tile_alignment_tracks_nonuniform_motion_and_rejects_ghosts() {
+        let w = 128usize;
+        let h = 128usize;
+        let mut ref_px = vec![0u16; w * h];
+        let mut alt_px = vec![0u16; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let pat = |px: usize, py: usize| -> u16 {
+                    let s = ((px / 4 + py / 4) % 2) as u16 * 320 + ((px % 8) as u16 * 18);
+                    140 + s
+                };
+                ref_px[y * w + x] = pat(x, y);
+                let shift_x: isize = if y < h / 2 { 4 } else { -4 };
+                let sx = (x as isize - shift_x).clamp(0, (w - 1) as isize) as usize;
+                alt_px[y * w + x] = pat(sx, y);
+            }
+        }
+        // Inject a bright moving ghost object ONLY in alt frame at bottom-right.
+        for y in 84..104 {
+            for x in 84..104 {
+                alt_px[y * w + x] = 920;
+            }
+        }
+        let f0 = pack_test_raw(w, h, &ref_px);
+        let f1 = pack_test_raw(w, h, &alt_px);
+        let hdr = merge_hdr_mosaic(&[f0, f1], 0, &BurstMergeConfig::default()).unwrap();
+        assert_eq!(hdr.frame_count, 2);
+
+        let ghost_idx = 94 * w + 94;
+        let ref_norm = (ref_px[ghost_idx] as f32 - 64.0) / 936.0;
+        assert!(
+            (hdr.mosaic[ghost_idx] - ref_norm).abs() < 0.08,
+            "ghost leaked into merged mosaic: got {}, ref {}",
+            hdr.mosaic[ghost_idx],
+            ref_norm
+        );
+    }
 }

@@ -114,6 +114,15 @@ impl CameraUiState {
         self.continuous_zoom.max(1.0)
     }
 
+    /// Displayed equivalent zoom ratio relative to `1.0x` main wide lens
+    /// (`0.6x..0.99x` on ultrawide, `1.0x..10.0x` on main).
+    pub fn display_zoom_factor(&self) -> f32 {
+        match self.focal {
+            FocalPreset::Ultrawide06x => (0.6 * self.effective_digital_zoom()).clamp(0.6, 0.99),
+            _ => self.effective_digital_zoom(),
+        }
+    }
+
     /// Active color filter combining explicit filter selection and AI/mode defaults.
     pub fn effective_color_filter(&self) -> ColorFilter {
         if self.filter != ColorFilter::Original {
@@ -243,7 +252,8 @@ impl CameraUiState {
         true
     }
 
-    /// Continuous pinch-to-zoom (`0.6x ..= 10.0x`) with automatic ultrawide <-> main handoff.
+    /// Continuous pinch-to-zoom (`0.6x ..= 10.0x`) with hysteresis-damped automatic
+    /// ultrawide (`0.6x`) <-> main (`1.0x`) handoff matching stock OplusCamera SAT zoom.
     pub fn set_pinch_zoom(&mut self, display_zoom: f32) {
         let z = display_zoom.clamp(0.6, 10.0);
         if matches!(
@@ -262,9 +272,16 @@ impl CameraUiState {
             self.continuous_zoom = z.clamp(1.0, 2.0);
             return;
         }
-        if z < 0.98 && self.available_focals.contains(&FocalPreset::Ultrawide06x) {
+        // Hysteresis prevents rapid S5KJN1 <-> IMX766 chatter right at the 1.0x boundary:
+        // zooming down from 1x hands off to 0.6x below 0.94x; zooming up from 0.6x hands off at 1.00x.
+        let uw_thresh = if self.focal == FocalPreset::Ultrawide06x {
+            1.00
+        } else {
+            0.94
+        };
+        if z < uw_thresh && self.available_focals.contains(&FocalPreset::Ultrawide06x) {
             self.focal = FocalPreset::Ultrawide06x;
-            self.continuous_zoom = (z / 0.6).clamp(1.0, 1.65);
+            self.continuous_zoom = (z / 0.6).clamp(1.0, 1.66);
         } else if z >= 4.5 && self.available_focals.contains(&FocalPreset::Zoom5x) {
             self.focal = FocalPreset::Zoom5x;
             self.continuous_zoom = z;
@@ -348,5 +365,18 @@ mod tests {
         ui.set_mode(CameraMode::Photo);
         assert_eq!(ui.focal, FocalPreset::Wide1x);
         assert_eq!(ui.flash, FlashMode::Off);
+
+        // Smooth SAT pinch-zoom handoff with hysteresis across 0.6x <-> 1x <-> 2x.
+        ui.set_pinch_zoom(0.95);
+        assert_eq!(ui.focal, FocalPreset::Wide1x);
+        ui.set_pinch_zoom(0.80);
+        assert_eq!(ui.focal, FocalPreset::Ultrawide06x);
+        assert!((ui.display_zoom_factor() - 0.80).abs() < 0.02);
+        ui.set_pinch_zoom(0.97);
+        assert_eq!(ui.focal, FocalPreset::Ultrawide06x);
+        ui.set_pinch_zoom(1.02);
+        assert_eq!(ui.focal, FocalPreset::Wide1x);
+        ui.set_pinch_zoom(2.1);
+        assert_eq!(ui.focal, FocalPreset::Crop2x);
     }
 }

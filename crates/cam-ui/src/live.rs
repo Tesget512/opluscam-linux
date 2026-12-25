@@ -101,10 +101,26 @@ impl PreviewIspEngine {
         &mut self,
         backend: &mut dyn CameraBackend,
     ) -> Result<RawFrame, cam_backend::BackendError> {
+        self.capture_raw_into_isp_with_zsl(backend, None)
+    }
+
+    /// Zero-copy Vulkan staging capture with optional Zero-Shutter-Lag (ZSL) ring
+    /// tee: when `zsl_dst` is `Some`, mirrors the live V4L2 RAW10 slice into the
+    /// pre-allocated ZSL buffer in the same pass (zero extra copies when `None`,
+    /// e.g. during 60fps Video).
+    pub fn capture_raw_into_isp_with_zsl(
+        &mut self,
+        backend: &mut dyn CameraBackend,
+        mut zsl_dst: Option<&mut Vec<u8>>,
+    ) -> Result<RawFrame, cam_backend::BackendError> {
         #[cfg(feature = "vulkan")]
         if let Self::Vulkan(v) = self {
             let mut copied_len = 0usize;
             let (raw, direct) = backend.next_frame_with_sink(&mut |src| {
+                if let Some(zbuf) = zsl_dst.as_deref_mut() {
+                    zbuf.clear();
+                    zbuf.extend_from_slice(src);
+                }
                 if let Ok(dst) = v.map_raw_upload_slice(src.len()) {
                     dst.copy_from_slice(src);
                     copied_len = src.len();
@@ -115,10 +131,18 @@ impl PreviewIspEngine {
             })?;
             if direct {
                 v.commit_preuploaded_raw(&raw, copied_len);
+            } else if let Some(zbuf) = zsl_dst {
+                zbuf.clear();
+                zbuf.extend_from_slice(&raw.data);
             }
             return Ok(raw);
         }
-        backend.next_frame()
+        let raw = backend.next_frame()?;
+        if let Some(zbuf) = zsl_dst {
+            zbuf.clear();
+            zbuf.extend_from_slice(&raw.data);
+        }
+        Ok(raw)
     }
 
     #[cfg(all(unix, feature = "vulkan"))]

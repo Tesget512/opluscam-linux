@@ -158,8 +158,40 @@ pub(crate) fn pulse_socket_available() -> bool {
     false
 }
 
+/// Ranks PulseAudio/PipeWire `pactl list short sources` output, preferring a
+/// dedicated stereo camcorder microphone (`CamcorderMic`) when exposed by UCM2,
+/// then secondary/stereo capture sources, cleanly falling back to `HiFi__Mic1__source`
+/// or any non-monitor `alsa_input.*` hardware microphone.
+pub fn select_preferred_mic_source(pactl_short_sources: &str) -> String {
+    let mut best: Option<(u8, String)> = None;
+    for line in pactl_short_sources.lines() {
+        let mut cols = line.split_whitespace();
+        let _idx = cols.next();
+        let Some(name) = cols.next() else {
+            continue;
+        };
+        if !name.starts_with("alsa_input.") || name.ends_with(".monitor") {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        let rank = if lower.contains("camcordermic") || lower.contains("camcorder") {
+            0
+        } else if lower.contains("stereo") || lower.contains("mic2") {
+            1
+        } else if lower.contains("mic1") {
+            2
+        } else {
+            3
+        };
+        if best.as_ref().is_none_or(|(best_r, _)| rank < *best_r) {
+            best = Some((rank, name.to_string()));
+        }
+    }
+    best.map_or_else(|| "default".to_string(), |(_, name)| name)
+}
+
 /// Discovers the real hardware microphone source in PipeWire/PulseAudio
-/// (preferring `alsa_input.*` over speaker `.monitor` loopbacks).
+/// (preferring stereo `CamcorderMic` over `HiFi__Mic1__source`, never `.monitor`).
 pub(crate) fn detect_pulse_mic_source() -> String {
     if let Ok(out) = Command::new("pactl")
         .args(["list", "short", "sources"])
@@ -168,15 +200,7 @@ pub(crate) fn detect_pulse_mic_source() -> String {
         .output()
     {
         let text = String::from_utf8_lossy(&out.stdout);
-        for line in text.lines() {
-            let mut cols = line.split_whitespace();
-            let _idx = cols.next();
-            if let Some(name) = cols.next() {
-                if name.starts_with("alsa_input.") && !name.ends_with(".monitor") {
-                    return name.to_string();
-                }
-            }
-        }
+        return select_preferred_mic_source(&text);
     }
     "default".to_string()
 }
@@ -310,7 +334,15 @@ impl LiveVideoRecorder {
             cmd.args(["-preset", "ultrafast", "-tune", "zerolatency"]);
         }
         if use_audio {
-            cmd.args(["-c:a", "aac", "-b:a", "128k", "-shortest"]);
+            cmd.args([
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-af",
+                "highpass=f=80,alimiter=limit=0.95:attack=5:release=50",
+                "-shortest",
+            ]);
         }
         let rot = opts.rotation_deg % 360;
         if rot != 0 {
@@ -533,5 +565,28 @@ mod tests {
         let mut out = Vec::new();
         rgba8_to_nv12_tight_fast(&rgba, 64, 48, &mut out);
         assert_eq!(out.len(), 64 * 48 * 3 / 2);
+    }
+
+    #[test]
+    fn mic_source_selection_prefers_camcorder_mic_and_falls_back_to_mic1() {
+        let with_camcorder = "\
+42\talsa_output.platform-sound.HiFi__Speaker__sink.monitor\tPipeWire\ts16le 2ch 48000Hz\tIDLE
+51\talsa_input.platform-sound.HiFi__Mic1__source\tPipeWire\ts16le 2ch 48000Hz\tSUSPENDED
+52\talsa_input.platform-sound.HiFi__CamcorderMic__source\tPipeWire\ts16le 2ch 48000Hz\tSUSPENDED
+";
+        assert_eq!(
+            select_preferred_mic_source(with_camcorder),
+            "alsa_input.platform-sound.HiFi__CamcorderMic__source"
+        );
+
+        let fallback_mic1 = "\
+42\talsa_output.platform-sound.HiFi__Speaker__sink.monitor\tPipeWire\ts16le 2ch 48000Hz\tIDLE
+51\talsa_input.platform-sound.HiFi__Mic1__source\tPipeWire\ts16le 2ch 48000Hz\tSUSPENDED
+";
+        assert_eq!(
+            select_preferred_mic_source(fallback_mic1),
+            "alsa_input.platform-sound.HiFi__Mic1__source"
+        );
+        assert_eq!(select_preferred_mic_source(""), "default");
     }
 }
