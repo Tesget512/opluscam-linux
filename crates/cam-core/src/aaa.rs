@@ -241,9 +241,47 @@ impl AwbController {
     }
 }
 
-/// Three-stage damped Auto-Exposure controller:
-/// 1. Sensor exposure time (`min_exposure_us ..= max_exposure_us`),
-/// 2. Sensor analogue gain (`1.0 ..= max_analogue_gain`),
+/// Mains power-line anti-banding mode eliminating rolling-shutter flicker under
+/// AC indoor lighting (100 Hz ripple on 50 Hz mains -> 10,000 us period;
+/// 120 Hz ripple on 60 Hz mains -> 8,333 us period).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AntiBandingMode {
+    /// 50 Hz mains (China/EU/Asia): quantize exposures >= 10 ms to multiples of 10,000 us.
+    #[default]
+    Hz50,
+    /// 60 Hz mains (US/JP/TW): quantize exposures >= 8.33 ms to multiples of 8,333 us.
+    Hz60,
+    /// Disabled: continuous sensor shutter time.
+    Off,
+}
+
+impl AntiBandingMode {
+    #[inline]
+    pub const fn period_us(self) -> Option<u64> {
+        match self {
+            Self::Hz50 => Some(10_000),
+            Self::Hz60 => Some(8_333),
+            Self::Off => None,
+        }
+    }
+
+    /// Snaps a maximum exposure ceiling down to an exact integer banding multiple
+    /// (never returning 0 if `max_us` is below one banding period).
+    #[inline]
+    pub const fn snap_ceiling_us(self, max_us: u64) -> u64 {
+        match self.period_us() {
+            Some(p) if max_us >= p => (max_us / p) * p,
+            _ => max_us,
+        }
+    }
+}
+
+/// Three-stage damped Auto-Exposure controller with mains anti-banding:
+/// 1. Sensor exposure time (`min_exposure_us ..= max_exposure_us`), quantized to
+///    exact integer multiples of the mains flicker period (`10,000 us` for 50 Hz)
+///    whenever exposure >= 1 period so indoor 60fps/30fps video has zero banding,
+/// 2. Sensor analogue gain (`1.0 ..= max_analogue_gain`), smoothly absorbing
+///    exposure remainders between banding steps,
 /// 3. Nonlinear shadow-lifting digital gain (`1.0 ..= MAX_DIGITAL_GAIN`, +3 EV)
 ///    so bright indoor rooms and low-light scenes stay crisp and well-exposed while
 ///    preserving specular highlights and screens.
@@ -258,46 +296,59 @@ pub struct AeState {
     pub max_digital_gain: f32,
     pub target_luma: f32,
     pub video_mode: bool,
+    pub antibanding: AntiBandingMode,
     settle_countdown: u8,
 }
 
 impl AeState {
     pub fn new(max_analogue_gain: f32) -> Self {
         Self {
-            exposure_us: 16_000,
+            exposure_us: 10_000,
             analogue_gain: 2.0,
             digital_gain: 1.0,
             min_exposure_us: 100,
-            max_exposure_us: 33_333,
+            max_exposure_us: 30_000,
             max_analogue_gain: max_analogue_gain.max(1.0),
             max_digital_gain: MAX_DIGITAL_GAIN,
             target_luma: 0.22,
             video_mode: false,
+            antibanding: AntiBandingMode::Hz50,
             settle_countdown: 0,
         }
     }
 
-    /// Configures AE pacing and shutter ceiling differently for Photo vs. Video pipelines.
+    /// Configures AE pacing and shutter ceiling differently for Photo vs. Video pipelines,
+    /// snapping the ceiling to an exact anti-banding period (`10,000 us` for 60fps 50Hz,
+    /// `30,000 us` for 30fps 50Hz, `60,000 us` for Photo 50Hz) to prevent AC flicker beats.
     pub fn configure_pipeline(&mut self, is_video: bool, target_fps: u32) {
         self.video_mode = is_video;
         if is_video {
-            self.max_exposure_us = if target_fps >= 50 { 16_500 } else { 33_000 };
+            let raw_max = if target_fps >= 100 {
+                8_000
+            } else if target_fps >= 50 {
+                16_500
+            } else {
+                33_000
+            };
+            self.max_exposure_us = self.antibanding.snap_ceiling_us(raw_max);
             self.target_luma = 0.21;
             self.max_digital_gain = 6.0;
         } else {
-            // Allow up to 1/15s handheld OIS exposure in dim rooms so real photons replace high ISO.
-            self.max_exposure_us = 66_000;
+            // Allow up to 1/16.7s (60 ms = 6x 50Hz cycles) handheld OIS exposure in dim rooms.
+            self.max_exposure_us = self.antibanding.snap_ceiling_us(66_000);
             self.target_luma = 0.23;
             self.max_digital_gain = MAX_DIGITAL_GAIN;
         }
-        self.exposure_us = self.exposure_us.min(self.max_exposure_us);
-        self.digital_gain = self.digital_gain.min(self.max_digital_gain);
+        let (exp, gain, dig) = self.split_total(self.total_exposure());
+        self.exposure_us = exp;
+        self.analogue_gain = gain;
+        self.digital_gain = dig;
     }
 
     /// Configures extended optical exposure ceiling for handheld multi-frame Night mode.
     pub fn configure_night_mode(&mut self) {
         self.video_mode = false;
-        self.max_exposure_us = 125_000;
+        self.max_exposure_us = self.antibanding.snap_ceiling_us(125_000);
         self.target_luma = 0.25;
         self.max_digital_gain = MAX_DIGITAL_GAIN;
     }
@@ -313,21 +364,40 @@ impl AeState {
     }
 
     /// Splits a desired total exposure product into `(exposure_us, analogue_gain, digital_gain)`.
+    /// When mains anti-banding is enabled (`50 Hz` / `60 Hz`) and `total >= period_us`,
+    /// quantizes `exposure_us` strictly to an integer multiple of `period_us` up to
+    /// `max_exposure_us` and absorbs the fractional remainder seamlessly into `analogue_gain`.
     pub fn split_total(&self, total: f64) -> (u64, f32, f32) {
         let min_tot = self.min_exposure_us as f64;
-        let max_sensor = (self.max_exposure_us as f64) * (self.max_analogue_gain as f64);
+        let eff_max_exp = self.antibanding.snap_ceiling_us(self.max_exposure_us);
+        let max_sensor = (eff_max_exp as f64) * (self.max_analogue_gain as f64);
         let max_tot = max_sensor * (self.max_digital_gain as f64);
         let clamped = total.clamp(min_tot, max_tot);
 
-        if clamped <= self.max_exposure_us as f64 {
+        if let Some(period) = self.antibanding.period_us() {
+            if eff_max_exp >= period && clamped >= period as f64 {
+                let max_steps = (eff_max_exp / period).max(1);
+                let steps = ((clamped / period as f64).floor() as u64).clamp(1, max_steps);
+                let exp = steps * period;
+                let rem_gain = clamped / exp as f64;
+                if rem_gain <= self.max_analogue_gain as f64 {
+                    return (exp, rem_gain.clamp(1.0, self.max_analogue_gain as f64) as f32, 1.0);
+                }
+                let digital =
+                    (clamped / max_sensor).clamp(1.0, self.max_digital_gain as f64) as f32;
+                return (eff_max_exp, self.max_analogue_gain, digital);
+            }
+        }
+
+        if clamped <= eff_max_exp as f64 {
             (clamped.round() as u64, 1.0, 1.0)
         } else if clamped <= max_sensor {
-            let gain = (clamped / self.max_exposure_us as f64)
+            let gain = (clamped / eff_max_exp as f64)
                 .clamp(1.0, self.max_analogue_gain as f64) as f32;
-            (self.max_exposure_us, gain, 1.0)
+            (eff_max_exp, gain, 1.0)
         } else {
             let digital = (clamped / max_sensor).clamp(1.0, self.max_digital_gain as f64) as f32;
-            (self.max_exposure_us, self.max_analogue_gain, digital)
+            (eff_max_exp, self.max_analogue_gain, digital)
         }
     }
 
@@ -366,9 +436,9 @@ impl AeState {
             return (self.exposure_us, self.analogue_gain);
         }
 
-        let max_step = if self.video_mode { 1.24_f32 } else { 1.65_f32 };
+        let max_step = if self.video_mode { 1.20_f32 } else { 1.65_f32 };
         let damped = if self.video_mode {
-            wanted.powf(0.35)
+            wanted.powf(0.30)
         } else {
             wanted.sqrt()
         };
@@ -379,9 +449,10 @@ impl AeState {
         self.analogue_gain = gain;
         self.digital_gain = digital;
 
-        // Wait 1 settle frame whenever sensor registers changed to prevent oscillation.
+        // Wait 2 settle frames in Video (matching SM8450 sensor + CAMSS ring latency)
+        // or 1 settle frame in Photo whenever sensor registers changed to prevent AE hunting.
         if (exp as i64 - prev_sensor.0 as i64).abs() > 80 || (gain - prev_sensor.1).abs() > 0.05 {
-            self.settle_countdown = 1;
+            self.settle_countdown = if self.video_mode { 2 } else { 1 };
         }
         (self.exposure_us, self.analogue_gain)
     }
@@ -1251,6 +1322,42 @@ mod tests {
         assert_eq!(ae.exposure_us, ae.max_exposure_us);
         assert!(ae.analogue_gain >= 15.9);
         assert!(ae.digital_gain > 1.5, "low-light digital lift must engage");
+    }
+
+    #[test]
+    fn ae_50hz_antibanding_locks_60fps_video_to_10ms_and_30fps_to_multiples() {
+        let mut ae = AeState::new(64.0);
+        ae.configure_pipeline(true, 60);
+        assert_eq!(ae.max_exposure_us, 10_000);
+        // Mid-indoor exposure (e.g. 25,000 us*gain equivalent) locks at 10,000 us * 2.5x gain.
+        let (exp, gain, dig) = ae.split_total(25_000.0);
+        assert_eq!(exp, 10_000);
+        assert!((gain - 2.5).abs() < 1e-3);
+        assert!((dig - 1.0).abs() < 1e-3);
+
+        // Bright sunlight (< 10ms at 1x gain) smoothly drops below 10ms.
+        let (exp_sun, gain_sun, _) = ae.split_total(2_500.0);
+        assert_eq!(exp_sun, 2_500);
+        assert!((gain_sun - 1.0).abs() < 1e-3);
+
+        // 30fps video snaps to 10/20/30ms multiples and absorbs remainder in gain.
+        ae.configure_pipeline(true, 30);
+        assert_eq!(ae.max_exposure_us, 30_000);
+        let (exp30, gain30, _) = ae.split_total(25_000.0);
+        assert_eq!(exp30, 20_000);
+        assert!((gain30 - 1.25).abs() < 1e-3);
+
+        // Photo snaps ceiling to 60,000 us (6 cycles of 10ms).
+        ae.configure_pipeline(false, 30);
+        assert_eq!(ae.max_exposure_us, 60_000);
+        let (exp_p, gain_p, _) = ae.split_total(45_000.0);
+        assert_eq!(exp_p, 40_000);
+        assert!((gain_p - 1.125).abs() < 1e-3);
+
+        // 60Hz mains snaps 60fps video to 8,333 us.
+        ae.antibanding = AntiBandingMode::Hz60;
+        ae.configure_pipeline(true, 60);
+        assert_eq!(ae.max_exposure_us, 8_333);
     }
 
     #[test]

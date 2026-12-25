@@ -348,7 +348,7 @@ fn align_local_tiles(
     let has_l1 = ref_pyr.len() >= 2 && alt_pyr.len() >= 2;
     let workers = std::thread::available_parallelism()
         .map_or(2, |n| n.get())
-        .clamp(1, 6);
+        .clamp(1, 8);
     let rows_per = field.grid_h.div_ceil(workers);
     let grid_w = field.grid_w;
 
@@ -483,24 +483,52 @@ pub fn merge_hdr_mosaic(
         * (reference.analogue_gain.max(1.0) as f64))
         .max(1.0);
 
-    // Unpack all frames in parallel on multi-core ARM64.
-    let unpacked_frames: Result<Vec<Vec<u16>>, _> = frames
-        .iter()
-        .map(|f| {
-            if f.width != reference.width || f.height != reference.height || f.bayer != bayer {
-                return Err(PhotoError::BurstGeometryMismatch);
-            }
-            Ok(f.unpack_u16()?)
-        })
-        .collect();
-    let unpacked_frames = unpacked_frames?;
+    // Validate geometry up front and unpack all RAW10 frames in parallel across cores.
+    for f in frames {
+        if f.width != reference.width || f.height != reference.height || f.bayer != bayer {
+            return Err(PhotoError::BurstGeometryMismatch);
+        }
+    }
+    let unpacked_frames: Vec<Vec<u16>> = if frames.len() == 1 {
+        vec![frames[0].unpack_u16()?]
+    } else {
+        let results: Vec<Result<Vec<u16>, PhotoError>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = frames
+                .iter()
+                .map(|f| scope.spawn(move || Ok(f.unpack_u16()?)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err(PhotoError::Jpeg("burst unpack panicked".into())))
+                })
+                .collect()
+        });
+        let mut out = Vec::with_capacity(results.len());
+        for r in results {
+            out.push(r?);
+        }
+        out
+    };
 
     if frames.len() == 1 {
         let (_, clipped_cells) = extract_cell_green(&unpacked_frames[0], w, h, reference);
-        let mosaic: Vec<f32> = unpacked_frames[0]
-            .iter()
-            .map(|&dn| ((dn as f32 - black) * inv_span).max(0.0))
-            .collect();
+        let src = &unpacked_frames[0];
+        let mut mosaic = vec![0.0_f32; w * h];
+        let workers = std::thread::available_parallelism()
+            .map_or(2, |n| n.get())
+            .clamp(1, 8);
+        let chunk_len = (w * h).div_ceil(workers);
+        std::thread::scope(|scope| {
+            for (dst_c, src_c) in mosaic.chunks_mut(chunk_len).zip(src.chunks(chunk_len)) {
+                scope.spawn(move || {
+                    for (d, &dn) in dst_c.iter_mut().zip(src_c) {
+                        *d = ((dn as f32 - black) * inv_span).max(0.0);
+                    }
+                });
+            }
+        });
         return Ok(HdrMosaic {
             width: w,
             height: h,
@@ -569,7 +597,7 @@ pub fn merge_hdr_mosaic(
     let mut mosaic = vec![0.0_f32; w * h];
     let workers = std::thread::available_parallelism()
         .map_or(2, |n| n.get())
-        .clamp(1, 6);
+        .clamp(1, 8);
     let rows_per_worker = h.div_ceil(workers);
 
     std::thread::scope(|scope| {

@@ -187,6 +187,22 @@ fn tone_lookup_f(v: f32) -> f32 {
     return f32((w >> ((idx & 3u) * 8u)) & 0xffu) * (1.0 / 255.0);
 }
 
+fn apply_oplus_vibrance(rgb: vec3<f32>, strength: f32) -> vec3<f32> {
+    let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let cmax = max(max(rgb.r, rgb.g), rgb.b);
+    let cmin = min(min(rgb.r, rgb.g), rgb.b);
+    let sat = (cmax - cmin) / max(cmax, 1e-4);
+    let cb = -0.1146 * rgb.r - 0.3854 * rgb.g + 0.5000 * rgb.b;
+    let cr = 0.5000 * rgb.r - 0.4542 * rgb.g - 0.0458 * rgb.b;
+    let d_cb = (cb + 0.075) / 0.065;
+    let d_cr = (cr - 0.095) / 0.075;
+    let d2 = d_cb * d_cb + d_cr * d_cr;
+    let skin_w = 1.0 / (1.0 + 0.5 * d2 + 0.125 * d2 * d2);
+    let luma_w = smoothstep(0.06, 0.22, luma) * (1.0 - smoothstep(0.84, 0.98, luma));
+    let boost = 1.0 + strength * (1.0 - sat * 0.65) * (1.0 - skin_w * 0.70) * luma_w;
+    return clamp(mix(vec3<f32>(luma), rgb, boost), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
 fn apply_color_filter(rgb_in: vec3<f32>, du_orig: f32, dv_orig: f32) -> vec3<f32> {
     let f = params.color_filter;
     if (f == 0u) {
@@ -348,8 +364,9 @@ fn eval_block_from_quad(
     // Fast rational BT.709 Movie-HDR shadow detail lift & highlight knee (zero SFU exp()).
     if (in_bounds) {
         let lin_y = max(dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-4);
-        let movie_lift = 1.0 + 0.14 / (1.0 + lin_y * (5.0 + 12.5 * lin_y));
-        let movie_knee = 1.0 / (1.0 + 0.12 * max(lin_y - 0.75, 0.0));
+        let dark_anchor = smoothstep(0.012, 0.065, lin_y);
+        let movie_lift = 1.0 + 0.08 * dark_anchor / (1.0 + lin_y * (5.5 + 12.5 * lin_y));
+        let movie_knee = 1.0 / (1.0 + 0.12 * max(lin_y - 0.78, 0.0));
         rgb = rgb * (movie_lift * movie_knee);
     }
 
@@ -358,7 +375,10 @@ fn eval_block_from_quad(
         dot(rgb, params.ccm_row1.rgb),
         dot(rgb, params.ccm_row2.rgb)
     );
-    let mapped = vec3<f32>(tone_lookup_f(rgb.r), tone_lookup_f(rgb.g), tone_lookup_f(rgb.b));
+    let mapped = apply_oplus_vibrance(
+        vec3<f32>(tone_lookup_f(rgb.r), tone_lookup_f(rgb.g), tone_lookup_f(rgb.b)),
+        0.09
+    );
     var out_rgb = apply_color_filter(mapped, du_orig, dv_orig) * fisheye_mask;
 
     // Low-light shadow chroma stabilization (HEVC-friendly temporal noise suppression).

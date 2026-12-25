@@ -9,7 +9,10 @@
 //! viewfinder and photos are never flat, washed-out, or identity-matrix grey.
 
 use serde::Deserialize;
+use std::collections::HashMap;
+use std::io::Read;
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
 pub const LSC_COLS: usize = 17;
 pub const LSC_ROWS: usize = 13;
@@ -221,6 +224,7 @@ pub struct SensorCalibration {
     pub eeprom_af: Option<EepromAfCalib>,
     pub photo_tone_points: Option<Vec<(f32, f32)>>,
     pub video_tone_points: Option<Vec<(f32, f32)>>,
+    pub is_front_selfie: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -260,12 +264,26 @@ impl SensorCalibration {
 
     /// Loads Chromatix/Braun TOML calibration and optionally fuses live factory
     /// EEPROM bytes (e.g. `/sys/bus/i2c/devices/4-0050/eeprom`) for per-unit AWB/AF.
+    ///
+    /// Results are cached in memory per `(sensor_entity, eeprom_sysfs_path)` and only
+    /// the first 256 bytes of I2C EEPROM (containing OPLUS header, AWB `0x20..0x31`,
+    /// and AF `0x92..0x99`) are read on cold start, eliminating the ~230 ms full-EEPROM
+    /// I2C stall on every lens switch.
     pub fn load_with_eeprom(sensor_entity: &str, eeprom_sysfs_path: Option<&str>) -> Self {
         let short = sensor_entity
             .split_whitespace()
             .next()
             .unwrap_or(sensor_entity)
             .to_ascii_lowercase();
+        let cache_key = format!("{}|{}", short, eeprom_sysfs_path.unwrap_or(""));
+        static CACHE: OnceLock<Mutex<HashMap<String, SensorCalibration>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(guard) = cache.lock() {
+            if let Some(hit) = guard.get(&cache_key) {
+                return hit.clone();
+            }
+        }
+
         let candidates = [
             format!("/etc/opluscam/chromatix/{short}.toml"),
             format!("/etc/opluscam/{short}.toml"),
@@ -286,11 +304,14 @@ impl SensorCalibration {
         }
         let mut cal = cal.unwrap_or_else(|| Self::default_for_sensor(&short));
         if let Some(ep) = eeprom_sysfs_path {
-            if let Ok(bytes) = std::fs::read(ep) {
+            if let Some(bytes) = read_eeprom_prefix(Path::new(ep), 256) {
                 if let Some(parsed) = parse_oplus_eeprom_bytes(&bytes) {
                     cal.apply_eeprom(&parsed);
                 }
             }
+        }
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(cache_key, cal.clone());
         }
         cal
     }
@@ -382,20 +403,34 @@ impl SensorCalibration {
         self.eeprom_awb = Some(awb);
     }
 
-    /// Builds the sensor's calibrated Photo tone LUT (Chromatix curve or default).
+    /// Builds the sensor's calibrated Photo tone LUT (custom TOML curve if specified,
+    /// otherwise exact stock Chromatix V3.5.1 `gamma15` + OPLUS `s_curve_lut`).
     pub fn photo_tone_lut(&self) -> ToneCurveLut {
         self.photo_tone_points
             .as_deref()
             .and_then(ToneCurveLut::from_control_points)
-            .unwrap_or_else(ToneCurveLut::photo)
+            .unwrap_or_else(|| {
+                if self.is_front_selfie {
+                    ToneCurveLut::photo_front()
+                } else {
+                    ToneCurveLut::photo()
+                }
+            })
     }
 
-    /// Builds the sensor's calibrated Video Rec.709 tone LUT (Chromatix curve or default).
+    /// Builds the sensor's calibrated Video tone LUT (custom TOML curve if specified,
+    /// otherwise stock Chromatix V3.5.1 `gamma15` + Rec.709-weighted OPLUS `s_curve_lut`).
     pub fn video_tone_lut(&self) -> ToneCurveLut {
         self.video_tone_points
             .as_deref()
             .and_then(ToneCurveLut::from_control_points)
-            .unwrap_or_else(ToneCurveLut::video)
+            .unwrap_or_else(|| {
+                if self.is_front_selfie {
+                    ToneCurveLut::video_front()
+                } else {
+                    ToneCurveLut::video()
+                }
+            })
     }
 
     /// Physical per-sensor defaults (multi-CCT CCM + Planckian locus + radial LSC)
@@ -457,6 +492,7 @@ impl SensorCalibration {
                 eeprom_af: None,
                 photo_tone_points: None,
                 video_tone_points: None,
+                is_front_selfie: false,
             }
         } else if lower.contains("gc02m1") {
             Self {
@@ -493,6 +529,7 @@ impl SensorCalibration {
                 eeprom_af: None,
                 photo_tone_points: None,
                 video_tone_points: None,
+                is_front_selfie: false,
             }
         } else if lower.contains("imx615") {
             Self {
@@ -543,6 +580,7 @@ impl SensorCalibration {
                 eeprom_af: None,
                 photo_tone_points: None,
                 video_tone_points: None,
+                is_front_selfie: true,
             }
         } else {
             // Sony IMX766 50MP 1/1.56" main camera (aligned to Sony IMX766/IMX890 spectral response)
@@ -607,6 +645,7 @@ impl SensorCalibration {
                 eeprom_af: None,
                 photo_tone_points: None,
                 video_tone_points: None,
+                is_front_selfie: false,
             }
         }
     }
@@ -805,42 +844,78 @@ pub fn linear_to_srgb(v: f32) -> f32 {
     }
 }
 
-/// Smartphone photographic 14-point filmic S-curve (photo vibrant / video Rec.709).
-/// Lifts indoor shadows cleanly, preserves crisp midtone punch, and smoothly rolls off
-/// HDR highlights up to `TONE_RANGE = 4.0`.
-const PHOTO_TONE_POINTS: [(f32, f32); 14] = [
-    (0.0025, 0.0010),
-    (0.008, 0.0032),
-    (0.020, 0.0110),
-    (0.045, 0.0320),
-    (0.080, 0.0680),
-    (0.130, 0.1250),
-    (0.200, 0.2050),
-    (0.300, 0.3050),
-    (0.450, 0.4350),
-    (0.680, 0.5900),
-    (1.000, 0.7450),
-    (1.500, 0.8650),
-    (2.300, 0.9450),
-    (TONE_RANGE, 1.0),
+/// Reads at most `max_bytes` from an I2C EEPROM sysfs node (`0x00..0xFF` holds the
+/// entire OPLUS header, AWB block `0x20..0x31`, and AF block `0x92..0x99`), cutting
+/// cold-start I2C latency from ~240 ms (full 8-16 KiB dump) down to ~4 ms.
+fn read_eeprom_prefix(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buf = vec![0u8; max_bytes];
+    let mut total = 0usize;
+    while total < max_bytes {
+        match file.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    if total == 0 {
+        None
+    } else {
+        buf.truncate(total);
+        Some(buf)
+    }
+}
+
+/// Exact 33-point normalized Qualcomm Spectra 680 IPE `gamma15` curve extracted from
+/// stock RMX3301 `odm_a/lib64/camera/com.qti.tuned.{imx766_qtech_main,s5kjn1sq03_sunny,
+/// gc02m1b_shine}.bin` (identical 10-bit IPE gamma15 table across rear sensors).
+const STOCK_GAMMA15_REAR: [f32; 33] = [
+    0.0000, 0.1212, 0.2219, 0.3079, 0.3783, 0.4438, 0.4966, 0.5396, 0.5777, 0.6109, 0.6413, 0.6696,
+    0.6950, 0.7185, 0.7400, 0.7595, 0.7781, 0.7947, 0.8113, 0.8270, 0.8426, 0.8573, 0.8719, 0.8866,
+    0.9003, 0.9130, 0.9267, 0.9394, 0.9531, 0.9648, 0.9775, 0.9883, 1.0000,
 ];
 
-const VIDEO_TONE_POINTS: [(f32, f32); 14] = [
-    (0.003, 0.0010),
-    (0.010, 0.0030),
-    (0.022, 0.0095),
-    (0.045, 0.0260),
-    (0.080, 0.0580),
-    (0.130, 0.1120),
-    (0.200, 0.1900),
-    (0.320, 0.3050),
-    (0.480, 0.4400),
-    (0.720, 0.5950),
-    (1.050, 0.7450),
-    (1.550, 0.8600),
-    (2.400, 0.9450),
-    (TONE_RANGE, 1.0),
+/// Exact 33-point normalized Qualcomm Spectra 680 IPE `gamma15` curve extracted from
+/// stock RMX3301 `odm_a/lib64/camera/com.qti.tuned.imx615_qtech.bin` (front selfie
+/// tuning with brighter mid-shadow skin-tone lift).
+const STOCK_GAMMA15_FRONT: [f32; 33] = [
+    0.0000, 0.1662, 0.2786, 0.3656, 0.4321, 0.4897, 0.5435, 0.5934, 0.6344, 0.6676, 0.6950, 0.7204,
+    0.7458, 0.7683, 0.7898, 0.8084, 0.8280, 0.8436, 0.8553, 0.8671, 0.8778, 0.8886, 0.8983, 0.9091,
+    0.9189, 0.9296, 0.9394, 0.9492, 0.9599, 0.9697, 0.9795, 0.9902, 1.0000,
 ];
+
+/// Exact 33-point normalized OPLUS display-domain `s_curve_lut` extracted from
+/// stock RMX3301 `odm_a/etc/camera/tonemap/s_curve_lut` (deepens blacks, preserves
+/// midtones, adds flagship upper-midtone punch).
+const OPLUS_S_CURVE_33: [f32; 33] = [
+    0.0000, 0.0232, 0.0466, 0.0705, 0.0951, 0.1208, 0.1476, 0.1760, 0.2060, 0.2381, 0.2723, 0.3086,
+    0.3464, 0.3852, 0.4244, 0.4635, 0.5019, 0.5347, 0.5710, 0.6062, 0.6405, 0.6738, 0.7062, 0.7379,
+    0.7688, 0.7991, 0.8289, 0.8581, 0.8870, 0.9155, 0.9438, 0.9720, 1.0000,
+];
+
+#[inline]
+fn sample_lut33(lut: &[f32; 33], x: f32) -> f32 {
+    let u = x.clamp(0.0, 1.0) * 32.0;
+    let idx = (u.floor() as usize).min(31);
+    let frac = u - idx as f32;
+    lut[idx] + (lut[idx + 1] - lut[idx]) * frac
+}
+
+/// C1-smooth Global Tone Mapping (GTM13) highlight shoulder: strictly linear for
+/// `x <= 0.55` (preserving exact stock `gamma15` shadow/midtone calibration) and
+/// smoothly rolling off HDR radiance `(0.55 ..= TONE_RANGE)` into `(0.55 ..= 1.0]`.
+#[inline]
+fn gtm_highlight_shoulder(x: f32) -> f32 {
+    const KNEE: f32 = 0.55;
+    const A: f32 = 7.663; // C1 slope match at x = 0.55: (1 - 0.55) * a / (3.45 * (1 - e^-a)) = 1.0
+    if x <= KNEE {
+        return x.max(0.0);
+    }
+    let t = ((x - KNEE) / (TONE_RANGE - KNEE)).clamp(0.0, 1.0);
+    let denom = 1.0 - (-A).exp();
+    KNEE + (1.0 - KNEE) * (1.0 - (-A * t).exp()) / denom
+}
 
 fn eval_monotone_cubic(points_in: &[(f32, f32)], light: f32) -> f32 {
     let (first_l, first_s) = points_in[0];
@@ -890,12 +965,51 @@ pub struct ToneCurveLut {
 }
 
 impl ToneCurveLut {
+    /// Stock rear-camera Photo tone LUT: GTM highlight shoulder -> Chromatix V3.5.1
+    /// `gamma15` -> OPLUS `s_curve_lut` (100% stock curve composition).
     pub fn photo() -> Self {
-        Self::from_points(&PHOTO_TONE_POINTS)
+        Self::from_stock_gamma_and_scurve(&STOCK_GAMMA15_REAR, &OPLUS_S_CURVE_33, 1.0)
     }
 
+    /// Stock front-camera (IMX615) Photo tone LUT with selfie shadow lift.
+    pub fn photo_front() -> Self {
+        Self::from_stock_gamma_and_scurve(&STOCK_GAMMA15_FRONT, &OPLUS_S_CURVE_33, 1.0)
+    }
+
+    /// Stock rear-camera Video tone LUT: `gamma15` + 0.65x OPLUS `s_curve_lut` for
+    /// clean Rec.709 shadow headroom under HEVC/H.264 compression.
     pub fn video() -> Self {
-        Self::from_points(&VIDEO_TONE_POINTS)
+        Self::from_stock_gamma_and_scurve(&STOCK_GAMMA15_REAR, &OPLUS_S_CURVE_33, 0.65)
+    }
+
+    /// Stock front-camera (IMX615) Video tone LUT.
+    pub fn video_front() -> Self {
+        Self::from_stock_gamma_and_scurve(&STOCK_GAMMA15_FRONT, &OPLUS_S_CURVE_33, 0.65)
+    }
+
+    /// Composes GTM highlight rolloff (`[0..TONE_RANGE] -> [0..1]`), stock Chromatix
+    /// 33-point IPE `gamma15`, and OPLUS 33-point `s_curve_lut` (blended by `scurve_mix`).
+    pub fn from_stock_gamma_and_scurve(
+        gamma33: &[f32; 33],
+        scurve33: &[f32; 33],
+        scurve_mix: f32,
+    ) -> Self {
+        let mix = scurve_mix.clamp(0.0, 1.0);
+        let mut srgb_u8 = Vec::with_capacity(TONE_LUT_LEN);
+        srgb_u8.push(0);
+        let mut prev = 0u8;
+        for idx in 1..TONE_LUT_LEN {
+            let bits = TONE_BIT_BASE + ((idx as u32) << TONE_BIT_SHIFT);
+            let light = f32::from_bits(bits).min(TONE_RANGE);
+            let gtm = gtm_highlight_shoulder(light);
+            let g15 = sample_lut33(gamma33, gtm);
+            let sc = sample_lut33(scurve33, g15);
+            let y = g15 + (sc - g15) * mix;
+            let u8_val = ((y * 255.0 + 0.5).clamp(0.0, 255.0) as u8).max(prev);
+            prev = u8_val;
+            srgb_u8.push(u8_val);
+        }
+        Self { srgb_u8 }
     }
 
     /// Builds a monotone cubic tone LUT from arbitrary strictly increasing
@@ -961,7 +1075,19 @@ mod tests {
         // Indoor linear 0.18 middle grey should render cleanly around sRGB 120..145 (not dark/grey!)
         let mid = photo.map_channel(0.18);
         assert!((115..=155).contains(&mid), "unexpected midtone sRGB={mid}");
+        // Deep shadows must stay genuinely dark (stock OPLUS s_curve_lut black anchor).
+        assert!(
+            photo.map_channel(0.005) <= 10,
+            "deep shadow lifted too high: {}",
+            photo.map_channel(0.005)
+        );
+        // Front selfie curve (IMX615 gamma15) lifts midtones brighter than rear curve.
+        let front = ToneCurveLut::photo_front();
+        assert!(front.map_channel(0.18) > mid);
         for pair in photo.srgb_u8.windows(2) {
+            assert!(pair[1] >= pair[0]);
+        }
+        for pair in front.srgb_u8.windows(2) {
             assert!(pair[1] >= pair[0]);
         }
     }

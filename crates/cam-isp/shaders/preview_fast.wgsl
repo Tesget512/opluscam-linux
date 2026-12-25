@@ -194,6 +194,24 @@ fn apply_tone_lut(rgb: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(tone_lookup_f(rgb.r), tone_lookup_f(rgb.g), tone_lookup_f(rgb.b));
 }
 
+// OPLUS / Qualcomm sce11-inspired skin-protected vibrance: boosts muted non-skin colors
+// cleanly after tone mapping while protecting deep shadows and natural human skin tones.
+fn apply_oplus_vibrance(rgb: vec3<f32>, strength: f32) -> vec3<f32> {
+    let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let cmax = max(max(rgb.r, rgb.g), rgb.b);
+    let cmin = min(min(rgb.r, rgb.g), rgb.b);
+    let sat = (cmax - cmin) / max(cmax, 1e-4);
+    let cb = -0.1146 * rgb.r - 0.3854 * rgb.g + 0.5000 * rgb.b;
+    let cr = 0.5000 * rgb.r - 0.4542 * rgb.g - 0.0458 * rgb.b;
+    let d_cb = (cb + 0.075) / 0.065;
+    let d_cr = (cr - 0.095) / 0.075;
+    let d2 = d_cb * d_cb + d_cr * d_cr;
+    let skin_w = 1.0 / (1.0 + 0.5 * d2 + 0.125 * d2 * d2);
+    let luma_w = smoothstep(0.06, 0.22, luma) * (1.0 - smoothstep(0.84, 0.98, luma));
+    let boost = 1.0 + strength * (1.0 - sat * 0.65) * (1.0 - skin_w * 0.70) * luma_w;
+    return clamp(mix(vec3<f32>(luma), rgb, boost), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
 fn apply_color_filter(rgb_in: vec3<f32>, du_orig: f32, dv_orig: f32) -> vec3<f32> {
     let f = params.color_filter;
     if (f == 0u) {
@@ -451,13 +469,16 @@ fn main(
         let hdr_k = clamp(params.tuning_params.x, 0.0, 1.0);
         if (!is_video && hdr_k > 0.01 && in_bounds) {
             let lin_y = max(dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-4);
-            let shadow_lift = 1.0 + hdr_k * 0.48 / (1.0 + lin_y * (4.5 + 10.125 * lin_y));
-            let hi_comp = 1.0 / (1.0 + hdr_k * 0.22 * max(lin_y - 0.65, 0.0));
+            // Anchor deep blacks firmly while lifting genuine mid-shadows in HDR scenes.
+            let dark_anchor = smoothstep(0.012, 0.065, lin_y);
+            let shadow_lift = 1.0 + hdr_k * 0.24 * dark_anchor / (1.0 + lin_y * (5.0 + 12.0 * lin_y));
+            let hi_comp = 1.0 / (1.0 + hdr_k * 0.20 * max(lin_y - 0.72, 0.0));
             rgb = rgb * (shadow_lift * hi_comp);
         } else if (is_video && in_bounds) {
             let lin_y = max(dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-4);
-            let movie_lift = 1.0 + 0.14 / (1.0 + lin_y * (5.0 + 12.5 * lin_y));
-            let movie_knee = 1.0 / (1.0 + 0.12 * max(lin_y - 0.75, 0.0));
+            let dark_anchor = smoothstep(0.012, 0.065, lin_y);
+            let movie_lift = 1.0 + 0.08 * dark_anchor / (1.0 + lin_y * (5.5 + 12.5 * lin_y));
+            let movie_knee = 1.0 / (1.0 + 0.12 * max(lin_y - 0.78, 0.0));
             rgb = rgb * (movie_lift * movie_knee);
         }
     }
@@ -521,7 +542,8 @@ fn main(
             dot(rgb, params.ccm_row1.rgb),
             dot(rgb, params.ccm_row2.rgb)
         );
-        var out_rgb = apply_color_filter(apply_tone_lut(rgb), du_orig, dv_orig) * fisheye_mask;
+        let toned = apply_oplus_vibrance(apply_tone_lut(rgb), select(0.14, 0.09, is_video));
+        var out_rgb = apply_color_filter(toned, du_orig, dv_orig) * fisheye_mask;
 
         // Low-light shadow chroma stabilization.
         let chroma_nr = clamp(params.tuning_params.z, 0.0, 1.0);

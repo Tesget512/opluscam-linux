@@ -492,10 +492,22 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
 
         let mut ae = AeState::new(cam.analogue_gain.max_gain);
         ae.configure_pipeline(false, 30);
+        let t_cal = Instant::now();
         let cal = SensorCalibration::load_with_eeprom(
             &cam.sensor_entity,
             cam.eeprom_sysfs_path.as_deref(),
         );
+        let cal_cold_ms = t_cal.elapsed().as_secs_f64() * 1000.0;
+        let t_cal2 = Instant::now();
+        let _cal_cached = SensorCalibration::load_with_eeprom(
+            &cam.sensor_entity,
+            cam.eeprom_sysfs_path.as_deref(),
+        );
+        let cal_warm_ms = t_cal2.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "  Calibration+EEPROM load: cold={cal_cold_ms:.2}ms warm_cache={cal_warm_ms:.3}ms"
+        );
+        isp.upload_calibration_luts(&cal);
         let mut awb = AwbController::new(cal);
         let mut cdaf = cam.focus.clone().map(CdafController::new);
         let mut focus_pos = cdaf.as_mut().map(|af| af.trigger());
@@ -598,13 +610,14 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
                 undistort: cam.distortion.clone(),
                 ..IspConfig::default()
             };
-            let req = CaptureRequest::standard(
+            let mut req = CaptureRequest::standard(
                 profile.device.name.clone(),
                 CameraMode::Photo,
                 StillFormat::RawPlusJpeg,
                 AspectRatio::Ratio4x3,
                 still_cfg.clone(),
             );
+            req.tone_lut = Some(awb.calibration.photo_tone_lut());
             let mut burst = vec![raw];
             if matches!(
                 role,

@@ -2,52 +2,18 @@
 # braun models macro/microscope/depth lenses under the "auxiliary" role.
 # Colour & lens shading extracted from stock odm_a com.qti.tuned.gc02m1b_shine.bin
 # (QTI Chromatix V3.5.1: sensorCalV1-calibrated locus, cc13_ipe_v2, lsc41_bps_v2) + 6-0052 EEPROM.
-# Full opluscam-linux Chromatix V3.5.1 + factory EEPROM + OPLUS s_curve_lut profile.
-
-photo_tone_points = [
-    [0.0025, 0.0009],
-    [0.0080, 0.0028],
-    [0.0200, 0.0090],
-    [0.0450, 0.0260],
-    [0.0800, 0.0581],
-    [0.1300, 0.1160],
-    [0.2000, 0.2038],
-    [0.3000, 0.3128],
-    [0.4500, 0.4492],
-    [0.6800, 0.6053],
-    [1.0000, 0.7567],
-    [1.5000, 0.8718],
-    [2.3000, 0.9479],
-    [4.0000, 1.0000],
-]
-
-video_tone_points = [
-    [0.0030, 0.0010],
-    [0.0100, 0.0030],
-    [0.0220, 0.0095],
-    [0.0450, 0.0260],
-    [0.0800, 0.0580],
-    [0.1300, 0.1120],
-    [0.2000, 0.1900],
-    [0.3200, 0.3050],
-    [0.4800, 0.4400],
-    [0.7200, 0.5950],
-    [1.0500, 0.7450],
-    [1.5500, 0.8600],
-    [2.4000, 0.9450],
-    [4.0000, 1.0000],
-]
+# Full opluscam-linux Chromatix V3.5.1 + factory EEPROM + stock gamma15/OPLUS s_curve_lut profile.
 
 [tuning]
 source = "odm_a/com.qti.tuned.gc02m1b_shine.bin"
 chromatix_version = "3.5.1"
 black_level_rggb = [64.0, 64.0, 64.0, 64.0]
-luma_nr_strength = 0.42
-chroma_nr_strength = 0.58
-sharpen_photo = 0.42
+luma_nr_strength = 0.40
+chroma_nr_strength = 0.54
+sharpen_photo = 0.46
 sharpen_video = 0.28
-saturation_photo = 1.06
-saturation_video = 1.02
+saturation_photo = 1.12
+saturation_video = 1.05
 hue_shift_deg = 0.00
 
 [eeprom_awb]

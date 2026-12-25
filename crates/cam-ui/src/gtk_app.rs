@@ -704,6 +704,8 @@ struct CameraRuntime {
     eis_roll_rad: f32,
     zsl_ring: ZslRingBuffer,
     hdr_preview_strength: f32,
+    last_clipped_fraction: f32,
+    last_p96_luma: f32,
     fps_counter: u32,
     fps_tick: Instant,
     measured_fps: f32,
@@ -1075,10 +1077,11 @@ impl CameraRuntime {
         ) && self.state.hdr_enabled
             && !is_manual
         {
-            // Zero-Shutter-Lag HDR+ Photo: consume freshest sharp base frames directly
-            // from the ZSL ring (eliminating the 150-400 ms base burst freeze!), then
-            // capture only the single -2EV highlight-rescue bracket.
-            let base_frames = if self.ae.analogue_gain >= 6.0 { 4 } else { 2 };
+            // Smart OPLUS Auto-HDR Zero-Shutter-Lag: consume freshest sharp base frames
+            // directly from the ZSL ring (0 ms shutter lag!), and ONLY capture a -2 EV
+            // hardware highlight-rescue bracket when the live scene actually clips highlights.
+            let need_hi_bracket = self.last_clipped_fraction > 0.015 || self.last_p96_luma > 0.88;
+            let base_frames = if self.ae.analogue_gain >= 6.0 { 3 } else { 2 };
             frames.extend(self.zsl_ring.take_fresh_best(base_frames, exp_w, exp_h));
             while frames.len() < base_frames {
                 if let Ok(f) = self.backend.next_frame() {
@@ -1087,19 +1090,21 @@ impl CameraRuntime {
                     break;
                 }
             }
-            let (sh_exp, sh_gain, _) = self.ae.split_total(base_exp_prod * 0.25);
-            let _ = self.backend.apply_controls(&CaptureControls {
-                exposure_us: Some(sh_exp),
-                analogue_gain: Some(sh_gain),
-                focus_position: self.effective_focus_pos(),
-                ..Default::default()
-            });
-            let _ = self.backend.next_frame();
-            let _ = self.backend.next_frame();
-            if let Ok(f) = self.backend.next_frame() {
-                frames.push(f);
+            if need_hi_bracket {
+                let (sh_exp, sh_gain, _) = self.ae.split_total(base_exp_prod * 0.25);
+                let _ = self.backend.apply_controls(&CaptureControls {
+                    exposure_us: Some(sh_exp),
+                    analogue_gain: Some(sh_gain),
+                    focus_position: self.effective_focus_pos(),
+                    ..Default::default()
+                });
+                let _ = self.backend.next_frame();
+                let _ = self.backend.next_frame();
+                if let Ok(f) = self.backend.next_frame() {
+                    frames.push(f);
+                }
+                self.apply_controls();
             }
-            self.apply_controls();
             ref_index = 0;
         } else {
             // Single-frame or 2-frame denoised capture (Pro / 50MP / Microscope / Macro / HDR off).
@@ -1130,6 +1135,7 @@ impl CameraRuntime {
         let mut req = CaptureRequest::standard(device_name, mode, format, aspect, cfg);
         req.reference_index = ref_index;
         req.enable_local_tone_map = hdr_on && !matches!(mode, CameraMode::Pro);
+        req.tone_lut = Some(self.awb.calibration.photo_tone_lut());
 
         // Run full-resolution computational pipeline asynchronously so live preview stays silky.
         thread::spawn(
@@ -1371,6 +1377,8 @@ fn spawn_camera_worker(
             eis_roll_rad: 0.0,
             zsl_ring: ZslRingBuffer::new(ZSL_RING_CAPACITY),
             hdr_preview_strength: 0.0,
+            last_clipped_fraction: 0.0,
+            last_p96_luma: 0.0,
             fps_counter: 0,
             fps_tick: Instant::now(),
             measured_fps: 0.0,
@@ -1770,6 +1778,8 @@ fn spawn_camera_worker(
 
             if !skip_stats {
                 cached_stats = out.stats.clone();
+                rt.last_clipped_fraction = out.stats.clipped_fraction;
+                rt.last_p96_luma = out.stats.p96_luma;
                 if want_zsl {
                     rt.zsl_ring.set_latest_sharpness(out.stats.sharpness);
                 }

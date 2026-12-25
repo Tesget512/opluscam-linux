@@ -10,9 +10,9 @@ pub mod raw10;
 pub mod types;
 
 pub use aaa::{
-    AeState, AfCalibration, AwbController, AwbGains, CdafController, FocusPhase, FrameStats,
-    HybridAfController, HybridAfPhase, PdafHint, MAX_DIGITAL_GAIN, STAT_ZONES_TOTAL, STAT_ZONES_X,
-    STAT_ZONES_Y,
+    AeState, AfCalibration, AntiBandingMode, AwbController, AwbGains, CdafController, FocusPhase,
+    FrameStats, HybridAfController, HybridAfPhase, PdafHint, MAX_DIGITAL_GAIN, STAT_ZONES_TOTAL,
+    STAT_ZONES_X, STAT_ZONES_Y,
 };
 pub use calibration::{
     apply_color_look, lift_digital, linear_to_srgb, parse_oplus_eeprom_bytes,
