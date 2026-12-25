@@ -259,31 +259,21 @@ fn main(
 
             rgb = read_denoised_hdr(sx, sy);
 
-            // Multi-scale Exposure Fusion / Local Tone Mapping (L2 mid + L4 coarse envelope).
+            // 6-Level Laplacian Pyramid Mertens Exposure Fusion with full-res detail preservation.
+            // `pyr_mid` holds the collapsed L0 Mertens fused perceptual target `F_0`, and
+            // `pyr_coarse` holds the L0 baseline perceptual luminance `E_base`.
             let hdr = clamp(params.tuning_params.x, 0.0, 1.0);
             if (hdr > 0.01) {
                 let y_lin = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-                let log_y = log2(max(y_lin, 0.0) + 0.002);
-                let base_mid = sample_pyr_mid(uv.x, uv.y);
-                let base_coarse = sample_pyr_coarse(uv.x, uv.y);
-                let base = 0.38 * base_mid + 0.62 * base_coarse;
-                let detail = log_y - base;
-
-                // Anchor only true sensor black noise floor (< 0.3% linear reflectance) so dim
-                // indoor walls & furniture lift cleanly while deep blacks stay rich and crisp.
-                let black_anchor = smoothstep(-8.8, -6.2, base);
-                let shadow_def = max(-0.85 - base, 0.0);
-                let max_lift = 1.45 + 1.85 * hdr;
-                let lift_ev = min(shadow_def * (0.40 + 0.36 * hdr), max_lift) * black_anchor;
-                // Smoothly pull back bright screens/lamps/skies (> ~0.68 linear) into legible detail.
-                let hi_excess = max(base + 0.55, 0.0);
-                let pull_ev = hi_excess * (0.52 + 0.34 * hdr);
-
-                let mapped_base = base + lift_ev - pull_ev;
-                let detail_boost = 1.0 + 0.14 * hdr;
-                let target_log_y = mapped_base + clamp(detail * detail_boost, -2.5, 2.5);
-                let gain = clamp(exp2(target_log_y - log_y), 0.18, 6.5);
-                rgb = rgb * gain;
+                let e_full = sqrt(clamp(max(y_lin, 0.0) / (1.0 + 0.18 * max(y_lin, 0.0)), 0.0, 1.0));
+                let f_l0 = sample_pyr_mid(uv.x, uv.y);
+                let e_base_l0 = max(sample_pyr_coarse(uv.x, uv.y), 0.004);
+                let detail_ratio = clamp(e_full / e_base_l0, 0.35, 2.25);
+                let e_target = clamp(f_l0 * mix(1.0, detail_ratio, 0.92), 0.0, 0.992);
+                let e2 = e_target * e_target;
+                let y_target = e2 / max(1.0 - 0.18 * e2, 0.08);
+                let gain = clamp(y_target / max(y_lin, 0.0005), 0.12, 8.5);
+                rgb = mix(rgb, rgb * gain, hdr);
             }
             tile_g = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
         }
@@ -294,8 +284,10 @@ fn main(
 
     var packed_rgba = 0xff000000u;
     if (valid) {
+        let is_master = (params.flags & 32u) != 0u;
         let eff_gain = max(params.tuning_params.w, 1.0);
-        let sharp_str = params.wb_gains.w * clamp(1.15 - 0.16 * log2(eff_gain), 0.35, 1.0);
+        let style_sharp = select(1.0, 0.62, is_master);
+        let sharp_str = params.wb_gains.w * style_sharp * clamp(1.15 - 0.16 * log2(eff_gain), 0.35, 1.0);
         if (sharp_str > 0.02 && in_bounds) {
             let dim_x = select(params.dst_width, params.dst_height, is_rot90);
             let dim_y = select(params.dst_height, params.dst_width, is_rot90);
@@ -322,7 +314,8 @@ fn main(
             }
         }
 
-        let toned = apply_oplus_vibrance(apply_tone_lut(rgb), 0.14);
+        let vib_str = select(0.15, 0.03, is_master);
+        let toned = apply_oplus_vibrance(apply_tone_lut(rgb), vib_str);
         var out_rgb = apply_color_filter(toned, du_orig, dv_orig) * fisheye_mask;
 
         // High-ISO shadow chroma stabilization: removes dirty olive-green/magenta tint in dark walls.

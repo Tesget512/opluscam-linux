@@ -1,6 +1,9 @@
 use cam_backend::{MockReplayBackend, MockSceneConfig};
 use cam_core::{CameraMode, DeviceProfile, StillFormat, VideoCodec, VideoProfile};
-use cam_ui::{run_live_capture_suite, run_live_probe, CameraSessionController, APPLICATION_ID};
+use cam_ui::{
+    run_capture_corpus, run_eval_corpus, run_live_capture_suite, run_live_probe,
+    CameraSessionController, APPLICATION_ID,
+};
 use cam_video::EncoderCapabilities;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -15,6 +18,39 @@ fn main() -> ExitCode {
     if args.iter().any(|a| a == "--live-probe") {
         run_live_probe(&profile);
         return ExitCode::SUCCESS;
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--capture-corpus") {
+        let out_dir = args
+            .get(pos + 1)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp/opluscam-corpus"));
+        let label = args.get(pos + 2).map(String::as_str).unwrap_or("scene01");
+        return match run_capture_corpus(&profile, &out_dir, label) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{APPLICATION_ID}: capture-corpus failed: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--eval-corpus") {
+        let in_dir = args
+            .get(pos + 1)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp/opluscam-corpus"));
+        let out_dir = args
+            .get(pos + 2)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| in_dir.join("eval_out"));
+        return match run_eval_corpus(&profile, &in_dir, &out_dir) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{APPLICATION_ID}: eval-corpus failed: {e}");
+                ExitCode::FAILURE
+            }
+        };
     }
 
     if let Some(pos) = args.iter().position(|a| a == "--live-capture") {

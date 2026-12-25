@@ -8,7 +8,9 @@ pub mod shaders;
 #[cfg(feature = "vulkan")]
 pub mod vulkan;
 
-use cam_core::{AwbGains, ColorFilter, DistortionModel, FrameStats, Lut3d, RawFrame, LSC_NODES};
+use cam_core::{
+    AwbGains, ColorFilter, DistortionModel, FrameStats, Lut3d, PhotoStyle, RawFrame, LSC_NODES,
+};
 use thiserror::Error;
 
 /// Standard DRM fourcc / modifier constants for DMA-BUF negotiation.
@@ -116,6 +118,8 @@ pub struct IspConfig {
     pub undistort: Option<DistortionModel>,
     /// Renders circular 150-degree fisheye optical mask when `undistort` is `None`.
     pub circular_fisheye_mask: bool,
+    /// Photographic rendering style (`Flagship` ColorOS punch vs `ProMaster` natural authentic).
+    pub photo_style: PhotoStyle,
     /// Built-in color look / Realme UI Microscope & Street filter.
     pub color_filter: ColorFilter,
     /// Normalized `(u, v)` tap-to-focus ROI center in upright preview coordinates.
@@ -154,6 +158,7 @@ impl Default for IspConfig {
             digital_zoom: 1.0,
             undistort: None,
             circular_fisheye_mask: false,
+            photo_style: PhotoStyle::Flagship,
             color_filter: ColorFilter::Original,
             focus_roi: (0.5, 0.5),
             lut_3d: None,

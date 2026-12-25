@@ -20,6 +20,8 @@ pub mod viewfinder;
 pub const APPLICATION_ID: &str = cam_core::APP_ID;
 
 pub use controller::{CameraSessionController, SessionError};
-pub use live::{run_live_capture_suite, run_live_probe, PreviewIspEngine};
+pub use live::{
+    run_capture_corpus, run_eval_corpus, run_live_capture_suite, run_live_probe, PreviewIspEngine,
+};
 pub use state::{CameraUiState, FocusPoint};
 pub use viewfinder::{DmabufFrameDesc, ViewfinderTransport};

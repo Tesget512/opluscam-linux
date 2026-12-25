@@ -439,6 +439,16 @@ impl SensorCalibration {
             })
     }
 
+    /// Builds the sensor's calibrated Pro Master tone LUT: authentic stock Chromatix
+    /// V3.5.1 `gamma15` with restrained `0.35x` S-curve for natural filmic headroom.
+    pub fn master_tone_lut(&self) -> ToneCurveLut {
+        if self.is_front_selfie {
+            ToneCurveLut::photo_front_master()
+        } else {
+            ToneCurveLut::photo_master()
+        }
+    }
+
     /// Builds the sensor's calibrated Video tone LUT (custom TOML curve if specified,
     /// otherwise stock Chromatix V3.5.1 `gamma15` + Rec.709-weighted OPLUS `s_curve_lut`).
     pub fn video_tone_lut(&self) -> ToneCurveLut {
@@ -1060,6 +1070,17 @@ impl ToneCurveLut {
     /// Stock front-camera (IMX615) Photo tone LUT with selfie shadow lift.
     pub fn photo_front() -> Self {
         Self::from_stock_gamma_and_scurve(&STOCK_GAMMA15_FRONT, &OPLUS_S_CURVE_33, 1.0)
+    }
+
+    /// Authentic Pro Master rear-camera tone LUT: exact Chromatix `gamma15` with
+    /// gentle `0.35x` S-curve preserving shadow nuance and filmic highlight rolloff.
+    pub fn photo_master() -> Self {
+        Self::from_stock_gamma_and_scurve(&STOCK_GAMMA15_REAR, &OPLUS_S_CURVE_33, 0.35)
+    }
+
+    /// Authentic Pro Master front-camera tone LUT.
+    pub fn photo_front_master() -> Self {
+        Self::from_stock_gamma_and_scurve(&STOCK_GAMMA15_FRONT, &OPLUS_S_CURVE_33, 0.35)
     }
 
     /// Stock rear-camera Video tone LUT: `gamma15` + 0.65x OPLUS `s_curve_lut` for

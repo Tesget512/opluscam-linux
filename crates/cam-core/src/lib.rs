@@ -30,5 +30,6 @@ pub use raw10::{
 };
 pub use types::{
     AspectRatio, BayerOrder, CameraMode, CameraRole, ColorFilter, FlashMode, FocalPreset,
-    GridStyle, ProControls, StillFormat, StreamIntent, VideoCodec, VideoProfile, APP_ID,
+    GridStyle, PhotoStyle, ProControls, StillFormat, StreamIntent, VideoCodec, VideoProfile,
+    APP_ID,
 };

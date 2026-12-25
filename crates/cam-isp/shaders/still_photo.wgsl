@@ -417,7 +417,9 @@ fn main(
             dot(rgb, params.ccm_row1.rgb),
             dot(rgb, params.ccm_row2.rgb)
         );
-        let toned = apply_oplus_vibrance(apply_tone_lut(rgb), 0.14);
+        let is_master = (params.flags & 32u) != 0u;
+        let vib_str = select(0.14, 0.03, is_master);
+        let toned = apply_oplus_vibrance(apply_tone_lut(rgb), vib_str);
         var out_rgb = apply_color_filter(toned, du_orig, dv_orig) * fisheye_mask;
 
         // Low-light shadow chroma stabilization.

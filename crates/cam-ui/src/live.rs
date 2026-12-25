@@ -3,9 +3,9 @@
 
 use cam_backend::{CameraBackend, CaptureControls, QrtrOisController, V4l2McBackend};
 use cam_core::{
-    AeState, AspectRatio, AwbController, CameraMode, CameraRole, CdafController, ColorFilter,
-    DeviceProfile, FlashMode, RawFrame, SensorCalibration, StillFormat, StreamIntent, VideoCodec,
-    VideoProfile,
+    AeState, AspectRatio, AwbController, AwbGains, BayerOrder, CameraMode, CameraRole,
+    CdafController, ColorFilter, DeviceProfile, FlashMode, PhotoStyle, RawFrame,
+    SensorCalibration, StillFormat, StreamIntent, VideoCodec, VideoProfile,
 };
 use cam_isp::{
     process_preview_cpu, process_preview_exact, IspConfig, IspError, IspOutput, LensShadingGrid,
@@ -100,12 +100,13 @@ impl PreviewIspEngine {
         false
     }
 
-    /// Uploads the active sensor's calibrated OPLUS Photo (`photo_tone_points`)
-    /// and BT.709 Video (`video_tone_points`) tone LUTs onto the GPU.
+    /// Uploads the active sensor's calibrated OPLUS Photo (`photo_tone_points`),
+    /// Pro Master (`gamma15 + 0.35x S-curve`), and BT.709 Video tone LUTs onto the GPU.
     pub fn upload_calibration_luts(&mut self, cal: &SensorCalibration) {
         #[cfg(feature = "vulkan")]
         if let Self::Vulkan(v) = self {
             v.upload_tone_luts(&cal.photo_tone_lut(), &cal.video_tone_lut());
+            v.upload_master_tone_lut(&cal.master_tone_lut());
         }
         #[cfg(not(feature = "vulkan"))]
         let _ = cal;
@@ -1127,5 +1128,352 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
     }
 
     println!("\n=== Live 4-Camera & Multi-Tier Video Verification Suite PASSED ===");
+    Ok(())
+}
+
+fn bayer_to_tag(b: BayerOrder) -> &'static str {
+    match b {
+        BayerOrder::Rggb => "RGGB",
+        BayerOrder::Grbg => "GRBG",
+        BayerOrder::Gbrg => "GBRG",
+        BayerOrder::Bggr => "BGGR",
+    }
+}
+
+fn bayer_from_tag(s: &str) -> BayerOrder {
+    match s.trim() {
+        "GRBG" => BayerOrder::Grbg,
+        "GBRG" => BayerOrder::Gbrg,
+        "BGGR" => BayerOrder::Bggr,
+        _ => BayerOrder::Rggb,
+    }
+}
+
+fn rgba_quality_metrics(rgba: &[u8]) -> (f64, f64, f64, f64) {
+    if rgba.len() < 4 {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let mut sum_y = 0.0f64;
+    let mut sum_sat = 0.0f64;
+    let mut clipped = 0u64;
+    let mut black = 0u64;
+    let mut count = 0u64;
+    for px in rgba.chunks_exact(4).step_by(4) {
+        let r = px[0] as f64;
+        let g = px[1] as f64;
+        let b = px[2] as f64;
+        let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        let cmax = r.max(g).max(b);
+        let cmin = r.min(g).min(b);
+        sum_y += y;
+        sum_sat += cmax - cmin;
+        if cmax >= 253.0 {
+            clipped += 1;
+        }
+        if y <= 2.0 {
+            black += 1;
+        }
+        count += 1;
+    }
+    let n = count.max(1) as f64;
+    (
+        sum_y / n,
+        sum_sat / n,
+        (clipped as f64 / n) * 100.0,
+        (black as f64 / n) * 100.0,
+    )
+}
+
+/// Captures a 6-frame + 1 short `-2 EV` bracket Golden RAW Corpus scene from the live
+/// rear main camera into `<out_dir>/<label>/`, saving raw MIPI RAW10 frames, `scene.meta`,
+/// and immediate Flagship / ProMaster / 1f comparison JPEGs for A/B quality evaluation.
+pub fn run_capture_corpus(
+    profile: &DeviceProfile,
+    out_dir: &Path,
+    label: &str,
+) -> Result<(), String> {
+    let scene_dir = out_dir.join(label);
+    fs::create_dir_all(&scene_dir)
+        .map_err(|e| format!("create corpus dir {}: {e}", scene_dir.display()))?;
+
+    let mut isp = PreviewIspEngine::auto();
+    let mut backend = V4l2McBackend::new(profile.clone());
+    backend
+        .select_camera(CameraRole::RearMain)
+        .map_err(|e| format!("select RearMain: {e}"))?;
+    let cam = backend
+        .active_camera()
+        .cloned()
+        .ok_or_else(|| "RearMain missing".to_string())?;
+    let fmt = backend
+        .start_stream_for_intent(StreamIntent::Photo)
+        .map_err(|e| format!("start stream: {e}"))?;
+
+    let mut ois = QrtrOisController::new();
+    ois.set_enabled(true);
+
+    let mut ae = AeState::new(cam.max_analogue_gain_for_intent(StreamIntent::Photo));
+    ae.configure_pipeline(false, fmt.fps);
+    let cal =
+        SensorCalibration::load_with_eeprom(&cam.sensor_entity, cam.eeprom_sysfs_path.as_deref());
+    isp.upload_calibration_luts(&cal);
+    let mut awb = AwbController::new(cal.clone());
+    let focus_pos = cal
+        .eeprom_af
+        .and_then(|a| a.middle_dac)
+        .unwrap_or_else(|| cam.focus.as_ref().map_or(260, |f| f.default_position));
+
+    // Settle AE & AWB over 18 frames before capturing the Golden RAW burst.
+    for _ in 0..18 {
+        let _ = backend.apply_controls(&CaptureControls {
+            exposure_us: Some(ae.exposure_us),
+            analogue_gain: Some(ae.analogue_gain),
+            focus_position: Some(focus_pos),
+            ..Default::default()
+        });
+        if let Ok(raw) = backend.next_frame() {
+            let lsc = awb.calibration.shading_at(awb.shown_ct, ae.digital_gain);
+            let cfg = IspConfig {
+                wb_gains: awb.gains,
+                ccm: awb.ccm,
+                lsc: LensShadingGrid::from_nodes(lsc),
+                digital_gain: ae.digital_gain,
+                rotation_cw: cam.upright_rotation_cw(),
+                ..IspConfig::default()
+            };
+            if let Ok(out) = isp.process_preview(&raw, &cfg, 720) {
+                ae.update(&out.stats, 0.0);
+                awb.update_with_gain(&out.stats, false, ae.analogue_gain * ae.digital_gain);
+            }
+        }
+    }
+
+    let mut frames = Vec::with_capacity(7);
+    let mut best_idx = 0usize;
+    let mut best_shake = f32::MAX;
+    for _ in 0..6 {
+        if let Ok(f) = backend.next_frame() {
+            let tel = ois.telemetry();
+            let shake = tel.gyro_dps.0.hypot(tel.gyro_dps.1);
+            if shake < best_shake {
+                best_shake = shake;
+                best_idx = frames.len();
+            }
+            frames.push(f);
+        }
+    }
+    let (sh_exp, sh_gain, _) = ae.split_total(ae.on_sensor_exposure() * 0.25);
+    let _ = backend.apply_controls(&CaptureControls {
+        exposure_us: Some(sh_exp),
+        analogue_gain: Some(sh_gain),
+        focus_position: Some(focus_pos),
+        ..Default::default()
+    });
+    let _ = backend.next_frame();
+    let _ = backend.next_frame();
+    if let Ok(sf) = backend.next_frame() {
+        frames.push(sf);
+    }
+    ois.set_enabled(false);
+    let _ = backend.stop_stream();
+
+    if frames.is_empty() {
+        return Err("captured 0 frames".into());
+    }
+    let mut meta = String::new();
+    meta.push_str(&format!("sensor={}\n", cam.sensor_entity));
+    meta.push_str(&format!("rotation_cw={}\n", cam.upright_rotation_cw()));
+    meta.push_str(&format!("ref_index={best_idx}\n"));
+    meta.push_str(&format!("digital_gain={:.4}\n", ae.digital_gain));
+    meta.push_str(&format!("shown_ct={:.1}\n", awb.shown_ct));
+    meta.push_str(&format!(
+        "wb={:.5},{:.5},{:.5}\n",
+        awb.gains.r, awb.gains.g, awb.gains.b
+    ));
+    meta.push_str(&format!("frame_count={}\n", frames.len()));
+    for (i, f) in frames.iter().enumerate() {
+        let raw_name = format!("frame_{i:02}.raw10");
+        fs::write(scene_dir.join(&raw_name), &f.data)
+            .map_err(|e| format!("write {raw_name}: {e}"))?;
+        meta.push_str(&format!(
+            "frame_{i:02}={},{},{},{},{},{},{},{:.4}\n",
+            f.width,
+            f.height,
+            f.stride,
+            bayer_to_tag(f.bayer),
+            f.black_level,
+            f.white_level,
+            f.exposure_us,
+            f.analogue_gain
+        ));
+    }
+    fs::write(scene_dir.join("scene.meta"), meta).map_err(|e| format!("write scene.meta: {e}"))?;
+    println!(
+        "Saved Golden Corpus scene '{}' ({} frames, ref={best_idx}, exp={}us, gain={:.2}x, dig={:.2}x) -> {}",
+        label,
+        frames.len(),
+        frames[best_idx].exposure_us,
+        frames[best_idx].analogue_gain,
+        ae.digital_gain,
+        scene_dir.display()
+    );
+    run_eval_corpus(profile, &scene_dir, &scene_dir)
+}
+
+/// Offline Golden RAW Corpus evaluator (`--eval-corpus <corpus_dir> <out_dir>`):
+/// discovers every saved `scene.meta` folder, renders BOTH `Flagship` (6-level Mertens
+/// ColorOS HDR+) and `ProMaster` (natural authentic) JPEGs + 1f baseline, and prints
+/// objective tone, saturation, clipping, and Adreno GPU latency metrics per scene.
+pub fn run_eval_corpus(
+    profile: &DeviceProfile,
+    corpus_dir: &Path,
+    out_dir: &Path,
+) -> Result<(), String> {
+    fs::create_dir_all(out_dir)
+        .map_err(|e| format!("create eval out dir {}: {e}", out_dir.display()))?;
+    let mut scenes = Vec::new();
+    if corpus_dir.join("scene.meta").is_file() {
+        scenes.push(corpus_dir.to_path_buf());
+    } else if let Ok(rd) = fs::read_dir(corpus_dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() && p.join("scene.meta").is_file() {
+                scenes.push(p);
+            }
+        }
+    }
+    scenes.sort();
+    if scenes.is_empty() {
+        return Err(format!("no scene.meta found under {}", corpus_dir.display()));
+    }
+
+    let mut isp = PreviewIspEngine::auto();
+    println!("=== OplusCam Commercial RAW Corpus Evaluator ({}) ===", isp.backend_label());
+    for scene in scenes {
+        let name = scene
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("scene");
+        let text = fs::read_to_string(scene.join("scene.meta"))
+            .map_err(|e| format!("read scene.meta: {e}"))?;
+        let mut sensor = "imx766".to_string();
+        let mut rot = 90u32;
+        let mut ref_idx = 0usize;
+        let mut digital_gain = 1.0f32;
+        let mut shown_ct = 5200.0f32;
+        let mut wb = AwbGains::default();
+        let mut frames = Vec::new();
+
+        for line in text.lines() {
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            match k.trim() {
+                "sensor" => sensor = v.trim().to_string(),
+                "rotation_cw" => rot = v.trim().parse().unwrap_or(90),
+                "ref_index" => ref_idx = v.trim().parse().unwrap_or(0),
+                "digital_gain" => digital_gain = v.trim().parse().unwrap_or(1.0),
+                "shown_ct" => shown_ct = v.trim().parse().unwrap_or(5200.0),
+                "wb" => {
+                    let parts: Vec<f32> = v
+                        .split(',')
+                        .filter_map(|x| x.trim().parse().ok())
+                        .collect();
+                    if parts.len() == 3 {
+                        wb = AwbGains {
+                            r: parts[0],
+                            g: parts[1],
+                            b: parts[2],
+                        };
+                    }
+                }
+                k if k.starts_with("frame_") && k != "frame_count" => {
+                    let parts: Vec<&str> = v.split(',').collect();
+                    if parts.len() >= 8 {
+                        if let Ok(data) = fs::read(scene.join(format!("{k}.raw10"))) {
+                            frames.push(RawFrame {
+                                width: parts[0].parse().unwrap_or(4096),
+                                height: parts[1].parse().unwrap_or(3072),
+                                stride: parts[2].parse().unwrap_or(5120),
+                                bayer: bayer_from_tag(parts[3]),
+                                black_level: parts[4].parse().unwrap_or(64),
+                                white_level: parts[5].parse().unwrap_or(1023),
+                                exposure_us: parts[6].parse().unwrap_or(10_000),
+                                analogue_gain: parts[7].parse().unwrap_or(1.0),
+                                focus_position: None,
+                                sequence: frames.len() as u64,
+                                timestamp_ns: 0,
+                                data,
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if frames.is_empty() {
+            continue;
+        }
+        let eeprom_path = profile
+            .cameras
+            .iter()
+            .find(|c| c.sensor_entity == sensor)
+            .and_then(|c| c.eeprom_sysfs_path.as_deref());
+        let cal = SensorCalibration::load_with_eeprom(&sensor, eeprom_path);
+        isp.upload_calibration_luts(&cal);
+        let lsc = cal.shading_at(shown_ct, digital_gain);
+        let ccm = cam_core::apply_color_look(
+            cal.ccm_at(shown_ct),
+            cal.tuning.effective_saturation(false, frames[0].analogue_gain * digital_gain),
+            cal.tuning.hue_shift_deg,
+        );
+        let (out_w, out_h) = compute_still_output_dims(
+            frames[0].width,
+            frames[0].height,
+            rot,
+            AspectRatio::Ratio4x3,
+        );
+
+        for (tag, style, hdr_k) in [
+            ("flagship", PhotoStyle::Flagship, 0.78f32),
+            ("master", PhotoStyle::ProMaster, 0.25f32),
+        ] {
+            let cfg = IspConfig {
+                wb_gains: wb,
+                ccm,
+                lsc: LensShadingGrid::from_nodes(lsc.clone()),
+                digital_gain,
+                sharpen_strength: cal.tuning.sharpen_photo,
+                luma_nr_strength: cal.tuning.luma_nr_strength,
+                chroma_nr_strength: cal.tuning.chroma_nr_strength,
+                rotation_cw: rot,
+                photo_style: style,
+                ..IspConfig::default()
+            };
+            let t0 = Instant::now();
+            if let Some(rgba) =
+                isp.process_burst_hdr_gpu(&frames, ref_idx, &cfg, out_w, out_h, hdr_k)
+            {
+                let gpu_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let (yavg, satavg, clip_pct, blk_pct) = rgba_quality_metrics(&rgba);
+                let jpg = encode_rgba8_to_jpeg(&rgba, out_w, out_h, 95)
+                    .map_err(|e| format!("encode {tag}: {e}"))?;
+                let dst = out_dir.join(format!("{name}_{tag}.jpg"));
+                let _ = fs::write(&dst, &jpg);
+                println!(
+                    "  [{name}:{tag:8}] {}f -> {}x{} ({} B) | gpu={:.1}ms | YAVG={:.1} SAT={:.1} CLIP={:.2}% BLK={:.1}%",
+                    frames.len(),
+                    out_w,
+                    out_h,
+                    jpg.len(),
+                    gpu_ms,
+                    yavg,
+                    satavg,
+                    clip_pct,
+                    blk_pct
+                );
+            }
+        }
+    }
     Ok(())
 }

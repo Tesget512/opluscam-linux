@@ -167,6 +167,27 @@ impl AspectRatio {
     }
 }
 
+/// Photographic tone/color rendering style:
+/// - `Flagship`: Realme/ColorOS flagship tone curve, vibrant color, full 6-level HDR+.
+/// - `ProMaster`: Authentic, restrained filmic response with natural contrast, minimal
+///   vibrance boost, and gentle sharpening (auto-engaged in Pro mode).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhotoStyle {
+    #[default]
+    Flagship,
+    ProMaster,
+}
+
+impl PhotoStyle {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Flagship => "旗舰",
+            Self::ProMaster => "大师",
+        }
+    }
+}
+
 /// Built-in GPU-ISP color looks & Realme UI Microscope/Street filters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
