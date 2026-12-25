@@ -201,11 +201,7 @@ impl IioGyroDevice {
 }
 
 fn read_mount_matrix(dir: &Path) -> Option<[[f32; 3]; 3]> {
-    for name in [
-        "in_anglvel_mount_matrix",
-        "mount_matrix",
-        "in_mount_matrix",
-    ] {
+    for name in ["in_anglvel_mount_matrix", "mount_matrix", "in_mount_matrix"] {
         if let Ok(text) = fs::read_to_string(dir.join(name)) {
             if let Some(m) = parse_mount_matrix(&text) {
                 return Some(m);

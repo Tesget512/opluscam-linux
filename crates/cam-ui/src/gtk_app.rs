@@ -375,12 +375,15 @@ impl SteinerGyroEis {
         let active_cb = Arc::clone(&active);
         let filter_cb = Arc::clone(&filter);
         let off_cb = Arc::clone(&shared_offset);
-        proxy.connect_g_properties_changed(move |_proxy, changed, _invalidated| {
+        proxy.connect_local("g-properties-changed", false, move |args| {
             if !active_cb.load(Ordering::Relaxed) {
                 *last_ts.borrow_mut() = None;
-                return;
+                return None;
             }
-            let dict = glib::VariantDict::new(Some(changed));
+            let Some(changed) = args.get(1).and_then(|v| v.get::<glib::Variant>().ok()) else {
+                return None;
+            };
+            let dict = glib::VariantDict::new(Some(&changed));
             if let Ok(Some((wx, wy, _wz))) = dict.lookup::<(f64, f64, f64)>("RotationRate") {
                 let now = Instant::now();
                 let dt = {
@@ -398,6 +401,7 @@ impl SteinerGyroEis {
                     }
                 }
             }
+            None
         });
         Some(Self {
             proxy,
@@ -3993,7 +3997,10 @@ mod tests {
         ] {
             for fps in [24, 30, 60] {
                 let (w, h) = preview_dims_for_mode(aspect, true, fps, true);
-                assert!(w * h <= 900 * 1600, "video viewfinder must never exceed 900x1600");
+                assert!(
+                    w * h <= 900 * 1600,
+                    "video viewfinder must never exceed 900x1600"
+                );
                 assert_eq!(w % 8, 0);
                 assert_eq!(h % 2, 0);
             }
@@ -4002,8 +4009,14 @@ mod tests {
 
     #[test]
     fn portrait_eis_maps_cleanly_to_landscape_sensor_axes() {
-        assert_eq!(map_portrait_eis_to_sensor_uv(0.02, -0.01, 90), (-0.01, -0.02));
-        assert_eq!(map_portrait_eis_to_sensor_uv(0.02, -0.01, 270), (0.01, 0.02));
+        assert_eq!(
+            map_portrait_eis_to_sensor_uv(0.02, -0.01, 90),
+            (-0.01, -0.02)
+        );
+        assert_eq!(
+            map_portrait_eis_to_sensor_uv(0.02, -0.01, 270),
+            (0.01, 0.02)
+        );
         assert_eq!(map_portrait_eis_to_sensor_uv(0.02, -0.01, 0), (0.02, -0.01));
     }
 }

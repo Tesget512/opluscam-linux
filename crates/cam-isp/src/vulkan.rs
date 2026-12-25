@@ -778,9 +778,10 @@ impl VulkanPreviewIsp {
         let tap_ds_alloc = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(tap_desc_pool)
             .set_layouts(&tap_layouts);
-        let tap_desc_set = unsafe { device.allocate_descriptor_sets(&tap_ds_alloc) }
-            .map_err(|e| IspError::VulkanUnavailable(format!("tap allocate_descriptor_sets: {e}")))?
-            [0];
+        let tap_desc_set =
+            unsafe { device.allocate_descriptor_sets(&tap_ds_alloc) }.map_err(|e| {
+                IspError::VulkanUnavailable(format!("tap allocate_descriptor_sets: {e}"))
+            })?[0];
 
         let pool_sizes = [
             vk::DescriptorPoolSize {
@@ -2871,7 +2872,8 @@ impl Drop for VulkanPreviewIsp {
                 .destroy_pipeline_layout(self.tap_pipeline_layout, None);
             self.device
                 .destroy_pipeline_layout(self.pipeline_layout, None);
-            self.device.destroy_descriptor_pool(self.tap_desc_pool, None);
+            self.device
+                .destroy_descriptor_pool(self.tap_desc_pool, None);
             self.device.destroy_descriptor_pool(self.desc_pool, None);
             self.device
                 .destroy_descriptor_set_layout(self.tap_desc_set_layout, None);
