@@ -83,6 +83,17 @@ impl PreviewIspEngine {
         }
     }
 
+    /// Uploads the active sensor's calibrated OPLUS Photo (`photo_tone_points`)
+    /// and BT.709 Video (`video_tone_points`) tone LUTs onto the GPU.
+    pub fn upload_calibration_luts(&mut self, cal: &SensorCalibration) {
+        #[cfg(feature = "vulkan")]
+        if let Self::Vulkan(v) = self {
+            v.upload_tone_luts(&cal.photo_tone_lut(), &cal.video_tone_lut());
+        }
+        #[cfg(not(feature = "vulkan"))]
+        let _ = cal;
+    }
+
     /// Captures the next RAW10 frame directly into Vulkan's persistently mapped
     /// `raw_buf` (zero heap allocation, single copy from V4L2 MMAP), transparently
     /// falling back to `backend.next_frame()` on CPU or non-V4L2 backends.
@@ -671,12 +682,16 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
                         rotation_deg: 90,
                     };
                     let lsc_nodes = awb.calibration.shading_at(awb.shown_ct, ae.digital_gain);
+                    isp.upload_calibration_luts(&awb.calibration);
                     let vcfg = IspConfig {
                         wb_gains: wb,
                         ccm: awb.ccm,
                         lsc: LensShadingGrid::from_nodes(lsc_nodes),
                         digital_gain: ae.digital_gain,
                         is_video_pipeline: true,
+                        sharpen_strength: awb.calibration.tuning.sharpen_video,
+                        luma_nr_strength: awb.calibration.tuning.luma_nr_strength,
+                        chroma_nr_strength: awb.calibration.tuning.chroma_nr_strength,
                         rotation_cw: 0,
                         color_filter: ColorFilter::Original,
                         ..IspConfig::default()

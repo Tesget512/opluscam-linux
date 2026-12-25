@@ -147,7 +147,7 @@ impl AwbController {
         const SHOWN_CT_TARGET: f32 = 5500.0;
         const KEEP_WARM: f32 = 0.42;
 
-        let speed = if is_video { 0.10_f32 } else { 0.22_f32 };
+        let speed = if is_video { 0.08_f32 } else { 0.22_f32 };
         let mut sum = [0.0_f64; 3];
         let mut fallback = [0.0_f64; 3];
 
@@ -361,13 +361,18 @@ impl AeState {
         };
 
         let wanted = by_mean.min(by_highlights);
-        let dead_band = if self.video_mode { 1.10 } else { 1.07 };
+        let dead_band = if self.video_mode { 1.12 } else { 1.07 };
         if wanted < dead_band && wanted > 1.0 / dead_band {
             return (self.exposure_us, self.analogue_gain);
         }
 
-        let max_step = if self.video_mode { 1.32_f32 } else { 1.65_f32 };
-        let factor = wanted.sqrt().clamp(1.0 / max_step, max_step);
+        let max_step = if self.video_mode { 1.24_f32 } else { 1.65_f32 };
+        let damped = if self.video_mode {
+            wanted.powf(0.35)
+        } else {
+            wanted.sqrt()
+        };
+        let factor = damped.clamp(1.0 / max_step, max_step);
         let prev_sensor = (self.exposure_us, self.analogue_gain);
         let (exp, gain, digital) = self.split_total(self.total_exposure() * (factor as f64));
         self.exposure_us = exp;
@@ -678,6 +683,7 @@ pub struct HybridAfController {
     locked_luma: f32,
     caf_cooldown: u32,
     caf_trigger_frames: u32,
+    video_mode: bool,
 }
 
 impl HybridAfController {
@@ -705,7 +711,19 @@ impl HybridAfController {
             locked_luma: 0.0,
             caf_cooldown: 0,
             caf_trigger_frames: 0,
+            video_mode: false,
         }
+    }
+
+    /// Enables or disables Cinema Smooth Video CAF (`CAF-Video`): uses damped
+    /// lens velocity, stronger scene-change hysteresis, and suppresses jarring
+    /// full-range coarse sweeps while recording video.
+    pub fn set_video_mode(&mut self, enabled: bool) {
+        self.video_mode = enabled;
+    }
+
+    pub fn is_video_mode(&self) -> bool {
+        self.video_mode
     }
 
     pub fn from_profile(profile: &FocusProfile, eeprom: Option<EepromAfCalib>) -> Self {
@@ -799,12 +817,17 @@ impl HybridAfController {
             self.locked_luma = luma;
             return None;
         }
-        let sharp_drop = sharpness < self.locked_sharpness * 0.65;
-        let sharp_jump = sharpness > self.locked_sharpness * 1.65;
-        let luma_shift = (luma - self.locked_luma).abs() > 0.14;
+        let (drop_ratio, jump_ratio, luma_thresh, trigger_need) = if self.video_mode {
+            (0.55, 1.85, 0.18, 16)
+        } else {
+            (0.65, 1.65, 0.14, 10)
+        };
+        let sharp_drop = sharpness < self.locked_sharpness * drop_ratio;
+        let sharp_jump = sharpness > self.locked_sharpness * jump_ratio;
+        let luma_shift = (luma - self.locked_luma).abs() > luma_thresh;
         if sharp_drop || sharp_jump || luma_shift {
             self.caf_trigger_frames += 1;
-            if self.caf_trigger_frames >= 10 {
+            if self.caf_trigger_frames >= trigger_need {
                 self.caf_trigger_frames = 0;
                 return Some(if is_macro {
                     self.trigger_macro()
@@ -880,7 +903,11 @@ impl HybridAfController {
             HybridAfPhase::ProbeDirection => {
                 self.probe_scores[self.probe_idx] = (self.current_pos, sharpness);
                 self.probe_idx += 1;
-                let delta = self.cal.coarse_step;
+                let delta = if self.video_mode {
+                    (self.cal.coarse_step / 2).max(self.cal.fine_step)
+                } else {
+                    self.cal.coarse_step
+                };
                 if self.probe_idx == 1 {
                     let plus = (self.probe_center + delta).min(self.range_hi);
                     if plus != self.probe_center {
@@ -909,6 +936,11 @@ impl HybridAfController {
                 let s_max = s_c.max(s_p).max(s_m);
                 let s_min = s_c.min(s_p).min(s_m).max(1e-9);
                 if s_max / s_min < 1.03 {
+                    if self.video_mode {
+                        // Video CAF suppresses jarring full-range coarse sweeps: refine gently
+                        // near the current plane so recorded video never exhibits focus breathing.
+                        return Some(self.begin_fine_bracket(p_c, delta));
+                    }
                     // Local gradient is flat (far out of focus): run calibrated full scan.
                     self.phase = HybridAfPhase::FullScan;
                     self.climb_step = self.cal.coarse_step;
@@ -1157,5 +1189,42 @@ mod tests {
         assert_eq!(cal_12.macro_dac, 875 * 4 + 96);
         assert_eq!(cal_12.coarse_step, 192);
         assert_eq!(cal_12.fine_step, 48);
+    }
+
+    #[test]
+    fn video_caf_suppresses_jarring_full_scan_and_uses_damped_steps() {
+        let prof = FocusProfile {
+            min_position: 0,
+            max_position: 1023,
+            default_position: 320,
+            coarse_step: 48,
+            fine_step: 12,
+            settle_frames: 0,
+        };
+        let mut af = HybridAfController::from_profile(&prof, None);
+        af.set_video_mode(true);
+        assert!(af.is_video_mode());
+        let start = af.trigger();
+        let mut saw_full_scan = false;
+        let mut max_step = 0u32;
+        let mut prev = start;
+        for _ in 0..40 {
+            if let Some(next) = af.step_frame(100.0, 0.22) {
+                max_step = max_step.max(next.abs_diff(prev));
+                prev = next;
+            }
+            if af.phase() == HybridAfPhase::FullScan {
+                saw_full_scan = true;
+            }
+            if af.is_locked() {
+                break;
+            }
+        }
+        assert!(
+            !saw_full_scan,
+            "Video CAF must never run jarring FullScan sweeps"
+        );
+        assert!(af.is_locked());
+        assert!(max_step <= 48);
     }
 }

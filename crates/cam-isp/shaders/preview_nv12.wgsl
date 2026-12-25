@@ -1,8 +1,15 @@
-// Direct single-pass RAW10 -> BT.709 NV12 GPU-ISP compute shader for high-FPS
-// Iris VPU20 hardware video recording (720p60 / 1080p60 / 4K30 / 4K60 / 21:9).
-// Uses the fast IEEE-754 Tone LUT (zero per-pixel pow()), 3-stage digital shadow
-// lift, highlight rolloff, real-time EIS UV stabilization offset, and 32-bit
-// coalesced writes to tight Y and UV planes.
+// High-FPS 2x2-Quad-Deduplicated RAW10 -> BT.709 NV12 GPU-ISP compute shader
+// targeting Qualcomm Iris VPU20 (720p60 / 1080p60 / 4K30 / 4K60 / 21:9).
+//
+// Processes each 4x2 output tile as TWO 2x2 blocks (4x fewer RAW10 storage
+// loads and 4x fewer CCM/LUT evaluations than per-pixel evaluation), while
+// preserving crisp per-pixel 4K/1080p luma detail via zipper-free diagonal
+// Green-pair micro-detail + temporal-friendly `sharpen_video` + BT.709
+// Movie-HDR shadow/highlight dynamic range compression + edge-preserving
+// low-light chroma stabilization.
+//
+// Also gathers lightweight 3A/AWB/CAF stats on binding 4 when `(flags & 16) == 0`
+// so Qualcomm IPE-style single-ISP dual-tap recording needs only ONE RAW10 pass!
 
 struct PreviewUniforms {
     src_width: u32,
@@ -14,7 +21,7 @@ struct PreviewUniforms {
     rotation_cw: u32,
     mirror_x: u32,
     undistort_mode: u32,
-    flags: u32,
+    flags: u32, // bit2=video_pipeline, bit3=quad_bayer, bit4=skip_stats
     color_filter: u32,
     _pad0: u32,
     black_level: f32,
@@ -24,13 +31,40 @@ struct PreviewUniforms {
     dist_fx_fy_cx_cy: vec4<f32>,
     dist_cal_frect_k1: vec4<f32>,
     dist_k2_af_roi: vec4<f32>, // [k2, af_u, af_v, digital_gain]
-    wb_gains: vec4<f32>,       // [wb_r, wb_g, wb_b, sharpen_strength]
+    wb_gains: vec4<f32>,       // [wb_r, wb_g, wb_b, sharpen_video]
     ccm_row0: vec4<f32>,       // [m00, m01, m02, eis_u]
     ccm_row1: vec4<f32>,       // [m10, m11, m12, eis_v]
     ccm_row2: vec4<f32>,       // [m20, m21, m22, white_level]
     nv12_layout: vec4<u32>,    // [stride_words, y_rows, 0, 0]
+    tuning_params: vec4<f32>,  // [hdr_preview_strength, luma_nr, chroma_nr, 0.0]
 }
 
+struct PreviewStats {
+    histogram: array<atomic<u32>, 256>,
+    zones: array<atomic<u32>, 768>,
+    sum_r: atomic<u32>,
+    sum_g: atomic<u32>,
+    sum_b: atomic<u32>,
+    sum_luma_post: atomic<u32>,
+    sample_count: atomic<u32>,
+    clipped_count: atomic<u32>,
+    sharpness_accum: atomic<u32>,
+    sharpness_luma: atomic<u32>,
+}
+
+struct BlockEval {
+    rgb: vec3<f32>,
+    linear_rgb: vec3<f32>,
+    q0: vec4<f32>,
+    brightest: f32,
+    dg_detail: f32,
+    sx: u32,
+    sy: u32,
+    in_bounds: bool,
+}
+
+const ZONES_X: u32 = 16u;
+const ZONES_Y: u32 = 12u;
 const TONE_RANGE: f32 = 4.0;
 const TONE_BIT_BASE: u32 = 0x39000000u;
 const TONE_BIT_SHIFT: u32 = 16u;
@@ -40,6 +74,7 @@ const CLIP_RAMP: f32 = 120.0;
 @group(0) @binding(1) var<storage, read> raw_bytes: array<u32>;
 @group(0) @binding(2) var<storage, read> lsc_grid: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read_write> out_nv12: array<u32>;
+@group(0) @binding(4) var<storage, read_write> stats: PreviewStats;
 @group(0) @binding(5) var<storage, read> tone_lut: array<u32>;
 
 fn read_u8(byte_offset: u32) -> u32 {
@@ -129,35 +164,14 @@ fn sample_bayer_quad_dn(x: u32, y: u32) -> vec4<f32> {
     let p11 = row1.y;
 
     if (params.bayer_order == 0u) {
-        return vec4<f32>(p00, p10, p01, p11);
+        return vec4<f32>(p00, p10, p01, p11); // R, G1(top-right), G2(bot-left), B
     } else if (params.bayer_order == 1u) {
-        return vec4<f32>(p10, p00, p11, p01);
+        return vec4<f32>(p10, p00, p11, p01); // R, G1(top-left), G2(bot-right), B
     } else if (params.bayer_order == 2u) {
-        return vec4<f32>(p01, p00, p11, p10);
+        return vec4<f32>(p01, p00, p11, p10); // R, G1(top-left), G2(bot-right), B
     } else {
-        return vec4<f32>(p11, p10, p01, p00);
+        return vec4<f32>(p11, p10, p01, p00); // R, G1(top-right), G2(bot-left), B
     }
-}
-
-fn sample_bayer_quad_bilinear(uvc: vec2<f32>) -> vec4<f32> {
-    let max_qx = f32(max(params.src_width >> 1u, 2u) - 2u);
-    let max_qy = f32(max(params.src_height >> 1u, 2u) - 2u);
-    let qfx = clamp(uvc.x * max_qx, 0.0, max_qx);
-    let qfy = clamp(uvc.y * max_qy, 0.0, max_qy);
-    let qx0 = u32(floor(qfx));
-    let qy0 = u32(floor(qfy));
-    let fx = qfx - f32(qx0);
-    let fy = qfy - f32(qy0);
-    let bx0 = qx0 << 1u;
-    let by0 = qy0 << 1u;
-    let bx1 = min(bx0 + 2u, max(params.src_width, 2u) - 2u);
-    let by1 = min(by0 + 2u, max(params.src_height, 2u) - 2u);
-
-    let c00 = sample_bayer_quad_dn(bx0, by0);
-    let c10 = sample_bayer_quad_dn(bx1, by0);
-    let c01 = sample_bayer_quad_dn(bx0, by1);
-    let c11 = sample_bayer_quad_dn(bx1, by1);
-    return mix(mix(c00, c10, fx), mix(c01, c11, fx), fy);
 }
 
 fn lift_rgb(v: vec3<f32>, digital: f32) -> vec3<f32> {
@@ -270,17 +284,18 @@ fn map_sensor_uv(px_f: f32, py_f: f32, crop_x: f32, crop_y: f32) -> vec3<f32> {
     return vec3<f32>(uv.x, uv.y, fisheye_mask);
 }
 
-fn eval_srgb(px: u32, py: u32, crop_x: f32, crop_y: f32, lsc: vec3<f32>) -> vec3<f32> {
-    let du_orig = (f32(px) + 0.5) / f32(params.dst_width);
-    let dv_orig = (f32(py) + 0.5) / f32(params.dst_height);
-    let mapped_uv = map_sensor_uv(f32(px) + 0.5, f32(py) + 0.5, crop_x, crop_y);
+// Evaluates ONE 2x2 output block (1 Bayer quad fetch -> LSC -> AWB -> Movie-HDR ->
+// highlight rolloff -> CCM -> Video Tone LUT -> filter + zipper-free diagonal G detail).
+fn eval_block_2x2(px_c: f32, py_c: f32, crop_x: f32, crop_y: f32, lsc: vec3<f32>) -> BlockEval {
+    let du_orig = px_c / f32(params.dst_width);
+    let dv_orig = py_c / f32(params.dst_height);
+    let mapped_uv = map_sensor_uv(px_c, py_c, crop_x, crop_y);
     let uv = mapped_uv.xy;
     let fisheye_mask = mapped_uv.z;
 
     let in_bounds = uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0;
     let uvc = clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0));
 
-    // Single-quad sampling keeps 4K60 NV12 compute at 4x lower memory bandwidth (~3ms on Adreno 730).
     let sx = u32(uvc.x * f32(max(params.src_width, 1u) - 1u));
     let sy = u32(uvc.y * f32(max(params.src_height, 1u) - 1u));
     let q0 = sample_bayer_quad_dn(sx, sy);
@@ -288,7 +303,16 @@ fn eval_srgb(px: u32, py: u32, crop_x: f32, crop_y: f32, lsc: vec3<f32>) -> vec3
     let white_lvl = max(params.ccm_row2.w, 950.0);
     let knee = white_lvl - CLIP_RAMP;
 
-    var linear_rgb = max(vec3<f32>(q0.x, 0.5 * (q0.y + q0.z), q0.w) - vec3<f32>(params.black_level), vec3<f32>(0.0)) * params.inv_white_span * lsc;
+    let g1 = max(q0.y - params.black_level, 0.0);
+    let g2 = max(q0.z - params.black_level, 0.0);
+    // Pure diagonal Green-pair spatial detail (zero chroma crosstalk -> zero Bayer zipper!).
+    let dg_raw = (g1 - g2) / max(g1 + g2 + 28.0, 28.0);
+    let dg_detail = clamp(sign(dg_raw) * max(abs(dg_raw) - 0.01, 0.0), -0.14, 0.14);
+
+    var linear_rgb = max(
+        vec3<f32>(q0.x, 0.5 * (q0.y + q0.z), q0.w) - vec3<f32>(params.black_level),
+        vec3<f32>(0.0)
+    ) * params.inv_white_span * lsc;
     if (!in_bounds) {
         linear_rgb = vec3<f32>(0.0);
     }
@@ -315,18 +339,38 @@ fn eval_srgb(px: u32, py: u32, crop_x: f32, crop_y: f32, lsc: vec3<f32>) -> vec3
         rgb = rgb + (vec3<f32>(TONE_RANGE) - rgb) * white;
     }
 
+    // BT.709 Movie-HDR smooth shadow detail lift & highlight knee compression.
+    if (in_bounds) {
+        let lin_y = max(dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-4);
+        let movie_lift = 1.0 + 0.14 * exp(-lin_y * 5.0);
+        let movie_knee = 1.0 / (1.0 + 0.12 * max(lin_y - 0.75, 0.0));
+        rgb = rgb * (movie_lift * movie_knee);
+    }
+
     rgb = vec3<f32>(
         dot(rgb, params.ccm_row0.rgb),
         dot(rgb, params.ccm_row1.rgb),
         dot(rgb, params.ccm_row2.rgb)
     );
     let mapped = vec3<f32>(tone_lookup_f(rgb.r), tone_lookup_f(rgb.g), tone_lookup_f(rgb.b));
-    return apply_color_filter(mapped, du_orig, dv_orig) * fisheye_mask;
+    var out_rgb = apply_color_filter(mapped, du_orig, dv_orig) * fisheye_mask;
+
+    // Low-light shadow chroma stabilization (HEVC-friendly temporal noise suppression).
+    let chroma_nr = clamp(params.tuning_params.z, 0.0, 1.0);
+    if (in_bounds) {
+        let out_luma = dot(out_rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        if (out_luma < 0.26) {
+            let floor_sat = 1.0 - 0.48 * chroma_nr * clamp((digital - 1.0) * 0.5 + 0.35, 0.25, 1.0);
+            let damp = mix(floor_sat, 1.0, out_luma / 0.26);
+            out_rgb = mix(vec3<f32>(out_luma), out_rgb, damp);
+        }
+    }
+
+    return BlockEval(out_rgb, linear_rgb, q0, brightest, dg_detail, sx, sy, in_bounds);
 }
 
-fn rgb_to_y(rgb: vec3<f32>) -> u32 {
-    let y = 16.0 + 46.742 * rgb.r + 157.243 * rgb.g + 15.874 * rgb.b;
-    return u32(clamp(round(y), 16.0, 235.0));
+fn luma_to_y_u32(y_norm: f32) -> u32 {
+    return u32(clamp(round(16.0 + 219.0 * clamp(y_norm, 0.0, 1.0)), 16.0, 235.0));
 }
 
 fn rgb_to_u(rgb: vec3<f32>) -> u32 {
@@ -366,7 +410,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let x0 = gid.x << 2u;
     let y0 = gid.y << 1u;
 
-    // Sample the smooth 17x13 LSC grid once per 4x2 tile (8x fewer lsc_grid fetches).
+    // Sample the smooth 17x13 LSC grid ONCE per 4x2 tile.
     let tile_uv = clamp(
         map_sensor_uv(f32(x0) + 2.0, f32(y0) + 1.0, crop_x, crop_y).xy,
         vec2<f32>(0.0),
@@ -374,37 +418,130 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     );
     let tile_lsc = sample_lsc(tile_uv.x, tile_uv.y);
 
-    let c00 = eval_srgb(x0, y0, crop_x, crop_y, tile_lsc);
-    let c10 = eval_srgb(x0 + 1u, y0, crop_x, crop_y, tile_lsc);
-    let c20 = eval_srgb(x0 + 2u, y0, crop_x, crop_y, tile_lsc);
-    let c30 = eval_srgb(x0 + 3u, y0, crop_x, crop_y, tile_lsc);
+    // 2x2-Quad Deduplication: evaluate ONLY left & right 2x2 blocks (4x fewer RAW10 fetches!).
+    let bl = eval_block_2x2(f32(x0) + 1.0, f32(y0) + 1.0, crop_x, crop_y, tile_lsc);
+    let br = eval_block_2x2(f32(x0) + 3.0, f32(y0) + 1.0, crop_x, crop_y, tile_lsc);
 
-    let c01 = eval_srgb(x0, y0 + 1u, crop_x, crop_y, tile_lsc);
-    let c11 = eval_srgb(x0 + 1u, y0 + 1u, crop_x, crop_y, tile_lsc);
-    let c21 = eval_srgb(x0 + 2u, y0 + 1u, crop_x, crop_y, tile_lsc);
-    let c31 = eval_srgb(x0 + 3u, y0 + 1u, crop_x, crop_y, tile_lsc);
+    // Optional lightweight 3A/AWB/CAF stats during single-ISP dual-tap recording
+    // (16x16 pixel stride at <=1080p, 32x32 pixel stride at 4K -> ~8,100 samples, zero contention).
+    let x_mask = select(3u, 7u, params.dst_width >= 2560u);
+    let y_mask = select(7u, 15u, params.dst_width >= 2560u);
+    if ((params.flags & 16u) == 0u
+        && (gid.x & x_mask) == 0u
+        && (gid.y & y_mask) == 0u
+        && bl.in_bounds) {
+        let raw_bright_norm = clamp(
+            (bl.brightest - params.black_level) * params.inv_white_span,
+            0.0,
+            1.0
+        );
+        let hbin = min(u32(raw_bright_norm * 255.0), 255u);
+        atomicAdd(&stats.histogram[hbin], 1u);
 
-    let row0_word = rgb_to_y(c00)
-        | (rgb_to_y(c10) << 8u)
-        | (rgb_to_y(c20) << 16u)
-        | (rgb_to_y(c30) << 24u);
-    let row1_word = rgb_to_y(c01)
-        | (rgb_to_y(c11) << 8u)
-        | (rgb_to_y(c21) << 16u)
-        | (rgb_to_y(c31) << 24u);
+        let digital = max(params.dist_k2_af_roi.w, 1.0);
+        let post_rgb = lift_rgb(bl.linear_rgb * params.wb_gains.rgb, digital);
+        let post_luma = clamp(dot(post_rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, TONE_RANGE);
+        atomicAdd(&stats.sum_luma_post, u32(post_luma * 1024.0));
+        atomicAdd(&stats.sum_r, u32(clamp(bl.linear_rgb.r, 0.0, 1.0) * 1024.0));
+        atomicAdd(&stats.sum_g, u32(clamp(bl.linear_rgb.g, 0.0, 1.0) * 1024.0));
+        atomicAdd(&stats.sum_b, u32(clamp(bl.linear_rgb.b, 0.0, 1.0) * 1024.0));
+        atomicAdd(&stats.sample_count, 1u);
+
+        let white_lvl = max(params.ccm_row2.w, 950.0);
+        if (bl.brightest >= white_lvl - 20.0) {
+            atomicAdd(&stats.clipped_count, 1u);
+        } else {
+            let zx = min(x0 * ZONES_X / max(params.dst_width, 1u), ZONES_X - 1u);
+            let zy = min(y0 * ZONES_Y / max(params.dst_height, 1u), ZONES_Y - 1u);
+            let zbase = (zy * ZONES_X + zx) * 4u;
+            atomicAdd(&stats.zones[zbase + 0u], u32(clamp(bl.linear_rgb.r, 0.0, 1.0) * 16384.0));
+            atomicAdd(&stats.zones[zbase + 1u], u32(clamp(bl.linear_rgb.g, 0.0, 1.0) * 16384.0));
+            atomicAdd(&stats.zones[zbase + 2u], u32(clamp(bl.linear_rgb.b, 0.0, 1.0) * 16384.0));
+            atomicAdd(&stats.zones[zbase + 3u], 1u);
+        }
+
+        let du_c = (f32(x0) + 1.0) / f32(params.dst_width);
+        let dv_c = (f32(y0) + 1.0) / f32(params.dst_height);
+        let af_u = params.dist_k2_af_roi.y;
+        let af_v = params.dist_k2_af_roi.z;
+        if (abs(du_c - af_u) < 0.16 && abs(dv_c - af_v) < 0.16) {
+            let sx_m = select(0u, bl.sx - 2u, bl.sx >= 2u);
+            let sx_p = min(bl.sx + 2u, params.src_width - 1u);
+            let sy_m = select(0u, bl.sy - 2u, bl.sy >= 2u);
+            let sy_p = min(bl.sy + 2u, params.src_height - 1u);
+            let ql = sample_bayer_quad_dn(sx_m, bl.sy);
+            let qr = sample_bayer_quad_dn(sx_p, bl.sy);
+            let qt = sample_bayer_quad_dn(bl.sx, sy_m);
+            let qb = sample_bayer_quad_dn(bl.sx, sy_p);
+            let g0 = max(0.5 * (bl.q0.y + bl.q0.z) - params.black_level, 0.0) * params.inv_white_span;
+            let gl_v = max(0.5 * (ql.y + ql.z) - params.black_level, 0.0) * params.inv_white_span;
+            let gr_v = max(0.5 * (qr.y + qr.z) - params.black_level, 0.0) * params.inv_white_span;
+            let gt_v = max(0.5 * (qt.y + qt.z) - params.black_level, 0.0) * params.inv_white_span;
+            let gb_v = max(0.5 * (qb.y + qb.z) - params.black_level, 0.0) * params.inv_white_span;
+            let gx_v = abs(gr_v - gl_v);
+            let gy_v = abs(gb_v - gt_v);
+            let lap = abs(4.0 * g0 - gl_v - gr_v - gt_v - gb_v) * 0.5;
+            let raw_e = max(0.0, (gx_v + gy_v + lap) - 0.008);
+            let energy = min(raw_e * raw_e * 65536.0 + raw_e * 2048.0, 65535.0);
+            atomicAdd(&stats.sharpness_accum, u32(energy));
+            atomicAdd(&stats.sharpness_luma, u32(g0 * 4096.0 + 1.0));
+        }
+    }
+
+    // Reconstruct crisp per-pixel 4K/1080p Y detail with temporal-friendly `sharpen_video`
+    // and zero Bayer zipper: horizontal edge ramp + diagonal Green-pair micro-detail.
+    let yl = dot(bl.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let yr = dot(br.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let sharp_v = clamp(params.wb_gains.w, 0.0, 0.8);
+    let dh_raw = yr - yl;
+    let dh_sharp = clamp(
+        sign(dh_raw) * max(abs(dh_raw) - 0.012, 0.0) * sharp_v * 0.45,
+        -0.12,
+        0.12
+    );
+    let yl_s = clamp(yl - dh_sharp, 0.0, 1.0);
+    let yr_s = clamp(yr + dh_sharp, 0.0, 1.0);
+    let dl = bl.dg_detail * (0.45 + 0.55 * sharp_v) * yl_s;
+    let dr = br.dg_detail * (0.45 + 0.55 * sharp_v) * yr_s;
+
+    // Align diagonal Green-pair sign with sensor Bayer layout (RGGB/BGGR vs GRBG/GBRG).
+    let diag_sign = select(-1.0, 1.0, params.bayer_order == 0u || params.bayer_order == 3u);
+    let s_l = dl * diag_sign;
+    let s_r = dr * diag_sign;
+
+    let y00 = luma_to_y_u32(yl_s - 0.15 * dh_raw - s_l);
+    let y10 = luma_to_y_u32(yl_s + 0.15 * dh_raw + s_l);
+    let y20 = luma_to_y_u32(yr_s - 0.15 * dh_raw - s_r);
+    let y30 = luma_to_y_u32(yr_s + 0.15 * dh_raw + s_r);
+
+    let y01 = luma_to_y_u32(yl_s - 0.15 * dh_raw + s_l);
+    let y11 = luma_to_y_u32(yl_s + 0.15 * dh_raw - s_l);
+    let y21 = luma_to_y_u32(yr_s - 0.15 * dh_raw + s_r);
+    let y31 = luma_to_y_u32(yr_s + 0.15 * dh_raw - s_r);
+
+    let row0_word = y00 | (y10 << 8u) | (y20 << 16u) | (y30 << 24u);
+    let row1_word = y01 | (y11 << 8u) | (y21 << 16u) | (y31 << 24u);
 
     let stride_words = select(tiles_x, params.nv12_layout.x, params.nv12_layout.x >= tiles_x);
-    let y_rows = select(params.dst_height, params.nv12_layout.y, params.nv12_layout.y >= params.dst_height);
+    let y_rows = select(
+        params.dst_height,
+        params.nv12_layout.y,
+        params.nv12_layout.y >= params.dst_height
+    );
 
     out_nv12[y0 * stride_words + gid.x] = row0_word;
     out_nv12[(y0 + 1u) * stride_words + gid.x] = row1_word;
 
-    let avg0 = 0.25 * (c00 + c10 + c01 + c11);
-    let avg1 = 0.25 * (c20 + c30 + c21 + c31);
-    let uv_word = rgb_to_u(avg0)
-        | (rgb_to_v(avg0) << 8u)
-        | (rgb_to_u(avg1) << 16u)
-        | (rgb_to_v(avg1) << 24u);
+    // Edge-preserving horizontal chroma blend in low light prevents HEVC color shimmer.
+    let chroma_nr = clamp(params.tuning_params.z, 0.0, 1.0);
+    let flat_w = select(0.0, 0.25 * chroma_nr, abs(dh_raw) < 0.06);
+    let rgb_l_uv = mix(bl.rgb, br.rgb, flat_w);
+    let rgb_r_uv = mix(br.rgb, bl.rgb, flat_w);
+
+    let uv_word = rgb_to_u(rgb_l_uv)
+        | (rgb_to_v(rgb_l_uv) << 8u)
+        | (rgb_to_u(rgb_r_uv) << 16u)
+        | (rgb_to_v(rgb_r_uv) << 24u);
 
     let y_words = y_rows * stride_words;
     out_nv12[y_words + gid.y * stride_words + gid.x] = uv_word;

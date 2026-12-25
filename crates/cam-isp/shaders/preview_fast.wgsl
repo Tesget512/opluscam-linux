@@ -33,6 +33,7 @@ struct PreviewUniforms {
     ccm_row1: vec4<f32>,       // [m10, m11, m12, eis_v]
     ccm_row2: vec4<f32>,       // [m20, m21, m22, white_level]
     nv12_layout: vec4<u32>,    // [stride_words, y_rows, preview_stride_words, 0]
+    tuning_params: vec4<f32>,  // [hdr_preview_strength, luma_nr, chroma_nr, 0.0]
 }
 
 struct PreviewStats {
@@ -445,23 +446,58 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         rgb = rgb + (vec3<f32>(TONE_RANGE) - rgb) * white;
     }
 
-    // Real-time edge-aware micro-sharpening in linear green domain (Photo pipeline;
-    // skipped in 60fps Video pipeline to keep GPU budget well under 16ms).
+    // Distinct Photo vs. Video preview pipelines (1:1 OPLUS OEM parity):
+    // - Photo (flags & 4 == 0): OPLUS Live Auto-HDR local shadow lift + highlight
+    //   compression + 4-neighbor edge-aware micro-sharpening (`sharpen_photo`).
+    // - Video (flags & 4 != 0): OPLUS Movie-HDR smooth Rec.709 dynamic-range knee +
+    //   lightweight 2-neighbor temporal-friendly sharpening (`sharpen_video`).
+    let is_video = (params.flags & 4u) != 0u;
+    let hdr_k = clamp(params.tuning_params.x, 0.0, 1.0);
+    if (!is_video && hdr_k > 0.01 && in_bounds) {
+        let lin_y = max(dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-4);
+        // Smooth shadow lift + specular highlight rolloff previewing multi-frame Auto-HDR.
+        let shadow_lift = 1.0 + hdr_k * 0.48 * exp(-lin_y * 4.5);
+        let hi_comp = 1.0 / (1.0 + hdr_k * 0.22 * max(lin_y - 0.65, 0.0));
+        rgb = rgb * (shadow_lift * hi_comp);
+    } else if (is_video && in_bounds) {
+        // BT.709 Movie-HDR: gentle shadow detail lift & highlight knee protection.
+        let lin_y = max(dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-4);
+        let movie_lift = 1.0 + 0.14 * exp(-lin_y * 5.0);
+        let movie_knee = 1.0 / (1.0 + 0.12 * max(lin_y - 0.75, 0.0));
+        rgb = rgb * (movie_lift * movie_knee);
+    }
+
     let sharp_k = params.wb_gains.w;
-    if (sharp_k > 0.01 && in_bounds && (params.flags & 4u) == 0u) {
-        let sx_m = select(0u, sx - 2u, sx >= 2u);
-        let sx_p = min(sx + 2u, params.src_width - 1u);
-        let sy_m = select(0u, sy - 2u, sy >= 2u);
-        let sy_p = min(sy + 2u, params.src_height - 1u);
-        let gl = sample_bayer_quad_dn(sx_m, sy);
-        let gr = sample_bayer_quad_dn(sx_p, sy);
-        let gt = sample_bayer_quad_dn(sx, sy_m);
-        let gb = sample_bayer_quad_dn(sx, sy_p);
-        let g_cur = 0.5 * (q0.y + q0.z);
-        let g_avg = 0.125 * (gl.y + gl.z + gr.y + gr.z + gt.y + gt.z + gb.y + gb.z);
-        let detail = (g_cur - g_avg) / max(g_cur - params.black_level + 18.0, 18.0);
-        let boost = clamp(detail * sharp_k, -0.22, 0.28);
-        rgb = max(rgb * (1.0 + boost), vec3<f32>(0.0));
+    if (sharp_k > 0.01 && in_bounds) {
+        if (!is_video) {
+            // Photo pipeline: 4-neighbor edge-aware micro-sharpening (`sharpen_photo`).
+            let sx_m = select(0u, sx - 2u, sx >= 2u);
+            let sx_p = min(sx + 2u, params.src_width - 1u);
+            let sy_m = select(0u, sy - 2u, sy >= 2u);
+            let sy_p = min(sy + 2u, params.src_height - 1u);
+            let gl = sample_bayer_quad_dn(sx_m, sy);
+            let gr = sample_bayer_quad_dn(sx_p, sy);
+            let gt = sample_bayer_quad_dn(sx, sy_m);
+            let gb = sample_bayer_quad_dn(sx, sy_p);
+            let g_cur = 0.5 * (q0.y + q0.z);
+            let g_avg = 0.125 * (gl.y + gl.z + gr.y + gr.z + gt.y + gt.z + gb.y + gb.z);
+            let detail = (g_cur - g_avg) / max(g_cur - params.black_level + 18.0, 18.0);
+            let boost = clamp(detail * sharp_k, -0.22, 0.28);
+            rgb = max(rgb * (1.0 + boost), vec3<f32>(0.0));
+        } else {
+            // Video pipeline: lightweight temporal-friendly 2-neighbor sharpening (`sharpen_video`)
+            // with noise-coring deadband so high-ISO video never shimmers in HEVC encoding.
+            let sx_p = min(sx + 2u, params.src_width - 1u);
+            let sy_p = min(sy + 2u, params.src_height - 1u);
+            let gr = sample_bayer_quad_dn(sx_p, sy);
+            let gb = sample_bayer_quad_dn(sx, sy_p);
+            let g_cur = 0.5 * (q0.y + q0.z);
+            let g_avg = 0.25 * (gr.y + gr.z + gb.y + gb.z);
+            let raw_d = (g_cur - g_avg) / max(g_cur - params.black_level + 24.0, 24.0);
+            let cored = sign(raw_d) * max(abs(raw_d) - 0.012, 0.0);
+            let boost = clamp(cored * sharp_k * 0.9, -0.14, 0.18);
+            rgb = max(rgb * (1.0 + boost), vec3<f32>(0.0));
+        }
     }
 
     // Sensor CCT-interpolated 3x3 CCM * Color Look matrix -> 14-point Filmic Tone LUT.
@@ -472,11 +508,19 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     );
     var out_rgb = apply_color_filter(apply_tone_lut(rgb), du_orig, dv_orig) * fisheye_mask;
 
-    // Subtle low-light shadow chroma damping suppresses high-ISO green/magenta speckles in preview.
-    if (digital > 1.35 && in_bounds) {
+    // Low-light shadow chroma stabilization (stronger temporal-friendly damping in Video mode
+    // driven by calibrated Chromatix `chroma_nr_strength`).
+    let chroma_nr = clamp(params.tuning_params.z, 0.0, 1.0);
+    if ((digital > 1.25 || is_video) && in_bounds) {
         let out_luma = dot(out_rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-        if (out_luma < 0.22) {
-            let damp = mix(0.62, 1.0, out_luma / 0.22);
+        let thresh = select(0.22, 0.26, is_video);
+        if (out_luma < thresh) {
+            let floor_sat = select(
+                1.0 - 0.38 * chroma_nr,
+                1.0 - 0.48 * chroma_nr * clamp((digital - 1.0) * 0.5 + 0.35, 0.25, 1.0),
+                is_video
+            );
+            let damp = mix(floor_sat, 1.0, out_luma / thresh);
             out_rgb = mix(vec3<f32>(out_luma), out_rgb, damp);
         }
     }

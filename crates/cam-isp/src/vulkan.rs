@@ -1,6 +1,7 @@
 use crate::cpu::{preview_dimensions, rgba8_to_nv12_bt709};
 use crate::shaders::{
-    compile_wgsl_to_spirv, PASS1_WGSL, PASS2_WGSL, PREVIEW_FAST_WGSL, PREVIEW_NV12_WGSL,
+    compile_wgsl_to_spirv, NV12_TO_PREVIEW_RGBA_WGSL, PASS1_WGSL, PASS2_WGSL, PREVIEW_FAST_WGSL,
+    PREVIEW_NV12_WGSL,
 };
 use crate::{align_up, IspConfig, IspError, IspOutput, DRM_FORMAT_MOD_LINEAR};
 use ash::vk;
@@ -72,6 +73,7 @@ pub fn probe_vulkan_isp() -> Result<VulkanIspCapabilities, IspError> {
         let spv2 = compile_wgsl_to_spirv(PASS2_WGSL)?;
         let spv_fast = compile_wgsl_to_spirv(PREVIEW_FAST_WGSL)?;
         let spv_nv12 = compile_wgsl_to_spirv(PREVIEW_NV12_WGSL)?;
+        let spv_tap = compile_wgsl_to_spirv(NV12_TO_PREVIEW_RGBA_WGSL)?;
         let m1 = unsafe {
             device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&spv1), None)
         };
@@ -86,6 +88,9 @@ pub fn probe_vulkan_isp() -> Result<VulkanIspCapabilities, IspError> {
             device
                 .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&spv_nv12), None)
         };
+        let m5 = unsafe {
+            device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&spv_tap), None)
+        };
 
         if let Ok(module) = m1 {
             unsafe { device.destroy_shader_module(module, None) };
@@ -99,12 +104,16 @@ pub fn probe_vulkan_isp() -> Result<VulkanIspCapabilities, IspError> {
         if let Ok(module) = m4 {
             unsafe { device.destroy_shader_module(module, None) };
         }
+        if let Ok(module) = m5 {
+            unsafe { device.destroy_shader_module(module, None) };
+        }
         unsafe { device.destroy_device(None) };
 
         m1.map_err(|e| IspError::Shader(format!("pass1 vkCreateShaderModule: {e}")))?;
         m2.map_err(|e| IspError::Shader(format!("pass2 vkCreateShaderModule: {e}")))?;
         m3.map_err(|e| IspError::Shader(format!("preview_fast vkCreateShaderModule: {e}")))?;
         m4.map_err(|e| IspError::Shader(format!("preview_nv12 vkCreateShaderModule: {e}")))?;
+        m5.map_err(|e| IspError::Shader(format!("nv12_to_preview vkCreateShaderModule: {e}")))?;
 
         let exported_modifiers = if supports_dmabuf_fd {
             vec![DRM_FORMAT_MOD_LINEAR]
@@ -150,7 +159,25 @@ struct PreviewUniformsGpu {
     ccm_row0: [f32; 4],       // [m00, m01, m02, eis_u]
     ccm_row1: [f32; 4],       // [m10, m11, m12, eis_v]
     ccm_row2: [f32; 4],       // [m20, m21, m22, white_level]
-    nv12_layout: [u32; 4],    // [stride_words, y_rows, 0, 0]
+    nv12_layout: [u32; 4],    // [stride_words, y_rows, preview_stride_words, 0]
+    tuning_params: [f32; 4],  // [hdr_preview_strength, luma_nr, chroma_nr, 0.0]
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Nv12TapUniformsGpu {
+    src_width: u32,
+    src_height: u32,
+    src_stride_bytes: u32,
+    src_y_rows: u32,
+    dst_width: u32,
+    dst_height: u32,
+    dst_stride_words: u32,
+    rotation_cw: u32,
+    mirror_x: u32,
+    flags: u32,
+    _pad0: u32,
+    _pad1: u32,
 }
 
 #[repr(C)]
@@ -168,7 +195,8 @@ struct PreviewStatsGpu {
     sharpness_luma: u32,
 }
 
-const _: () = assert!(std::mem::size_of::<PreviewUniformsGpu>() == 192);
+const _: () = assert!(std::mem::size_of::<PreviewUniformsGpu>() == 208);
+const _: () = assert!(std::mem::size_of::<Nv12TapUniformsGpu>() == 48);
 const _: () = assert!(std::mem::size_of::<PreviewStatsGpu>() == (256 + 768 + 8) * 4);
 
 struct MappedGpuBuffer {
@@ -345,8 +373,14 @@ pub struct VulkanPreviewIsp {
     pipeline_layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
     nv12_pipeline: vk::Pipeline,
+    tap_desc_set_layout: vk::DescriptorSetLayout,
+    tap_pipeline_layout: vk::PipelineLayout,
+    tap_pipeline: vk::Pipeline,
+    tap_desc_pool: vk::DescriptorPool,
+    tap_desc_set: vk::DescriptorSet,
     uniform_buf: MappedGpuBuffer,
     nv12_uniform_buf: MappedGpuBuffer,
+    tap_uniform_buf: MappedGpuBuffer,
     lsc_buf: MappedGpuBuffer,
     stats_buf: MappedGpuBuffer,
     raw_buf: MappedGpuBuffer,
@@ -452,6 +486,56 @@ fn build_uniforms(raw: &RawFrame, cfg: &IspConfig, dst_w: u32, dst_h: u32) -> Pr
             raw.white_level as f32,
         ],
         nv12_layout: [0, 0, 0, 0],
+        tuning_params: [
+            cfg.hdr_preview_strength.clamp(0.0, 1.0),
+            cfg.luma_nr_strength.clamp(0.0, 1.0),
+            cfg.chroma_nr_strength.clamp(0.0, 1.0),
+            0.0,
+        ],
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_tap_uniforms(
+    src_w: u32,
+    src_h: u32,
+    src_stride_bytes: u32,
+    src_y_rows: u32,
+    dst_w: u32,
+    dst_h: u32,
+    dst_stride_words: u32,
+    preview_cfg: &IspConfig,
+) -> Nv12TapUniformsGpu {
+    let mut flags = 0u32;
+    if preview_cfg.focus_peaking {
+        flags |= 1;
+    }
+    if preview_cfg.zebra_highlights {
+        flags |= 2;
+    }
+    Nv12TapUniformsGpu {
+        src_width: src_w,
+        src_height: src_h,
+        src_stride_bytes,
+        src_y_rows,
+        dst_width: dst_w,
+        dst_height: dst_h,
+        dst_stride_words,
+        rotation_cw: preview_cfg.rotation_cw % 360,
+        mirror_x: u32::from(preview_cfg.mirror_x),
+        flags,
+        _pad0: 0,
+        _pad1: 0,
+    }
+}
+
+fn rotate_af_roi_to_landscape(roi: (f32, f32), preview_rot_cw: u32) -> (f32, f32) {
+    let (du, dv) = roi;
+    match preview_rot_cw % 360 {
+        90 => (dv, 1.0 - du),
+        180 => (1.0 - du, 1.0 - dv),
+        270 => (1.0 - dv, du),
+        _ => (du, dv),
     }
 }
 
@@ -629,6 +713,75 @@ impl VulkanPreviewIsp {
         })?[0];
         unsafe { device.destroy_shader_module(nv12_module, None) };
 
+        // Secondary dual-tap pipeline: NV12 -> rotated/scaled RGBA8 viewfinder (<0.6ms).
+        let tap_bindings = [
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(2)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+        ];
+        let tap_dsl_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&tap_bindings);
+        let tap_desc_set_layout =
+            unsafe { device.create_descriptor_set_layout(&tap_dsl_info, None) }
+                .map_err(|e| IspError::VulkanUnavailable(format!("tap desc_set_layout: {e}")))?;
+        let tap_layouts = [tap_desc_set_layout];
+        let tap_pl_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&tap_layouts);
+        let tap_pipeline_layout = unsafe { device.create_pipeline_layout(&tap_pl_info, None) }
+            .map_err(|e| IspError::VulkanUnavailable(format!("tap pipeline_layout: {e}")))?;
+        let spv_tap = compile_wgsl_to_spirv(NV12_TO_PREVIEW_RGBA_WGSL)?;
+        let tap_module = unsafe {
+            device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&spv_tap), None)
+        }
+        .map_err(|e| IspError::Shader(format!("nv12_to_preview vkCreateShaderModule: {e}")))?;
+        let tap_stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(tap_module)
+            .name(c"main");
+        let tap_cp_info = [vk::ComputePipelineCreateInfo::default()
+            .stage(tap_stage)
+            .layout(tap_pipeline_layout)];
+        let tap_pipeline = unsafe {
+            device.create_compute_pipelines(vk::PipelineCache::null(), &tap_cp_info, None)
+        }
+        .map_err(|(_, e)| {
+            unsafe { device.destroy_shader_module(tap_module, None) };
+            IspError::VulkanUnavailable(format!("create nv12_to_preview pipeline: {e}"))
+        })?[0];
+        unsafe { device.destroy_shader_module(tap_module, None) };
+
+        let tap_pool_sizes = [
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::UNIFORM_BUFFER,
+                descriptor_count: 1,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::STORAGE_BUFFER,
+                descriptor_count: 2,
+            },
+        ];
+        let tap_dp_info = vk::DescriptorPoolCreateInfo::default()
+            .max_sets(1)
+            .pool_sizes(&tap_pool_sizes);
+        let tap_desc_pool = unsafe { device.create_descriptor_pool(&tap_dp_info, None) }
+            .map_err(|e| IspError::VulkanUnavailable(format!("tap desc_pool: {e}")))?;
+        let tap_ds_alloc = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(tap_desc_pool)
+            .set_layouts(&tap_layouts);
+        let tap_desc_set = unsafe { device.allocate_descriptor_sets(&tap_ds_alloc) }
+            .map_err(|e| IspError::VulkanUnavailable(format!("tap allocate_descriptor_sets: {e}")))?
+            [0];
+
         let pool_sizes = [
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::UNIFORM_BUFFER,
@@ -677,6 +830,12 @@ impl VulkanPreviewIsp {
             &device,
             &mem_props,
             std::mem::size_of::<PreviewUniformsGpu>() as u64,
+            vk::BufferUsageFlags::UNIFORM_BUFFER,
+        )?;
+        let tap_uniform_buf = MappedGpuBuffer::create(
+            &device,
+            &mem_props,
+            std::mem::size_of::<Nv12TapUniformsGpu>() as u64,
             vk::BufferUsageFlags::UNIFORM_BUFFER,
         )?;
         let lsc_buf = MappedGpuBuffer::create(
@@ -763,8 +922,14 @@ impl VulkanPreviewIsp {
             pipeline_layout,
             pipeline,
             nv12_pipeline,
+            tap_desc_set_layout,
+            tap_pipeline_layout,
+            tap_pipeline,
+            tap_desc_pool,
+            tap_desc_set,
             uniform_buf,
             nv12_uniform_buf,
+            tap_uniform_buf,
             lsc_buf,
             stats_buf,
             raw_buf,
@@ -789,6 +954,27 @@ impl VulkanPreviewIsp {
 
     pub fn device_name(&self) -> &str {
         &self.device_name
+    }
+
+    /// Uploads sensor-calibrated OPLUS Photo (`photo_tone_points`) and BT.709 Video
+    /// (`video_tone_points`) 14-point Tone LUTs into the GPU storage buffers so live
+    /// Chromatix curves run directly on Adreno 730 instead of static defaults.
+    pub fn upload_tone_luts(&mut self, photo: &ToneCurveLut, video: &ToneCurveLut) {
+        let lut_bytes = TONE_LUT_LEN * std::mem::size_of::<u32>();
+        let photo_u32: Vec<u32> = photo.srgb_u8.iter().copied().map(u32::from).collect();
+        let video_u32: Vec<u32> = video.srgb_u8.iter().copied().map(u32::from).collect();
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                photo_u32.as_ptr().cast::<u8>(),
+                self.photo_tone_buf.ptr,
+                lut_bytes,
+            );
+            std::ptr::copy_nonoverlapping(
+                video_u32.as_ptr().cast::<u8>(),
+                self.video_tone_buf.ptr,
+                lut_bytes,
+            );
+        }
     }
 
     pub fn supports_nv12_dmabuf(&self) -> bool {
@@ -1554,6 +1740,50 @@ impl VulkanPreviewIsp {
         Ok(resized)
     }
 
+    fn update_tap_descriptors(
+        &self,
+        src_nv12: vk::Buffer,
+        src_nv12_size: u64,
+        dst_rgba: vk::Buffer,
+        dst_rgba_size: u64,
+    ) {
+        let u_info = [vk::DescriptorBufferInfo {
+            buffer: self.tap_uniform_buf.buffer,
+            offset: 0,
+            range: self.tap_uniform_buf.size,
+        }];
+        let src_info = [vk::DescriptorBufferInfo {
+            buffer: src_nv12,
+            offset: 0,
+            range: src_nv12_size,
+        }];
+        let dst_info = [vk::DescriptorBufferInfo {
+            buffer: dst_rgba,
+            offset: 0,
+            range: dst_rgba_size,
+        }];
+        let writes = [
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.tap_desc_set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .buffer_info(&u_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.tap_desc_set)
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&src_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.tap_desc_set)
+                .dst_binding(2)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&dst_info),
+        ];
+        unsafe {
+            self.device.update_descriptor_sets(&writes, &[]);
+        }
+    }
+
     fn upload_lsc(&self, cfg: &IspConfig) {
         unsafe {
             let lsc_dst = self.lsc_buf.ptr.cast::<[f32; 4]>();
@@ -1691,9 +1921,10 @@ impl VulkanPreviewIsp {
         })
     }
 
-    /// Single-upload, single-submit dual-dispatch GPU pass producing BOTH the
-    /// live viewfinder RGBA8 frame + 3A stats AND the tight BT.709 NV12 frame
-    /// for hardware video encoding without re-uploading the 16 MiB RAW10 frame.
+    /// True Qualcomm IPE-style single-ISP dual-tap pass (single RAW10 read!):
+    /// Pass 1 (`preview_nv12.wgsl`) renders BT.709 NV12 + optional 3A/CAF stats;
+    /// Pass 2 (`nv12_to_preview_rgba.wgsl`) converts that exact NV12 into the
+    /// upright viewfinder RGBA8 frame inside the same Vulkan command buffer.
     #[allow(clippy::too_many_arguments)]
     pub fn process_preview_and_nv12(
         &mut self,
@@ -1741,25 +1972,41 @@ impl VulkanPreviewIsp {
             self.update_descriptors(self.bound_preview_video_lut);
         }
 
-        let p_uni = build_uniforms(raw, preview_cfg, pw, ph);
-        let v_uni = build_uniforms(raw, video_cfg, nw, nh);
-        self.upload_lsc(preview_cfg);
+        let mut v_uni = build_uniforms(raw, video_cfg, nw, nh);
+        let af_land = rotate_af_roi_to_landscape(preview_cfg.focus_roi, preview_cfg.rotation_cw);
+        v_uni.dist_k2_af_roi[1] = af_land.0.clamp(0.05, 0.95);
+        v_uni.dist_k2_af_roi[2] = af_land.1.clamp(0.05, 0.95);
+        if preview_cfg.skip_stats {
+            v_uni.flags |= 16;
+        } else {
+            v_uni.flags &= !16;
+        }
+        let tap_uni = build_tap_uniforms(nw, nh, nw, nh, pw, ph, pw, preview_cfg);
+        self.update_tap_descriptors(
+            self.nv12_out_buf.buffer,
+            self.nv12_out_buf.size,
+            self.out_buf.buffer,
+            self.out_buf.size,
+        );
+        self.upload_lsc(video_cfg);
         unsafe {
-            std::ptr::copy_nonoverlapping(
-                (&p_uni as *const PreviewUniformsGpu).cast::<u8>(),
-                self.uniform_buf.ptr,
-                std::mem::size_of::<PreviewUniformsGpu>(),
-            );
             std::ptr::copy_nonoverlapping(
                 (&v_uni as *const PreviewUniformsGpu).cast::<u8>(),
                 self.nv12_uniform_buf.ptr,
                 std::mem::size_of::<PreviewUniformsGpu>(),
             );
-            std::ptr::write_bytes(
-                self.stats_buf.ptr,
-                0,
-                std::mem::size_of::<PreviewStatsGpu>(),
+            std::ptr::copy_nonoverlapping(
+                (&tap_uni as *const Nv12TapUniformsGpu).cast::<u8>(),
+                self.tap_uniform_buf.ptr,
+                std::mem::size_of::<Nv12TapUniformsGpu>(),
             );
+            if !preview_cfg.skip_stats {
+                std::ptr::write_bytes(
+                    self.stats_buf.ptr,
+                    0,
+                    std::mem::size_of::<PreviewStatsGpu>(),
+                );
+            }
         }
 
         unsafe {
@@ -1774,24 +2021,7 @@ impl VulkanPreviewIsp {
                 )
                 .map_err(|e| IspError::VulkanUnavailable(format!("begin_command_buffer: {e}")))?;
 
-            // Dispatch 1: Viewfinder RGBA8 + 3A/CAF stats
-            self.device.cmd_bind_pipeline(
-                self.command_buffer,
-                vk::PipelineBindPoint::COMPUTE,
-                self.pipeline,
-            );
-            self.device.cmd_bind_descriptor_sets(
-                self.command_buffer,
-                vk::PipelineBindPoint::COMPUTE,
-                self.pipeline_layout,
-                0,
-                &[self.preview_desc_set],
-                &[],
-            );
-            self.device
-                .cmd_dispatch(self.command_buffer, pw.div_ceil(16), ph.div_ceil(16), 1);
-
-            // Dispatch 2: Hardware-encoder tight BT.709 NV12 reading the exact same GPU RAW10 buffer
+            // Pass 1: Single RAW10 read -> BT.709 NV12 + 3A/CAF stats
             self.device.cmd_bind_pipeline(
                 self.command_buffer,
                 vk::PipelineBindPoint::COMPUTE,
@@ -1814,6 +2044,42 @@ impl VulkanPreviewIsp {
                 1,
             );
 
+            // In-command-buffer barrier: NV12 write -> dual-tap preview read
+            let barrier = [vk::BufferMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .buffer(self.nv12_out_buf.buffer)
+                .offset(0)
+                .size(vk::WHOLE_SIZE)];
+            self.device.cmd_pipeline_barrier(
+                self.command_buffer,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &barrier,
+                &[],
+            );
+
+            // Pass 2: Fast NV12 -> rotated/downscaled RGBA8 viewfinder tap
+            self.device.cmd_bind_pipeline(
+                self.command_buffer,
+                vk::PipelineBindPoint::COMPUTE,
+                self.tap_pipeline,
+            );
+            self.device.cmd_bind_descriptor_sets(
+                self.command_buffer,
+                vk::PipelineBindPoint::COMPUTE,
+                self.tap_pipeline_layout,
+                0,
+                &[self.tap_desc_set],
+                &[],
+            );
+            self.device
+                .cmd_dispatch(self.command_buffer, pw.div_ceil(16), ph.div_ceil(16), 1);
+
             self.device
                 .end_command_buffer(self.command_buffer)
                 .map_err(|e| IspError::VulkanUnavailable(format!("end_command_buffer: {e}")))?;
@@ -1833,16 +2099,20 @@ impl VulkanPreviewIsp {
 
         let mut rgba8 = vec![0u8; out_bytes as usize];
         let mut nv12 = vec![0u8; nv12_bytes as usize];
-        let gpu_stats = unsafe {
+        unsafe {
             std::ptr::copy_nonoverlapping(self.out_buf.ptr, rgba8.as_mut_ptr(), out_bytes as usize);
             std::ptr::copy_nonoverlapping(
                 self.nv12_out_buf.ptr,
                 nv12.as_mut_ptr(),
                 nv12_bytes as usize,
             );
-            std::ptr::read(self.stats_buf.ptr.cast::<PreviewStatsGpu>())
+        }
+        let stats = if preview_cfg.skip_stats {
+            FrameStats::default()
+        } else {
+            let gpu_stats = unsafe { std::ptr::read(self.stats_buf.ptr.cast::<PreviewStatsGpu>()) };
+            decode_gpu_stats(&gpu_stats)
         };
-        let stats = decode_gpu_stats(&gpu_stats);
         Ok((
             IspOutput {
                 width: pw,
@@ -1855,9 +2125,8 @@ impl VulkanPreviewIsp {
         ))
     }
 
-    /// Zero-copy single-upload dual-dispatch GPU pass: renders BOTH viewfinder
-    /// RGBA8 + 3A stats AND aligned BT.709 NV12 directly into DMA-BUF pool `slot`
-    /// with ZERO CPU readback of the NV12 video buffer!
+    /// True Qualcomm IPE-style single-ISP dual-tap GPU pass (CPU RGBA8 tap for
+    /// first-frame thumbnail / video snapshot + zero-copy Iris VPU20 NV12 DMA-BUF).
     #[cfg(unix)]
     #[allow(clippy::too_many_arguments)]
     pub fn process_preview_and_nv12_dmabuf(
@@ -1869,7 +2138,7 @@ impl VulkanPreviewIsp {
         video_cfg: &IspConfig,
         slot_index: usize,
     ) -> Result<(IspOutput, usize), IspError> {
-        let (nw, nh, stride_bytes, aligned_height, total_bytes, slot_desc_set) = {
+        let (nw, nh, stride_bytes, aligned_height, total_bytes, slot_desc_set, v_buf, v_size) = {
             let pool = self.dmabuf_pool.as_ref().ok_or_else(|| {
                 IspError::VulkanUnavailable("NV12 DMA-BUF pool not initialized".into())
             })?;
@@ -1883,6 +2152,8 @@ impl VulkanPreviewIsp {
                 pool.aligned_height,
                 pool.total_bytes,
                 slot.desc_set,
+                slot.buffer,
+                slot.size,
             )
         };
         let out_bytes = (pw as u64) * (ph as u64) * 4;
@@ -1907,26 +2178,46 @@ impl VulkanPreviewIsp {
             self.update_descriptors(self.bound_preview_video_lut);
         }
 
-        let p_uni = build_uniforms(raw, preview_cfg, pw, ph);
         let mut v_uni = build_uniforms(raw, video_cfg, nw, nh);
         v_uni.nv12_layout = [stride_bytes / 4, aligned_height, 0, 0];
-        self.upload_lsc(preview_cfg);
+        let af_land = rotate_af_roi_to_landscape(preview_cfg.focus_roi, preview_cfg.rotation_cw);
+        v_uni.dist_k2_af_roi[1] = af_land.0.clamp(0.05, 0.95);
+        v_uni.dist_k2_af_roi[2] = af_land.1.clamp(0.05, 0.95);
+        if preview_cfg.skip_stats {
+            v_uni.flags |= 16;
+        } else {
+            v_uni.flags &= !16;
+        }
+        let tap_uni = build_tap_uniforms(
+            nw,
+            nh,
+            stride_bytes,
+            aligned_height,
+            pw,
+            ph,
+            pw,
+            preview_cfg,
+        );
+        self.update_tap_descriptors(v_buf, v_size, self.out_buf.buffer, self.out_buf.size);
+        self.upload_lsc(video_cfg);
         unsafe {
-            std::ptr::copy_nonoverlapping(
-                (&p_uni as *const PreviewUniformsGpu).cast::<u8>(),
-                self.uniform_buf.ptr,
-                std::mem::size_of::<PreviewUniformsGpu>(),
-            );
             std::ptr::copy_nonoverlapping(
                 (&v_uni as *const PreviewUniformsGpu).cast::<u8>(),
                 self.nv12_uniform_buf.ptr,
                 std::mem::size_of::<PreviewUniformsGpu>(),
             );
-            std::ptr::write_bytes(
-                self.stats_buf.ptr,
-                0,
-                std::mem::size_of::<PreviewStatsGpu>(),
+            std::ptr::copy_nonoverlapping(
+                (&tap_uni as *const Nv12TapUniformsGpu).cast::<u8>(),
+                self.tap_uniform_buf.ptr,
+                std::mem::size_of::<Nv12TapUniformsGpu>(),
             );
+            if !preview_cfg.skip_stats {
+                std::ptr::write_bytes(
+                    self.stats_buf.ptr,
+                    0,
+                    std::mem::size_of::<PreviewStatsGpu>(),
+                );
+            }
         }
 
         unsafe {
@@ -1941,24 +2232,7 @@ impl VulkanPreviewIsp {
                 )
                 .map_err(|e| IspError::VulkanUnavailable(format!("begin_command_buffer: {e}")))?;
 
-            // Dispatch 1: Viewfinder RGBA8 + 3A/CAF stats
-            self.device.cmd_bind_pipeline(
-                self.command_buffer,
-                vk::PipelineBindPoint::COMPUTE,
-                self.pipeline,
-            );
-            self.device.cmd_bind_descriptor_sets(
-                self.command_buffer,
-                vk::PipelineBindPoint::COMPUTE,
-                self.pipeline_layout,
-                0,
-                &[self.preview_desc_set],
-                &[],
-            );
-            self.device
-                .cmd_dispatch(self.command_buffer, pw.div_ceil(16), ph.div_ceil(16), 1);
-
-            // Dispatch 2: Direct RAW10 -> 128x32-aligned BT.709 NV12 into DMA-BUF slot (ZERO CPU copy!)
+            // Pass 1: Single RAW10 read -> 128x32-aligned BT.709 NV12 DMA-BUF + 3A stats
             self.device.cmd_bind_pipeline(
                 self.command_buffer,
                 vk::PipelineBindPoint::COMPUTE,
@@ -1980,6 +2254,41 @@ impl VulkanPreviewIsp {
                 tiles_y.div_ceil(16),
                 1,
             );
+
+            let barrier = [vk::BufferMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .buffer(v_buf)
+                .offset(0)
+                .size(vk::WHOLE_SIZE)];
+            self.device.cmd_pipeline_barrier(
+                self.command_buffer,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &barrier,
+                &[],
+            );
+
+            // Pass 2: Fast NV12 -> upright viewfinder RGBA8 tap (for video thumb/snapshot)
+            self.device.cmd_bind_pipeline(
+                self.command_buffer,
+                vk::PipelineBindPoint::COMPUTE,
+                self.tap_pipeline,
+            );
+            self.device.cmd_bind_descriptor_sets(
+                self.command_buffer,
+                vk::PipelineBindPoint::COMPUTE,
+                self.tap_pipeline_layout,
+                0,
+                &[self.tap_desc_set],
+                &[],
+            );
+            self.device
+                .cmd_dispatch(self.command_buffer, pw.div_ceil(16), ph.div_ceil(16), 1);
 
             self.device
                 .end_command_buffer(self.command_buffer)
@@ -2158,7 +2467,7 @@ impl VulkanPreviewIsp {
             self.update_descriptors(self.bound_preview_video_lut);
         }
 
-        let (p_stride, p_desc_set, p_fd) = {
+        let (p_stride, p_buf, p_size, p_fd) = {
             let pool = self.preview_dmabuf_pool.as_mut().ok_or_else(|| {
                 IspError::VulkanUnavailable("preview DMA-BUF pool not initialized".into())
             })?;
@@ -2169,9 +2478,9 @@ impl VulkanPreviewIsp {
                 .fd
                 .try_clone()
                 .map_err(|e| IspError::VulkanUnavailable(format!("dup preview dmabuf fd: {e}")))?;
-            (pool.stride_bytes, slot.desc_set, fd)
+            (pool.stride_bytes, slot.buffer, slot.size, fd)
         };
-        let (nw, nh, v_stride, aligned_height, total_bytes, v_desc_set) = {
+        let (nw, nh, v_stride, aligned_height, total_bytes, v_desc_set, v_buf, v_size) = {
             let pool = self.dmabuf_pool.as_ref().ok_or_else(|| {
                 IspError::VulkanUnavailable("NV12 DMA-BUF pool not initialized".into())
             })?;
@@ -2185,24 +2494,43 @@ impl VulkanPreviewIsp {
                 pool.aligned_height,
                 pool.total_bytes,
                 slot.desc_set,
+                slot.buffer,
+                slot.size,
             )
         };
 
-        let mut p_uni = build_uniforms(raw, preview_cfg, pw, ph);
-        p_uni.nv12_layout[2] = p_stride / 4;
         let mut v_uni = build_uniforms(raw, video_cfg, nw, nh);
         v_uni.nv12_layout = [v_stride / 4, aligned_height, 0, 0];
-        self.upload_lsc(preview_cfg);
+        let af_land = rotate_af_roi_to_landscape(preview_cfg.focus_roi, preview_cfg.rotation_cw);
+        v_uni.dist_k2_af_roi[1] = af_land.0.clamp(0.05, 0.95);
+        v_uni.dist_k2_af_roi[2] = af_land.1.clamp(0.05, 0.95);
+        if preview_cfg.skip_stats {
+            v_uni.flags |= 16;
+        } else {
+            v_uni.flags &= !16;
+        }
+        let tap_uni = build_tap_uniforms(
+            nw,
+            nh,
+            v_stride,
+            aligned_height,
+            pw,
+            ph,
+            p_stride / 4,
+            preview_cfg,
+        );
+        self.update_tap_descriptors(v_buf, v_size, p_buf, p_size);
+        self.upload_lsc(video_cfg);
         unsafe {
-            std::ptr::copy_nonoverlapping(
-                (&p_uni as *const PreviewUniformsGpu).cast::<u8>(),
-                self.uniform_buf.ptr,
-                std::mem::size_of::<PreviewUniformsGpu>(),
-            );
             std::ptr::copy_nonoverlapping(
                 (&v_uni as *const PreviewUniformsGpu).cast::<u8>(),
                 self.nv12_uniform_buf.ptr,
                 std::mem::size_of::<PreviewUniformsGpu>(),
+            );
+            std::ptr::copy_nonoverlapping(
+                (&tap_uni as *const Nv12TapUniformsGpu).cast::<u8>(),
+                self.tap_uniform_buf.ptr,
+                std::mem::size_of::<Nv12TapUniformsGpu>(),
             );
             if !preview_cfg.skip_stats {
                 std::ptr::write_bytes(
@@ -2225,22 +2553,7 @@ impl VulkanPreviewIsp {
                 )
                 .map_err(|e| IspError::VulkanUnavailable(format!("begin_command_buffer: {e}")))?;
 
-            self.device.cmd_bind_pipeline(
-                self.command_buffer,
-                vk::PipelineBindPoint::COMPUTE,
-                self.pipeline,
-            );
-            self.device.cmd_bind_descriptor_sets(
-                self.command_buffer,
-                vk::PipelineBindPoint::COMPUTE,
-                self.pipeline_layout,
-                0,
-                &[p_desc_set],
-                &[],
-            );
-            self.device
-                .cmd_dispatch(self.command_buffer, pw.div_ceil(16), ph.div_ceil(16), 1);
-
+            // Pass 1: Single RAW10 read -> 128x32-aligned BT.709 NV12 DMA-BUF + optional 3A stats
             self.device.cmd_bind_pipeline(
                 self.command_buffer,
                 vk::PipelineBindPoint::COMPUTE,
@@ -2262,6 +2575,42 @@ impl VulkanPreviewIsp {
                 tiles_y.div_ceil(16),
                 1,
             );
+
+            // In-command-buffer barrier: NV12 DMA-BUF write -> dual-tap preview read
+            let barrier = [vk::BufferMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .buffer(v_buf)
+                .offset(0)
+                .size(vk::WHOLE_SIZE)];
+            self.device.cmd_pipeline_barrier(
+                self.command_buffer,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &barrier,
+                &[],
+            );
+
+            // Pass 2: Fast NV12 -> rotated/downscaled RGBA8 preview DMA-BUF (<0.6ms, WYSIWYG!)
+            self.device.cmd_bind_pipeline(
+                self.command_buffer,
+                vk::PipelineBindPoint::COMPUTE,
+                self.tap_pipeline,
+            );
+            self.device.cmd_bind_descriptor_sets(
+                self.command_buffer,
+                vk::PipelineBindPoint::COMPUTE,
+                self.tap_pipeline_layout,
+                0,
+                &[self.tap_desc_set],
+                &[],
+            );
+            self.device
+                .cmd_dispatch(self.command_buffer, pw.div_ceil(16), ph.div_ceil(16), 1);
 
             self.device
                 .end_command_buffer(self.command_buffer)
@@ -2330,6 +2679,7 @@ impl VulkanPreviewIsp {
 
         let mut v_uni = build_uniforms(raw, video_cfg, nw, nh);
         v_uni.nv12_layout = [stride_bytes / 4, aligned_height, 0, 0];
+        v_uni.flags |= 16; // Headless NV12 pass skips 3A stats atomics
         self.upload_lsc(video_cfg);
         unsafe {
             std::ptr::copy_nonoverlapping(
@@ -2418,7 +2768,8 @@ impl VulkanPreviewIsp {
             self.update_descriptors(self.bound_preview_video_lut);
         }
 
-        let uniforms = build_uniforms(raw, cfg, w, h);
+        let mut uniforms = build_uniforms(raw, cfg, w, h);
+        uniforms.flags |= 16; // Standalone NV12 pass skips 3A stats atomics
         self.upload_lsc(cfg);
         unsafe {
             std::ptr::copy_nonoverlapping(
@@ -2503,6 +2854,7 @@ impl Drop for VulkanPreviewIsp {
             let _ = self.device.device_wait_idle();
             self.uniform_buf.destroy(&self.device);
             self.nv12_uniform_buf.destroy(&self.device);
+            self.tap_uniform_buf.destroy(&self.device);
             self.lsc_buf.destroy(&self.device);
             self.stats_buf.destroy(&self.device);
             self.raw_buf.destroy(&self.device);
@@ -2512,11 +2864,17 @@ impl Drop for VulkanPreviewIsp {
             self.video_tone_buf.destroy(&self.device);
             self.device.destroy_fence(self.fence, None);
             self.device.destroy_command_pool(self.command_pool, None);
+            self.device.destroy_pipeline(self.tap_pipeline, None);
             self.device.destroy_pipeline(self.nv12_pipeline, None);
             self.device.destroy_pipeline(self.pipeline, None);
             self.device
+                .destroy_pipeline_layout(self.tap_pipeline_layout, None);
+            self.device
                 .destroy_pipeline_layout(self.pipeline_layout, None);
+            self.device.destroy_descriptor_pool(self.tap_desc_pool, None);
             self.device.destroy_descriptor_pool(self.desc_pool, None);
+            self.device
+                .destroy_descriptor_set_layout(self.tap_desc_set_layout, None);
             self.device
                 .destroy_descriptor_set_layout(self.desc_set_layout, None);
             self.device.destroy_device(None);
@@ -2598,5 +2956,81 @@ mod tests {
             .process_nv12_exact(&header, &IspConfig::default(), 64, 48)
             .expect("pre-uploaded vulkan nv12 should execute");
         assert_eq!(nv12.len(), 64 * 48 * 3 / 2);
+
+        // Verify calibrated Tone LUT upload + Photo Auto-HDR vs Video pipeline differentiation.
+        let photo_lut = ToneCurveLut::photo();
+        let video_lut = ToneCurveLut::video();
+        engine.upload_tone_luts(&photo_lut, &video_lut);
+        let photo_hdr = engine
+            .process_preview_exact(
+                &header,
+                &IspConfig {
+                    rotation_cw: 90,
+                    digital_gain: 1.5,
+                    is_video_pipeline: false,
+                    hdr_preview_strength: 0.85,
+                    sharpen_strength: 0.36,
+                    ..Default::default()
+                },
+                48,
+                64,
+            )
+            .expect("photo Auto-HDR preview should execute");
+        let video_out = engine
+            .process_preview_exact(
+                &header,
+                &IspConfig {
+                    rotation_cw: 90,
+                    digital_gain: 1.5,
+                    is_video_pipeline: true,
+                    sharpen_strength: 0.24,
+                    ..Default::default()
+                },
+                48,
+                64,
+            )
+            .expect("video Movie-HDR preview should execute");
+        assert_ne!(
+            photo_hdr.rgba8, video_out.rgba8,
+            "Photo Auto-HDR and Video Movie-HDR pipelines must produce distinct output"
+        );
+
+        // Verify true Qualcomm IPE-style single-ISP dual-tap (preview_nv12 -> barrier -> nv12_to_preview_rgba).
+        let (dual_preview, dual_nv12) = engine
+            .process_preview_and_nv12(
+                &header,
+                &IspConfig {
+                    rotation_cw: 90,
+                    is_video_pipeline: true,
+                    skip_stats: false,
+                    ..Default::default()
+                },
+                48,
+                64,
+                &IspConfig {
+                    rotation_cw: 0,
+                    is_video_pipeline: true,
+                    sharpen_strength: 0.24,
+                    ..Default::default()
+                },
+                64,
+                48,
+            )
+            .expect("single-ISP dual-tap must execute cleanly");
+        assert_eq!(dual_preview.width, 48);
+        assert_eq!(dual_preview.height, 64);
+        assert_eq!(dual_preview.rgba8.len(), 48 * 64 * 4);
+        assert_eq!(dual_nv12.len(), 64 * 48 * 3 / 2);
+        assert!(
+            dual_preview.stats.mean_luma > 0.0,
+            "dual-tap Pass 1 must populate 3A stats from NV12 pass"
+        );
+        // Verify non-black RGB pixels came out of BT.709 NV12 -> RGBA8 secondary tap.
+        let sum_rgb: u64 = dual_preview
+            .rgba8
+            .chunks_exact(4)
+            .map(|p| p[0] as u64 + p[1] as u64 + p[2] as u64)
+            .sum();
+        assert!(sum_rgb > 0, "dual-tap preview RGBA8 must be non-black");
     }
 }

@@ -24,7 +24,8 @@ use crate::sensor_level::AttitudeMonitor;
 use crate::state::CameraUiState;
 use crate::viewfinder::{DmabufFrameDesc, ViewfinderTransport};
 use cam_backend::{
-    CameraBackend, CaptureControls, MockReplayBackend, MockSceneConfig, StreamFormat, V4l2McBackend,
+    CameraBackend, CaptureControls, GyroEisController, GyroEisFilter, MockReplayBackend,
+    MockSceneConfig, StreamFormat, V4l2McBackend,
 };
 use cam_core::{
     AeState, AspectRatio, AwbController, AwbGains, CameraMode, CameraRole, ColorFilter,
@@ -36,6 +37,7 @@ use cam_photo::capture::encode_rgba8_to_jpeg;
 use cam_photo::{CaptureRequest, StillCapturePipeline};
 use cam_video::{LiveVideoOptions, LiveVideoRecorder};
 use gtk4::gdk;
+use gtk4::gio;
 use gtk4::glib;
 use gtk4::graphene;
 use gtk4::gsk;
@@ -276,11 +278,45 @@ fn set_pro_btn_text(btn: &gtk4::Button, title: &str, val: &str) {
     }
 }
 
-/// Computes crisp upright viewfinder dimensions matching the active mode's aspect
-/// ratio. On Adreno 730 Vulkan, renders at native 1080px short-edge density so the
-/// 1440x3216 2K OLED viewfinder is razor-sharp in both Photo (4:3) and Video (16:9).
-fn preview_dims_for_aspect(aspect: AspectRatio, is_vulkan: bool) -> (u32, u32) {
-    if is_vulkan {
+/// Computes industry-standard upright viewfinder dimensions differentiated by
+/// Photo vs. Video mode and target FPS (NEVER 4K on the viewfinder!).
+/// - Photo (30fps): razor-sharp native 1080px short-edge (`1080x1440` 4:3, etc.).
+/// - 60fps Video (`1080p60` / `4K60` / `720p60`): `720x1280` (16:9) for locked 60fps.
+/// - 30fps Video (`1080p30` / `4K30` / `21:9 Cinema`): `900x1600` (16:9) / `688x1600` (21:9).
+pub(crate) fn preview_dims_for_mode(
+    aspect: AspectRatio,
+    is_video: bool,
+    target_fps: u32,
+    is_vulkan: bool,
+) -> (u32, u32) {
+    if !is_vulkan {
+        return match aspect {
+            AspectRatio::Ratio4x3 => (720, 960),
+            AspectRatio::Ratio1x1 => (720, 720),
+            AspectRatio::Ratio16x9 => (540, 960),
+            AspectRatio::Ratio21x9 => (416, 960),
+            AspectRatio::Full => (432, 960),
+        };
+    }
+    if is_video {
+        if target_fps >= 50 {
+            match aspect {
+                AspectRatio::Ratio4x3 => (720, 960),
+                AspectRatio::Ratio1x1 => (720, 720),
+                AspectRatio::Ratio16x9 => (720, 1280),
+                AspectRatio::Ratio21x9 => (552, 1280),
+                AspectRatio::Full => (576, 1280),
+            }
+        } else {
+            match aspect {
+                AspectRatio::Ratio4x3 => (900, 1200),
+                AspectRatio::Ratio1x1 => (900, 900),
+                AspectRatio::Ratio16x9 => (900, 1600),
+                AspectRatio::Ratio21x9 => (688, 1600),
+                AspectRatio::Full => (720, 1600),
+            }
+        }
+    } else {
         match aspect {
             AspectRatio::Ratio4x3 => (1080, 1440),
             AspectRatio::Ratio1x1 => (1080, 1080),
@@ -288,14 +324,130 @@ fn preview_dims_for_aspect(aspect: AspectRatio, is_vulkan: bool) -> (u32, u32) {
             AspectRatio::Ratio21x9 => (824, 1920),
             AspectRatio::Full => (864, 1920),
         }
-    } else {
-        match aspect {
-            AspectRatio::Ratio4x3 => (720, 960),
-            AspectRatio::Ratio1x1 => (720, 720),
-            AspectRatio::Ratio16x9 => (540, 960),
-            AspectRatio::Ratio21x9 => (416, 960),
-            AspectRatio::Full => (432, 960),
+    }
+}
+
+/// Maps portrait screen-aligned gyro EIS UV shift `(du, dv)` into landscape sensor
+/// UV coordinates according to the sensor's upright clockwise rotation angle.
+pub(crate) fn map_portrait_eis_to_sensor_uv(du: f32, dv: f32, rotation_cw: u32) -> (f32, f32) {
+    match rotation_cw % 360 {
+        90 => (dv, -du),
+        180 => (-du, -dv),
+        270 => (-dv, du),
+        _ => (du, dv),
+    }
+}
+
+/// Primary Ferrari/Denial Mobile hardware gyroscope EIS bridge over System D-Bus
+/// (`org.steinerd` `/org/steinerd` `org.steinerd.Sensors1`: `Claim("gyro")` /
+/// `Release("gyro")` + `PropertiesChanged` on `RotationRate` `(ddd)` in rad/s).
+/// Auto-releases on close or when switching to Photo mode (zero idle SLPI power).
+struct SteinerGyroEis {
+    proxy: gio::DBusProxy,
+    claimed: Cell<bool>,
+    active: Arc<AtomicBool>,
+    filter: Arc<Mutex<GyroEisFilter>>,
+    shared_offset: Arc<Mutex<(f32, f32)>>,
+}
+
+impl SteinerGyroEis {
+    fn try_connect(shared_offset: Arc<Mutex<(f32, f32)>>) -> Option<Self> {
+        let proxy = gio::DBusProxy::for_bus_sync(
+            gio::BusType::System,
+            gio::DBusProxyFlags::NONE,
+            None,
+            "org.steinerd",
+            "/org/steinerd",
+            "org.steinerd.Sensors1",
+            gio::Cancellable::NONE,
+        )
+        .ok()?;
+        let has_gyro = proxy
+            .cached_property("HasGyro")
+            .and_then(|v| v.get::<bool>())
+            .unwrap_or(false);
+        if !has_gyro {
+            return None;
         }
+        let active = Arc::new(AtomicBool::new(false));
+        let filter = Arc::new(Mutex::new(GyroEisFilter::default()));
+        let last_ts = RefCell::new(None::<Instant>);
+        let active_cb = Arc::clone(&active);
+        let filter_cb = Arc::clone(&filter);
+        let off_cb = Arc::clone(&shared_offset);
+        proxy.connect_g_properties_changed(move |_proxy, changed, _invalidated| {
+            if !active_cb.load(Ordering::Relaxed) {
+                *last_ts.borrow_mut() = None;
+                return;
+            }
+            let dict = glib::VariantDict::new(Some(changed));
+            if let Ok(Some((wx, wy, _wz))) = dict.lookup::<(f64, f64, f64)>("RotationRate") {
+                let now = Instant::now();
+                let dt = {
+                    let mut prev = last_ts.borrow_mut();
+                    let d = prev
+                        .map(|t| now.duration_since(t).as_secs_f32())
+                        .unwrap_or(0.038);
+                    *prev = Some(now);
+                    d
+                };
+                if let Ok(mut f) = filter_cb.lock() {
+                    let uv = f.update(wx as f32, wy as f32, dt);
+                    if let Ok(mut g) = off_cb.lock() {
+                        *g = uv;
+                    }
+                }
+            }
+        });
+        Some(Self {
+            proxy,
+            claimed: Cell::new(false),
+            active,
+            filter,
+            shared_offset,
+        })
+    }
+
+    fn set_active(&self, enable: bool) {
+        if self.claimed.get() == enable {
+            return;
+        }
+        self.claimed.set(enable);
+        self.active.store(enable, Ordering::Relaxed);
+        if enable {
+            if let Ok(mut f) = self.filter.lock() {
+                f.reset();
+            }
+            self.proxy.call(
+                "Claim",
+                Some(&("gyro",).to_variant()),
+                gio::DBusCallFlags::NONE,
+                1000,
+                gio::Cancellable::NONE,
+                |_| {},
+            );
+        } else {
+            self.proxy.call(
+                "Release",
+                Some(&("gyro",).to_variant()),
+                gio::DBusCallFlags::NONE,
+                1000,
+                gio::Cancellable::NONE,
+                |_| {},
+            );
+            if let Ok(mut f) = self.filter.lock() {
+                f.reset();
+            }
+            if let Ok(mut g) = self.shared_offset.lock() {
+                *g = (0.0, 0.0);
+            }
+        }
+    }
+}
+
+impl Drop for SteinerGyroEis {
+    fn drop(&mut self) {
+        self.set_active(false);
     }
 }
 
@@ -370,6 +522,7 @@ struct CameraRuntime {
     last_timelapse_push: Option<Instant>,
     pending_video_snap: bool,
     eis_offset: (f32, f32),
+    hdr_preview_strength: f32,
     fps_counter: u32,
     fps_tick: Instant,
     measured_fps: f32,
@@ -397,7 +550,11 @@ impl CameraRuntime {
         }
     }
 
-    fn open_active_camera(&mut self, event_tx: &mpsc::Sender<WorkerEvent>) {
+    fn open_active_camera(
+        &mut self,
+        isp: &mut PreviewIspEngine,
+        event_tx: &mpsc::Sender<WorkerEvent>,
+    ) {
         let role = self.state.focal.target_role();
         let intent = Self::desired_stream_intent_for(&self.state);
         let _ = self.backend.stop_stream();
@@ -442,6 +599,7 @@ impl CameraRuntime {
             &cam.sensor_entity,
             cam.eeprom_sysfs_path.as_deref(),
         );
+        isp.upload_calibration_luts(&cal);
         let eeprom_af = cal.eeprom_af;
         self.awb = AwbController::new(cal);
         let live_focus = cam.focus.as_ref().map(|f| {
@@ -465,9 +623,11 @@ impl CameraRuntime {
             }
             f
         });
-        self.af = live_focus
-            .as_ref()
-            .map(|f| HybridAfController::from_profile(f, eeprom_af));
+        self.af = live_focus.as_ref().map(|f| {
+            let mut af = HybridAfController::from_profile(f, eeprom_af);
+            af.set_video_mode(self.state.is_video_shutter());
+            af
+        });
         self.focus_pos = self.af.as_ref().map(HybridAfController::current_position);
         if self.state.mode == CameraMode::Macro {
             if let Some(af) = &mut self.af {
@@ -570,6 +730,7 @@ impl CameraRuntime {
             (0.0, 0.0)
         };
         let fp = self.state.focus_point.map_or((0.5, 0.5), |p| (p.x, p.y));
+        let tuning = &self.awb.calibration.tuning;
         IspConfig {
             wb_gains: wb,
             ccm,
@@ -580,7 +741,18 @@ impl CameraRuntime {
                 c.is_quad_bayer_mode(self.active_stream_fmt.width, self.active_stream_fmt.height)
             }),
             eis_offset,
-            sharpen_strength: if is_video_pipe { 0.22 } else { 0.36 },
+            sharpen_strength: if is_video_pipe {
+                tuning.sharpen_video
+            } else {
+                tuning.sharpen_photo
+            },
+            hdr_preview_strength: if !is_video_pipe && self.state.hdr_enabled {
+                self.hdr_preview_strength
+            } else {
+                0.0
+            },
+            luma_nr_strength: tuning.luma_nr_strength,
+            chroma_nr_strength: tuning.chroma_nr_strength,
             rotation_cw,
             mirror_x: is_front && self.state.mirror_front,
             digital_zoom: self.state.effective_digital_zoom() * eis_zoom,
@@ -887,6 +1059,7 @@ impl CameraRuntime {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_camera_worker(
     profile: DeviceProfile,
     initial_state: CameraUiState,
@@ -894,8 +1067,16 @@ fn spawn_camera_worker(
     event_tx: mpsc::Sender<WorkerEvent>,
     latest_frame: Arc<Mutex<Option<LiveFrame>>>,
     use_dmabuf_vf: Arc<AtomicBool>,
+    steiner_eis_offset: Arc<Mutex<(f32, f32)>>,
+    eis_wanted: Arc<AtomicBool>,
+    has_steiner_gyro: bool,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
+        let iio_gyro = if has_steiner_gyro {
+            None
+        } else {
+            Some(GyroEisController::spawn())
+        };
         let backend: Box<dyn CameraBackend> = if V4l2McBackend::is_hardware_available(&profile) {
             Box::new(V4l2McBackend::new(profile.clone()))
         } else {
@@ -935,11 +1116,12 @@ fn spawn_camera_worker(
             last_timelapse_push: None,
             pending_video_snap: false,
             eis_offset: (0.0, 0.0),
+            hdr_preview_strength: 0.0,
             fps_counter: 0,
             fps_tick: Instant::now(),
             measured_fps: 0.0,
         };
-        rt.open_active_camera(&event_tx);
+        rt.open_active_camera(&mut isp, &event_tx);
         let mut frame_idx: u64 = 0;
         let mut cached_stats = FrameStats::default();
 
@@ -959,7 +1141,7 @@ fn spawn_camera_worker(
                                 != (rt.state.mode == CameraMode::Night);
                         rt.state = *new_st;
                         if need_reopen {
-                            rt.open_active_camera(&event_tx);
+                            rt.open_active_camera(&mut isp, &event_tx);
                         } else {
                             if mode_changed {
                                 if rt.state.mode == CameraMode::Night {
@@ -969,6 +1151,9 @@ fn spawn_camera_worker(
                                         rt.state.is_video_shutter(),
                                         rt.state.video_profile.fps,
                                     );
+                                }
+                                if let Some(af) = &mut rt.af {
+                                    af.set_video_mode(rt.state.is_video_shutter());
                                 }
                             }
                             if entered_macro {
@@ -1029,8 +1214,42 @@ fn spawn_camera_worker(
                 .active_camera()
                 .map_or(90, |c| c.upright_rotation_cw());
             let aspect = rt.state.effective_aspect();
-            let (pw, ph) = preview_dims_for_aspect(aspect, is_vulkan_isp);
             let is_video_pipe = rt.state.is_video_shutter();
+            let video_target_fps = if is_video_pipe {
+                rt.state.video_profile.fps.max(rt.active_stream_fmt.fps)
+            } else {
+                30
+            };
+            let (pw, ph) = if is_video_pipe
+                && rt.state.video_profile.height <= 720
+                && aspect == AspectRatio::Ratio16x9
+                && is_vulkan_isp
+            {
+                (720, 1280)
+            } else {
+                preview_dims_for_mode(aspect, is_video_pipe, video_target_fps, is_vulkan_isp)
+            };
+
+            // Live Hardware Gyroscope EIS (STRICTLY Video mode with eis_enabled && !front).
+            let eis_active =
+                is_video_pipe && rt.state.eis_enabled && rt.active_role != CameraRole::Front;
+            eis_wanted.store(eis_active, Ordering::Relaxed);
+            if let Some(iio) = &iio_gyro {
+                iio.set_active(eis_active);
+            }
+            rt.eis_offset = if eis_active {
+                let (du, dv) = if has_steiner_gyro {
+                    steiner_eis_offset.lock().map(|g| *g).unwrap_or((0.0, 0.0))
+                } else {
+                    iio_gyro
+                        .as_ref()
+                        .map_or((0.0, 0.0), GyroEisController::current_offset)
+                };
+                map_portrait_eis_to_sensor_uv(du, dv, cam_rot)
+            } else {
+                (0.0, 0.0)
+            };
+
             let mut cfg = rt.build_isp_config(cam_rot, false);
             let skip_stats =
                 is_video_pipe && rt.active_stream_fmt.fps >= 45 && (frame_idx & 1) == 1;
@@ -1248,6 +1467,17 @@ fn spawn_camera_worker(
 
             if !skip_stats {
                 cached_stats = out.stats.clone();
+                // OPLUS Live Auto-HDR dynamic-range detector (Photo mode only):
+                // smoothly ramps local shadow lift & highlight protection when raw p96
+                // is bright relative to mean luminance.
+                if !is_video_pipe && rt.state.hdr_enabled {
+                    let dr_ratio = (out.stats.p96_luma / out.stats.mean_luma.max(0.02)) - 2.2;
+                    let target_hdr =
+                        (dr_ratio * 0.35 + out.stats.clipped_fraction * 2.5).clamp(0.0, 0.85);
+                    rt.hdr_preview_strength = rt.hdr_preview_strength * 0.85 + target_hdr * 0.15;
+                } else {
+                    rt.hdr_preview_strength = 0.0;
+                }
                 if !rt.state.ae_af_locked {
                     rt.ae.update(&out.stats, rt.state.pro.ev_bias);
                     rt.awb.update(&out.stats, is_video_pipe);
@@ -1520,6 +1750,14 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
         let (event_tx, event_rx) = mpsc::channel::<WorkerEvent>();
         let latest_frame: Arc<Mutex<Option<LiveFrame>>> = Arc::new(Mutex::new(None));
         let use_dmabuf_vf = Arc::new(AtomicBool::new(cfg!(all(unix, feature = "vulkan"))));
+        let steiner_eis_offset: Arc<Mutex<(f32, f32)>> = Arc::new(Mutex::new((0.0, 0.0)));
+        let eis_wanted = Arc::new(AtomicBool::new(false));
+        let steiner_gyro = if is_audit {
+            None
+        } else {
+            SteinerGyroEis::try_connect(Arc::clone(&steiner_eis_offset)).map(Rc::new)
+        };
+        let has_steiner_gyro = steiner_gyro.is_some();
 
         let worker_handle: Rc<RefCell<Option<JoinHandle<()>>>> = if is_audit {
             Rc::new(RefCell::new(None))
@@ -1531,6 +1769,9 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
                 event_tx,
                 Arc::clone(&latest_frame),
                 Arc::clone(&use_dmabuf_vf),
+                Arc::clone(&steiner_eis_offset),
+                Arc::clone(&eis_wanted),
+                has_steiner_gyro,
             ))))
         };
 
@@ -3520,12 +3761,18 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
             let attitude = Rc::clone(&attitude);
             let latest_frame = Arc::clone(&latest_frame);
             let use_dmabuf_vf = Arc::clone(&use_dmabuf_vf);
+            let eis_wanted_tk = Arc::clone(&eis_wanted);
+            let steiner_gyro_tk = steiner_gyro.as_ref().map(Rc::clone);
             let transport = Rc::clone(&transport);
             let btn_p_iso = btn_p_iso.clone();
             let btn_p_shutter = btn_p_shutter.clone();
             let btn_p_focus = btn_p_focus.clone();
 
-            glib::timeout_add_local(Duration::from_millis(8), move || {
+            // Synced 1:1 to Wayland's 120Hz OLED vblank frame clock (eliminates 8ms timer beat jitter!).
+            picture.add_tick_callback(move |pic, _clock| {
+                if let Some(gyro) = steiner_gyro_tk.as_ref() {
+                    gyro.set_active(eis_wanted_tk.load(Ordering::Relaxed));
+                }
                 while let Ok(ev) = event_rx.try_recv() {
                     match ev {
                         WorkerEvent::Toast(msg) => show_toast(msg),
@@ -3581,7 +3828,7 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
                         frame.width,
                         frame.height,
                     ) {
-                        picture.set_paintable(Some(&tex));
+                        pic.set_paintable(Some(&tex));
                     }
                     if *tr == ViewfinderTransport::CpuMemoryTexture {
                         use_dmabuf_vf.store(false, Ordering::Relaxed);
@@ -3689,7 +3936,11 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
         // Clean Shutdown
         let cmd_tx_close = cmd_tx.clone();
         let handle_ref = Rc::clone(&worker_handle);
+        let steiner_gyro_close = steiner_gyro.as_ref().map(Rc::clone);
         window.connect_close_request(move |_| {
+            if let Some(gyro) = steiner_gyro_close.as_ref() {
+                gyro.set_active(false);
+            }
             let _ = cmd_tx_close.send(WorkerCommand::Shutdown);
             if let Some(h) = handle_ref.borrow_mut().take() {
                 let _ = h.join();
@@ -3699,4 +3950,60 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
     });
 
     app.run_with_args::<&str>(&[])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_dims_separate_photo_30fps_video_and_60fps_video_never_4k() {
+        // Photo keeps native 1080px short edge.
+        assert_eq!(
+            preview_dims_for_mode(AspectRatio::Ratio4x3, false, 30, true),
+            (1080, 1440)
+        );
+        assert_eq!(
+            preview_dims_for_mode(AspectRatio::Ratio16x9, false, 30, true),
+            (1080, 1920)
+        );
+
+        // 60fps Video (1080p60 / 4K60) uses crisp 720x1280 for locked 60fps.
+        assert_eq!(
+            preview_dims_for_mode(AspectRatio::Ratio16x9, true, 60, true),
+            (720, 1280)
+        );
+
+        // 30fps Video (1080p30 / 4K30 / 21:9 Cinema) uses 900x1600 / 688x1600 (NEVER 4K).
+        assert_eq!(
+            preview_dims_for_mode(AspectRatio::Ratio16x9, true, 30, true),
+            (900, 1600)
+        );
+        assert_eq!(
+            preview_dims_for_mode(AspectRatio::Ratio21x9, true, 24, true),
+            (688, 1600)
+        );
+
+        for aspect in [
+            AspectRatio::Ratio4x3,
+            AspectRatio::Ratio1x1,
+            AspectRatio::Ratio16x9,
+            AspectRatio::Ratio21x9,
+            AspectRatio::Full,
+        ] {
+            for fps in [24, 30, 60] {
+                let (w, h) = preview_dims_for_mode(aspect, true, fps, true);
+                assert!(w * h <= 900 * 1600, "video viewfinder must never exceed 900x1600");
+                assert_eq!(w % 8, 0);
+                assert_eq!(h % 2, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn portrait_eis_maps_cleanly_to_landscape_sensor_axes() {
+        assert_eq!(map_portrait_eis_to_sensor_uv(0.02, -0.01, 90), (-0.01, -0.02));
+        assert_eq!(map_portrait_eis_to_sensor_uv(0.02, -0.01, 270), (0.01, 0.02));
+        assert_eq!(map_portrait_eis_to_sensor_uv(0.02, -0.01, 0), (0.02, -0.01));
+    }
 }

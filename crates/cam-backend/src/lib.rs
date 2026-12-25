@@ -7,6 +7,7 @@
 //!    adapter with declarative capability selection.
 
 pub mod flash;
+pub mod gyro_eis;
 pub mod libcamera;
 #[cfg(target_os = "linux")]
 pub mod linux_camss;
@@ -91,6 +92,7 @@ pub trait CameraBackend: Send {
 }
 
 pub use flash::{FlashController, SysfsFlashController};
+pub use gyro_eis::{GyroEisController, GyroEisFilter, EIS_MAX_UV_OFFSET};
 pub use libcamera::{LibcameraBackend, LibcameraStreamPolicy};
 pub use mock::{MockReplayBackend, MockSceneConfig};
 pub use v4l2_mc::{

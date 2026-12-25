@@ -100,6 +100,12 @@ pub struct IspConfig {
     pub eis_offset: (f32, f32),
     /// Edge-aware micro-sharpening strength (`0.0 ..= 0.8`).
     pub sharpen_strength: f32,
+    /// OPLUS Live Auto-HDR / Local Tone preview strength (`0.0 ..= 1.0`, Photo mode).
+    pub hdr_preview_strength: f32,
+    /// Calibrated luminance denoising strength from Chromatix `[tuning]` (`0.0 ..= 1.0`).
+    pub luma_nr_strength: f32,
+    /// Calibrated chroma denoising / stabilization strength from Chromatix `[tuning]` (`0.0 ..= 1.0`).
+    pub chroma_nr_strength: f32,
     pub rotation_cw: u32,
     pub mirror_x: bool,
     pub digital_zoom: f32,
@@ -135,6 +141,9 @@ impl Default for IspConfig {
             skip_stats: false,
             eis_offset: (0.0, 0.0),
             sharpen_strength: 0.30,
+            hdr_preview_strength: 0.0,
+            luma_nr_strength: 0.32,
+            chroma_nr_strength: 0.50,
             rotation_cw: 0,
             mirror_x: false,
             digital_zoom: 1.0,

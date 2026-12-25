@@ -7,6 +7,7 @@ pub const PASS1_WGSL: &str = include_str!("../shaders/pass1_demosaic_stats.wgsl"
 pub const PASS2_WGSL: &str = include_str!("../shaders/pass2_color_output.wgsl");
 pub const PREVIEW_FAST_WGSL: &str = include_str!("../shaders/preview_fast.wgsl");
 pub const PREVIEW_NV12_WGSL: &str = include_str!("../shaders/preview_nv12.wgsl");
+pub const NV12_TO_PREVIEW_RGBA_WGSL: &str = include_str!("../shaders/nv12_to_preview_rgba.wgsl");
 
 /// Compiles a WGSL compute shader into validated SPIR-V 1.3 words for Vulkan 1.1+.
 pub fn compile_wgsl_to_spirv(source: &str) -> Result<Vec<u32>, IspError> {
@@ -34,13 +35,17 @@ mod tests {
             compile_wgsl_to_spirv(PREVIEW_FAST_WGSL).expect("preview_fast WGSL must compile");
         let spv_nv12 =
             compile_wgsl_to_spirv(PREVIEW_NV12_WGSL).expect("preview_nv12 WGSL must compile");
+        let spv_tap = compile_wgsl_to_spirv(NV12_TO_PREVIEW_RGBA_WGSL)
+            .expect("nv12_to_preview_rgba WGSL must compile");
         assert_eq!(spv1[0], 0x0723_0203); // SPIR-V magic
         assert_eq!(spv2[0], 0x0723_0203);
         assert_eq!(spv_fast[0], 0x0723_0203);
         assert_eq!(spv_nv12[0], 0x0723_0203);
+        assert_eq!(spv_tap[0], 0x0723_0203);
         assert!(spv1.len() > 64);
         assert!(spv2.len() > 64);
         assert!(spv_fast.len() > 64);
         assert!(spv_nv12.len() > 64);
+        assert!(spv_tap.len() > 64);
     }
 }
