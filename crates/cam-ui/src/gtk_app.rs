@@ -3770,39 +3770,64 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
             let btn_p_shutter = btn_p_shutter.clone();
             let btn_p_focus = btn_p_focus.clone();
 
+            // Control-plane pump (33ms glib timer): ALWAYS runs even when Wayland DPMS
+            // is blanked (when wl_surface.frame pauses add_tick_callback), keeping
+            // recording state transitions, org.steinerd gyro claim/release, toasts, and
+            // HUD labels responsive at all times.
+            {
+                let rec_timer_ctrl = rec_timer_lbl.clone();
+                let ui_state_ctrl = Rc::clone(&ui_state);
+                let debug_hud_ctrl = debug_hud_lbl.clone();
+                let latest_frame_ctrl = Arc::clone(&latest_frame);
+                glib::timeout_add_local(Duration::from_millis(33), move || {
+                    if let Some(gyro) = steiner_gyro_tk.as_ref() {
+                        gyro.set_active(eis_wanted_tk.load(Ordering::Relaxed));
+                    }
+                    while let Ok(ev) = event_rx.try_recv() {
+                        match ev {
+                            WorkerEvent::Toast(msg) => show_toast(msg),
+                            WorkerEvent::RecordingState(rec) => {
+                                {
+                                    ui_state_ctrl.borrow_mut().recording = rec;
+                                }
+                                rec_timer_ctrl.set_visible(rec);
+                                refresh_ui();
+                            }
+                            WorkerEvent::MediaSaved(path, thumb_opt) => {
+                                let thumb = thumb_opt.or_else(|| SquareThumb::from_file(&path));
+                                if let Some(t) = thumb {
+                                    *thumb_data.borrow_mut() = Some(t);
+                                    thumb_area.queue_draw();
+                                }
+                            }
+                        }
+                    }
+
+                    // Safe Cell-based deadline check (eliminates the previous RefCell panic!)
+                    if let Some(dl) = toast_deadline.get() {
+                        if Instant::now() >= dl {
+                            toast_deadline.set(None);
+                            toast_lbl.set_visible(false);
+                        }
+                    }
+
+                    // Non-destructively mirror HUD & recording timer when DPMS-off pauses
+                    // the Wayland frame clock (does not steal DMA-BUF frames from tick cb).
+                    if let Ok(guard) = latest_frame_ctrl.lock() {
+                        if let Some(frame) = guard.as_ref() {
+                            debug_hud_ctrl.set_text(&frame.hud);
+                            if frame.recording {
+                                let s = frame.rec_elapsed_secs;
+                                rec_timer_ctrl.set_text(&format!("● {:02}:{:02}", s / 60, s % 60));
+                            }
+                        }
+                    }
+                    glib::ControlFlow::Continue
+                });
+            }
+
             // Synced 1:1 to Wayland's 120Hz OLED vblank frame clock (eliminates 8ms timer beat jitter!).
             picture.add_tick_callback(move |pic, _clock| {
-                if let Some(gyro) = steiner_gyro_tk.as_ref() {
-                    gyro.set_active(eis_wanted_tk.load(Ordering::Relaxed));
-                }
-                while let Ok(ev) = event_rx.try_recv() {
-                    match ev {
-                        WorkerEvent::Toast(msg) => show_toast(msg),
-                        WorkerEvent::RecordingState(rec) => {
-                            {
-                                ui_state.borrow_mut().recording = rec;
-                            }
-                            rec_timer_lbl.set_visible(rec);
-                            refresh_ui();
-                        }
-                        WorkerEvent::MediaSaved(path, thumb_opt) => {
-                            let thumb = thumb_opt.or_else(|| SquareThumb::from_file(&path));
-                            if let Some(t) = thumb {
-                                *thumb_data.borrow_mut() = Some(t);
-                                thumb_area.queue_draw();
-                            }
-                        }
-                    }
-                }
-
-                // Safe Cell-based deadline check (eliminates the previous RefCell panic!)
-                if let Some(dl) = toast_deadline.get() {
-                    if Instant::now() >= dl {
-                        toast_deadline.set(None);
-                        toast_lbl.set_visible(false);
-                    }
-                }
-
                 let mut hud_dirty = false;
                 if let Some(att_mon) = attitude.as_ref() {
                     let att = att_mon.snapshot();

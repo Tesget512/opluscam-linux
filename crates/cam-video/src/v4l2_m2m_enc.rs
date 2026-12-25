@@ -65,8 +65,9 @@ pub fn compute_m2m_nv12_geometry(
 
 /// Builds the `ffmpeg` CLI argument list for zero-reencode Annex-B bitstream -> MP4
 /// remuxing (`-c:v copy`). Places `-display_rotation:v:0` strictly BEFORE `-i pipe:0`
-/// (FFmpeg requires `display_rotation` as an input option) and omits `-thread_queue_size`
-/// before `-f pulse` for FFmpeg 9.x compatibility.
+/// (FFmpeg requires `display_rotation` as an input option), omits `-thread_queue_size`
+/// before `-f pulse` for FFmpeg 9.x compatibility, and avoids `-use_wallclock_as_timestamps`
+/// (which triggers ~700ms periodic PulseAudio interleave stalls on live hardware).
 pub fn build_bitstream_remuxer_args(
     output_path: &std::path::Path,
     codec: VideoCodec,
@@ -78,6 +79,7 @@ pub fn build_bitstream_remuxer_args(
         VideoCodec::Hevc => "hevc",
         VideoCodec::H264 => "h264",
     };
+    let fps_str = fps.max(1).to_string();
     let mut args = vec![
         "-nostdin".into(),
         "-hide_banner".into(),
@@ -86,12 +88,12 @@ pub fn build_bitstream_remuxer_args(
         "-y".into(),
         "-fflags".into(),
         "+genpts".into(),
-        "-use_wallclock_as_timestamps".into(),
-        "1".into(),
+        "-r".into(),
+        fps_str.clone(),
         "-f".into(),
         in_fmt.into(),
         "-framerate".into(),
-        fps.max(1).to_string(),
+        fps_str,
     ];
     let norm_rot = rotation_deg % 360;
     if norm_rot != 0 {
@@ -103,12 +105,9 @@ pub fn build_bitstream_remuxer_args(
     args.push("pipe:0".into());
     if let Some(mic_src) = mic_source {
         // NOTE: Do NOT pass `-thread_queue_size` before `-f pulse` on FFmpeg 9.x
-        // (FFmpeg 9.1 rejects it with exit 234 on PulseAudio input URLs).
-        // Pass `-use_wallclock_as_timestamps 1` on BOTH inputs so audio and video
-        // share the same wallclock epoch (preventing a ~1.8e9s PTS gap stall).
+        // (FFmpeg 9.1 rejects it with exit 234 on PulseAudio input URLs) and do NOT
+        // pass `-use_wallclock_as_timestamps 1` (causes periodic ~700ms mux stalls).
         args.extend([
-            "-use_wallclock_as_timestamps".into(),
-            "1".into(),
             "-f".into(),
             "pulse".into(),
             "-ac".into(),
@@ -129,7 +128,7 @@ pub fn build_bitstream_remuxer_args(
             "-b:a".into(),
             "128k".into(),
             "-af".into(),
-            "aresample=async=1".into(),
+            "aresample=async=1:first_pts=0".into(),
             "-shortest".into(),
         ]);
     }
@@ -1331,29 +1330,21 @@ mod tests {
             "FFmpeg 9.x rejects -thread_queue_size on PulseAudio input: {args:?}"
         );
 
-        // Both input 0 (pipe:0) and input 1 (pulse) must share wallclock timestamps,
-        // and audio filter must not reset PTS with `first_pts=0`.
-        let wc_positions: Vec<usize> = args
-            .iter()
-            .enumerate()
-            .filter_map(|(i, a)| (a == "-use_wallclock_as_timestamps").then_some(i))
-            .collect();
-        let input_positions: Vec<usize> = args
-            .iter()
-            .enumerate()
-            .filter_map(|(i, a)| (a == "-i").then_some(i))
-            .collect();
-        assert_eq!(
-            wc_positions.len(),
-            2,
-            "both inputs need wallclock ts: {args:?}"
-        );
-        assert_eq!(input_positions.len(), 2);
-        assert!(wc_positions[0] < input_positions[0]);
-        assert!(wc_positions[1] > input_positions[0] && wc_positions[1] < input_positions[1]);
+        // Omit `-use_wallclock_as_timestamps` on both inputs so PulseAudio + Annex-B
+        // HEVC start cleanly at 0.000s with locked 60.00 FPS and zero periodic stalls.
         assert!(
-            !args.iter().any(|a| a.contains("first_pts=0")),
-            "first_pts=0 causes 1.8e9s A/V PTS mismatch against wallclock video: {args:?}"
+            !args.iter().any(|a| a == "-use_wallclock_as_timestamps"),
+            "wallclock timestamps stall PulseAudio+HEVC remuxing: {args:?}"
+        );
+        let r_idx = args
+            .iter()
+            .position(|a| a == "-r")
+            .expect("-r input framerate must be present");
+        assert!(r_idx < input_idx);
+        assert_eq!(args[r_idx + 1], "60");
+        assert!(
+            args.iter().any(|a| a.contains("first_pts=0")),
+            "audio filter should anchor PTS at 0 matching 0-based genpts video: {args:?}"
         );
         assert!(args.iter().any(|a| a == "-avoid_negative_ts"));
         assert!(args.iter().any(|a| a == "-max_interleave_delta"));
