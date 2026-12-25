@@ -380,9 +380,7 @@ impl SteinerGyroEis {
                 *last_ts.borrow_mut() = None;
                 return None;
             }
-            let Some(changed) = args.get(1).and_then(|v| v.get::<glib::Variant>().ok()) else {
-                return None;
-            };
+            let changed = args.get(1).and_then(|v| v.get::<glib::Variant>().ok())?;
             let dict = glib::VariantDict::new(Some(&changed));
             if let Ok(Some((wx, wy, _wz))) = dict.lookup::<(f64, f64, f64)>("RotationRate") {
                 let now = Instant::now();
