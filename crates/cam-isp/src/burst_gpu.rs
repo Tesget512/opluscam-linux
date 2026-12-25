@@ -318,6 +318,7 @@ impl GpuBurstHdrEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn bind_set_4(
         &self,
         device: &ash::Device,
