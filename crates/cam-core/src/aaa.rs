@@ -381,7 +381,11 @@ impl AeState {
                 let exp = steps * period;
                 let rem_gain = clamped / exp as f64;
                 if rem_gain <= self.max_analogue_gain as f64 {
-                    return (exp, rem_gain.clamp(1.0, self.max_analogue_gain as f64) as f32, 1.0);
+                    return (
+                        exp,
+                        rem_gain.clamp(1.0, self.max_analogue_gain as f64) as f32,
+                        1.0,
+                    );
                 }
                 let digital =
                     (clamped / max_sensor).clamp(1.0, self.max_digital_gain as f64) as f32;
@@ -392,8 +396,8 @@ impl AeState {
         if clamped <= eff_max_exp as f64 {
             (clamped.round() as u64, 1.0, 1.0)
         } else if clamped <= max_sensor {
-            let gain = (clamped / eff_max_exp as f64)
-                .clamp(1.0, self.max_analogue_gain as f64) as f32;
+            let gain =
+                (clamped / eff_max_exp as f64).clamp(1.0, self.max_analogue_gain as f64) as f32;
             (eff_max_exp, gain, 1.0)
         } else {
             let digital = (clamped / max_sensor).clamp(1.0, self.max_digital_gain as f64) as f32;

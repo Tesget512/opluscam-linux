@@ -712,7 +712,11 @@ fn apply_local_tone_map(
 
     // Step 3: Asymmetric black-anchored local tone + micro-contrast clarity (multi-threaded).
     let s = strength.clamp(0.0, 1.0);
-    let max_shadow_ev = if is_night { 0.72 * s } else { 0.38 * s * hdr_dr_scale };
+    let max_shadow_ev = if is_night {
+        0.72 * s
+    } else {
+        0.38 * s * hdr_dr_scale
+    };
     let shadow_knee_log2 = mean_log2 - 0.55;
     let hi_knee_log2 = -0.47_f32; // log2(0.72) -> only pull back true highlights > 0.72 linear
     let clarity = 0.10 * s;
