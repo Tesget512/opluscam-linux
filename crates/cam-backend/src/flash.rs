@@ -12,10 +12,12 @@ pub trait FlashController: Send {
 }
 
 /// Drives Linux LED class flash nodes such as Qualcomm PM8350C MVFLASH
-/// (`/sys/class/leds/white:flash`) used for rear flash and GC02M1B microscope fill.
+/// (`/sys/class/leds/white:flash` + optional `/sys/class/leds/white:microscope-torch`)
+/// used for rear flash and GC02M1B microscope ring illumination.
 #[derive(Debug)]
 pub struct SysfsFlashController {
     sysfs_dir: PathBuf,
+    microscope_sysfs_dir: Option<PathBuf>,
     max_torch_ma: u32,
     max_flash_ma: u32,
     max_timeout_ms: u32,
@@ -26,6 +28,7 @@ impl SysfsFlashController {
     pub fn from_profile(profile: &FlashProfile) -> Self {
         Self {
             sysfs_dir: PathBuf::from(&profile.led_sysfs_path),
+            microscope_sysfs_dir: profile.microscope_led_sysfs_path.as_ref().map(PathBuf::from),
             max_torch_ma: profile.max_torch_ma,
             max_flash_ma: profile.max_flash_ma,
             max_timeout_ms: profile.max_flash_timeout_ms,
@@ -36,6 +39,7 @@ impl SysfsFlashController {
     pub fn at_path(path: impl AsRef<Path>, max_torch_ma: u32, max_flash_ma: u32) -> Self {
         Self {
             sysfs_dir: path.as_ref().to_path_buf(),
+            microscope_sysfs_dir: None,
             max_torch_ma,
             max_flash_ma,
             max_timeout_ms: 1280,
@@ -43,18 +47,58 @@ impl SysfsFlashController {
         }
     }
 
-    fn write_u32(&self, node: &str, value: u32) -> Result<(), BackendError> {
-        let path = self.sysfs_dir.join(node);
+    /// Drives the dedicated microscope ring LED channel (`white:microscope-torch`)
+    /// when present in sysfs, cleanly falling back to the primary flash LED node.
+    pub fn set_mode_for_microscope(
+        &mut self,
+        mode: FlashMode,
+        torch_ratio: f32,
+        use_microscope_channel: bool,
+    ) -> Result<(), BackendError> {
+        self.mode = mode;
+        let micro_dir = self
+            .microscope_sysfs_dir
+            .as_ref()
+            .filter(|d| d.exists())
+            .cloned();
+        if use_microscope_channel {
+            if let Some(mdir) = micro_dir {
+                let _ = self.write_u32_in(&self.sysfs_dir, "brightness", 0);
+                let max_b = self.read_max_brightness_in(&mdir);
+                let brightness = match mode {
+                    FlashMode::Torch => {
+                        ((max_b as f32) * torch_ratio.clamp(0.05, 1.0)).round() as u32
+                    }
+                    FlashMode::Off | FlashMode::Auto | FlashMode::On => 0,
+                };
+                return self.write_u32_in(&mdir, "brightness", brightness);
+            }
+        } else if let Some(mdir) = micro_dir {
+            let _ = self.write_u32_in(&mdir, "brightness", 0);
+        }
+        self.set_mode(mode, torch_ratio)
+    }
+
+    fn write_u32_in(&self, dir: &Path, node: &str, value: u32) -> Result<(), BackendError> {
+        let path = dir.join(node);
         fs::write(path, format!("{value}\n"))?;
         Ok(())
     }
 
-    fn read_max_brightness(&self) -> u32 {
-        let path = self.sysfs_dir.join("max_brightness");
+    fn write_u32(&self, node: &str, value: u32) -> Result<(), BackendError> {
+        self.write_u32_in(&self.sysfs_dir, node, value)
+    }
+
+    fn read_max_brightness_in(&self, dir: &Path) -> u32 {
+        let path = dir.join("max_brightness");
         fs::read_to_string(path)
             .ok()
             .and_then(|s| s.trim().parse::<u32>().ok())
             .unwrap_or(self.max_torch_ma)
+    }
+
+    fn read_max_brightness(&self) -> u32 {
+        self.read_max_brightness_in(&self.sysfs_dir)
     }
 }
 

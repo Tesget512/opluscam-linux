@@ -146,7 +146,7 @@ fn rgba8_to_nv12_tight_fast(rgba8: &[u8], width: u32, height: u32, out: &mut Vec
     }
 }
 
-fn pulse_socket_available() -> bool {
+pub(crate) fn pulse_socket_available() -> bool {
     if std::env::var_os("PULSE_SERVER").is_some() {
         return true;
     }
@@ -160,7 +160,7 @@ fn pulse_socket_available() -> bool {
 
 /// Discovers the real hardware microphone source in PipeWire/PulseAudio
 /// (preferring `alsa_input.*` over speaker `.monitor` loopbacks).
-fn detect_pulse_mic_source() -> String {
+pub(crate) fn detect_pulse_mic_source() -> String {
     if let Ok(out) = Command::new("pactl")
         .args(["list", "short", "sources"])
         .stdout(Stdio::piped())

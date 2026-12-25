@@ -32,6 +32,7 @@ struct PreviewUniforms {
     ccm_row0: vec4<f32>,       // [m00, m01, m02, eis_u]
     ccm_row1: vec4<f32>,       // [m10, m11, m12, eis_v]
     ccm_row2: vec4<f32>,       // [m20, m21, m22, white_level]
+    nv12_layout: vec4<u32>,    // [stride_words, y_rows, 0, 0]
 }
 
 struct PreviewStats {
@@ -115,6 +116,29 @@ fn sample_bayer_quad_dn(x: u32, y: u32) -> vec4<f32> {
     } else {
         return vec4<f32>(p11, p10, p01, p00);
     }
+}
+
+// Bilinear interpolation across adjacent 2x2 Bayer quads eliminates nearest-neighbor
+// stairstepping and moire when downscaling 12.5MP/50MP RAW10 to crisp 1080p/2K viewfinders.
+fn sample_bayer_quad_bilinear(uvc: vec2<f32>) -> vec4<f32> {
+    let max_qx = f32(max(params.src_width >> 1u, 2u) - 2u);
+    let max_qy = f32(max(params.src_height >> 1u, 2u) - 2u);
+    let qfx = clamp(uvc.x * max_qx, 0.0, max_qx);
+    let qfy = clamp(uvc.y * max_qy, 0.0, max_qy);
+    let qx0 = u32(floor(qfx));
+    let qy0 = u32(floor(qfy));
+    let fx = qfx - f32(qx0);
+    let fy = qfy - f32(qy0);
+    let bx0 = qx0 << 1u;
+    let by0 = qy0 << 1u;
+    let bx1 = min(bx0 + 2u, max(params.src_width, 2u) - 2u);
+    let by1 = min(by0 + 2u, max(params.src_height, 2u) - 2u);
+
+    let c00 = sample_bayer_quad_dn(bx0, by0);
+    let c10 = sample_bayer_quad_dn(bx1, by0);
+    let c01 = sample_bayer_quad_dn(bx0, by1);
+    let c11 = sample_bayer_quad_dn(bx1, by1);
+    return mix(mix(c00, c10, fx), mix(c01, c11, fx), fy);
 }
 
 fn lift_rgb(v: vec3<f32>, digital: f32) -> vec3<f32> {
@@ -256,8 +280,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let sx = u32(uvc.x * f32(max(params.src_width, 1u) - 1u));
     let sy = u32(uvc.y * f32(max(params.src_height, 1u) - 1u));
 
-    // Read current Bayer quad + neighbor green luminance for crisp real-time micro-sharpening.
-    let q0 = sample_bayer_quad_dn(sx, sy);
+    // Bilinear Bayer-quad sample for crisp, anti-aliased viewfinder output.
+    let q0 = sample_bayer_quad_bilinear(uvc);
     let brightest = max(max(q0.x, q0.y), max(q0.z, q0.w));
     let white_lvl = max(params.ccm_row2.w, 950.0);
     let knee = white_lvl - CLIP_RAMP;
@@ -301,15 +325,28 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
 
         if (abs(du_orig - af_u) < 0.16 && abs(dv_orig - af_v) < 0.16) {
+            // Exposure-normalized Tenengrad + 5-point Laplacian focus metric with
+            // noise-coring threshold so dark-room read noise never mimics a focus peak.
+            let sx_m = select(0u, sx - 2u, sx >= 2u);
             let sx_p = min(sx + 2u, params.src_width - 1u);
+            let sy_m = select(0u, sy - 2u, sy >= 2u);
             let sy_p = min(sy + 2u, params.src_height - 1u);
-            let qx = sample_bayer_quad_dn(sx_p, sy);
-            let qy = sample_bayer_quad_dn(sx, sy_p);
-            let g0 = max(0.5 * (q0.y + q0.z) - params.black_level, 0.0) * params.inv_white_span;
-            let gx_v = max(0.5 * (qx.y + qx.z) - params.black_level, 0.0) * params.inv_white_span;
-            let gy_v = max(0.5 * (qy.y + qy.z) - params.black_level, 0.0) * params.inv_white_span;
-            let grad = abs(gx_v - g0) + abs(gy_v - g0);
-            atomicAdd(&stats.sharpness_accum, u32(grad * 4096.0));
+            let ql = sample_bayer_quad_dn(sx_m, sy);
+            let qr = sample_bayer_quad_dn(sx_p, sy);
+            let qt = sample_bayer_quad_dn(sx, sy_m);
+            let qb = sample_bayer_quad_dn(sx, sy_p);
+            let qc = sample_bayer_quad_dn(sx, sy);
+            let g0 = max(0.5 * (qc.y + qc.z) - params.black_level, 0.0) * params.inv_white_span;
+            let gl_v = max(0.5 * (ql.y + ql.z) - params.black_level, 0.0) * params.inv_white_span;
+            let gr_v = max(0.5 * (qr.y + qr.z) - params.black_level, 0.0) * params.inv_white_span;
+            let gt_v = max(0.5 * (qt.y + qt.z) - params.black_level, 0.0) * params.inv_white_span;
+            let gb_v = max(0.5 * (qb.y + qb.z) - params.black_level, 0.0) * params.inv_white_span;
+            let gx_v = abs(gr_v - gl_v);
+            let gy_v = abs(gb_v - gt_v);
+            let lap = abs(4.0 * g0 - gl_v - gr_v - gt_v - gb_v) * 0.5;
+            let raw_e = max(0.0, (gx_v + gy_v + lap) - 0.008);
+            let energy = min(raw_e * raw_e * 65536.0 + raw_e * 2048.0, 65535.0);
+            atomicAdd(&stats.sharpness_accum, u32(energy));
             atomicAdd(&stats.sharpness_luma, u32(g0 * 4096.0 + 1.0));
         }
     }

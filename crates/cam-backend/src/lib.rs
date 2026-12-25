@@ -13,7 +13,7 @@ pub mod linux_camss;
 pub mod mock;
 pub mod v4l2_mc;
 
-use cam_core::{CameraProfile, CameraRole, FlashMode, RawFrame};
+use cam_core::{CameraProfile, CameraRole, FlashMode, RawFrame, StreamIntent};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -40,6 +40,14 @@ pub struct CaptureControls {
     pub torch_ratio: f32,
 }
 
+/// Negotiated active sensor stream geometry & framerate returned by `start_stream_for_intent`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamFormat {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+}
+
 /// Distro-independent camera backend interface shared by `libcamera`, direct
 /// `v4l2-mc` (e.g. SM8450 `qcom-camss`), and offline `MockReplayBackend`.
 pub trait CameraBackend: Send {
@@ -48,6 +56,21 @@ pub trait CameraBackend: Send {
     fn active_camera(&self) -> Option<&CameraProfile>;
     fn select_camera(&mut self, role: CameraRole) -> Result<&CameraProfile, BackendError>;
     fn start_stream(&mut self, width: u32, height: u32) -> Result<(), BackendError>;
+    fn start_stream_for_intent(
+        &mut self,
+        intent: StreamIntent,
+    ) -> Result<StreamFormat, BackendError> {
+        let (w, h, fps) = self
+            .active_camera()
+            .map(|c| c.preferred_mode_for_intent(intent))
+            .unwrap_or((640, 480, 30));
+        self.start_stream(w, h)?;
+        Ok(StreamFormat {
+            width: w,
+            height: h,
+            fps,
+        })
+    }
     fn stop_stream(&mut self) -> Result<(), BackendError>;
     fn apply_controls(&mut self, controls: &CaptureControls) -> Result<(), BackendError>;
     fn next_frame(&mut self) -> Result<RawFrame, BackendError>;

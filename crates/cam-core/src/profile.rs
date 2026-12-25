@@ -1,4 +1,4 @@
-use crate::types::{BayerOrder, CameraRole, VideoCodec};
+use crate::types::{BayerOrder, CameraRole, StreamIntent, VideoCodec};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
@@ -103,6 +103,20 @@ pub struct DistortionModel {
     pub k4: f32,
 }
 
+/// One declarative sensor readout mode (e.g. 4:3 Photo 30fps, 16:9 4K60 Video,
+/// 1080p60/120 high-speed, or 50MP full-res) used to negotiate distinct Photo vs.
+/// Video pipelines on Linux V4L2 subdevs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SensorModeProfile {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    #[serde(default)]
+    pub is_video: bool,
+    #[serde(default)]
+    pub supports_pdaf: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CameraProfile {
     pub id: String,
@@ -111,6 +125,10 @@ pub struct CameraProfile {
     pub sensor_entity: String,
     pub csiphy_entity: Option<String>,
     pub vcm_entity: Option<String>,
+    #[serde(default)]
+    pub ois_entity: Option<String>,
+    #[serde(default)]
+    pub eeprom_sysfs_path: Option<String>,
     pub facing: String,
     pub rotation_ccw: u32,
     #[serde(default)]
@@ -133,6 +151,8 @@ pub struct CameraProfile {
     pub supports_fisheye_150: bool,
     #[serde(default)]
     pub auto_torch_on_enter: bool,
+    #[serde(default)]
+    pub modes: Vec<SensorModeProfile>,
     pub analogue_gain: AnalogueGainModel,
     pub focus: Option<FocusProfile>,
     pub distortion: Option<DistortionModel>,
@@ -143,6 +163,84 @@ impl CameraProfile {
     /// matching Linux `V4L2_CID_CAMERA_SENSOR_ROTATION` (CCW convention).
     pub const fn upright_rotation_cw(&self) -> u32 {
         (360 - (self.rotation_ccw % 360)) % 360
+    }
+
+    /// Selects the preferred `(width, height, fps)` sensor readout mode for a
+    /// `StreamIntent`, keeping Photo, HiRes, and Video pipelines distinct while
+    /// falling back cleanly to `default_width x default_height` when no dedicated
+    /// mode is declared.
+    pub fn preferred_mode_for_intent(&self, intent: StreamIntent) -> (u32, u32, u32) {
+        match intent {
+            StreamIntent::HiRes => {
+                if let (Some(w), Some(h)) = (self.hires_width, self.hires_height) {
+                    return (w, h, 15.min(self.max_fps.max(10)));
+                }
+                if let Some(m) = self
+                    .modes
+                    .iter()
+                    .max_by_key(|m| (m.width as u64) * (m.height as u64))
+                {
+                    return (m.width, m.height, m.fps);
+                }
+                (self.default_width, self.default_height, self.max_fps)
+            }
+            StreamIntent::Video {
+                target_width,
+                target_height,
+                target_fps,
+            } => {
+                let req_long = target_width.max(target_height);
+                let req_short = target_width.min(target_height);
+                // Prefer a dedicated video mode meeting both resolution and FPS with minimal readout cost.
+                let best_video = self
+                    .modes
+                    .iter()
+                    .filter(|m| {
+                        let ml = m.width.max(m.height);
+                        let ms = m.width.min(m.height);
+                        m.is_video && ml >= req_long && ms >= req_short && m.fps >= target_fps
+                    })
+                    .min_by_key(|m| (m.width as u64) * (m.height as u64));
+                if let Some(m) = best_video {
+                    return (m.width, m.height, target_fps.min(m.fps));
+                }
+                // Next, prefer any mode hitting target_fps (e.g. high-fps 1080p/2K binned mode).
+                let best_fps = self
+                    .modes
+                    .iter()
+                    .filter(|m| m.fps >= target_fps)
+                    .min_by_key(|m| {
+                        let ml = m.width.max(m.height);
+                        let under = if ml >= req_long { 0u64 } else { 1u64 };
+                        (under, (m.width as u64) * (m.height as u64))
+                    });
+                if let Some(m) = best_fps {
+                    return (m.width, m.height, target_fps.min(m.fps));
+                }
+                // Next, any dedicated video mode (e.g. 16:9 30fps crop).
+                if let Some(m) = self
+                    .modes
+                    .iter()
+                    .filter(|m| m.is_video)
+                    .min_by_key(|m| (m.width as u64) * (m.height as u64))
+                {
+                    return (m.width, m.height, target_fps.min(m.fps));
+                }
+                (
+                    self.default_width,
+                    self.default_height,
+                    target_fps.min(self.max_fps.max(30)),
+                )
+            }
+            StreamIntent::Photo => {
+                if let Some(m) = self.modes.iter().find(|m| {
+                    !m.is_video && m.width == self.default_width && m.height == self.default_height
+                }) {
+                    return (m.width, m.height, m.fps);
+                }
+                (self.default_width, self.default_height, self.max_fps)
+            }
+        }
     }
 }
 
@@ -160,6 +258,8 @@ pub struct DeviceMeta {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FlashProfile {
     pub led_sysfs_path: String,
+    #[serde(default)]
+    pub microscope_led_sysfs_path: Option<String>,
     pub max_torch_ma: u32,
     pub max_flash_ma: u32,
     pub max_flash_timeout_ms: u32,
@@ -263,5 +363,17 @@ mod tests {
         let front = profile.camera_by_role(CameraRole::Front).unwrap();
         assert_eq!(front.upright_rotation_cw(), 270);
         assert!(front.mirror_preview);
+
+        // Distinct Photo vs. Video mode selection.
+        assert_eq!(
+            main.preferred_mode_for_intent(StreamIntent::Photo),
+            (4096, 3072, 30)
+        );
+        let (vw, vh, vfps) = main.preferred_mode_for_intent(StreamIntent::Video {
+            target_width: 1920,
+            target_height: 1080,
+            target_fps: 60,
+        });
+        assert!(vw >= 1920 && vh >= 1080 && vfps >= 30);
     }
 }

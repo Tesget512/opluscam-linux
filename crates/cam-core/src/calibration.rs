@@ -44,12 +44,149 @@ pub struct ShadingTable {
     pub gains: [[f32; 3]; LSC_NODES],
 }
 
+/// Factory per-unit EEPROM AWB golden-vs-module calibration ratios.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+pub struct EepromAwbCalib {
+    pub unit_rg: f32,
+    pub unit_bg: f32,
+    pub golden_rg: f32,
+    pub golden_bg: f32,
+}
+
+impl EepromAwbCalib {
+    /// Multiplier applied to nominal locus `rg` (`unit_rg / golden_rg`), clamped safely.
+    pub fn rg_scale(&self) -> f32 {
+        if self.golden_rg <= 0.05 || self.unit_rg <= 0.05 {
+            return 1.0;
+        }
+        (self.unit_rg / self.golden_rg).clamp(0.75, 1.35)
+    }
+
+    /// Multiplier applied to nominal locus `bg` (`unit_bg / golden_bg`), clamped safely.
+    pub fn bg_scale(&self) -> f32 {
+        if self.golden_bg <= 0.05 || self.unit_bg <= 0.05 {
+            return 1.0;
+        }
+        (self.unit_bg / self.golden_bg).clamp(0.75, 1.35)
+    }
+}
+
+/// Factory per-unit EEPROM VCM autofocus infinity / macro DAC calibration bounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub struct EepromAfCalib {
+    pub infinity_dac: u32,
+    pub macro_dac: u32,
+    #[serde(default)]
+    pub middle_dac: Option<u32>,
+}
+
+/// Chromatix V3.5 tuning metadata & ISP pipeline parameters loaded alongside
+/// CCM/AWB/LSC tables so algorithms align with stock OEM tuning instead of
+/// arbitrary hardcoded constants.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct ChromatixTuningMeta {
+    pub source: String,
+    pub chromatix_version: String,
+    pub black_level_rggb: [f32; 4],
+    pub luma_nr_strength: f32,
+    pub chroma_nr_strength: f32,
+    pub sharpen_photo: f32,
+    pub sharpen_video: f32,
+    pub saturation_photo: f32,
+    pub saturation_video: f32,
+    pub hue_shift_deg: f32,
+}
+
+impl Default for ChromatixTuningMeta {
+    fn default() -> Self {
+        Self {
+            source: "builtin-physical".into(),
+            chromatix_version: "default".into(),
+            black_level_rggb: [64.0, 64.0, 64.0, 64.0],
+            luma_nr_strength: 0.35,
+            chroma_nr_strength: 0.55,
+            sharpen_photo: 0.34,
+            sharpen_video: 0.24,
+            saturation_photo: 1.10,
+            saturation_video: 1.04,
+            hue_shift_deg: -2.5,
+        }
+    }
+}
+
+/// Parsed subset of OPLUS/QTI factory camera EEPROM binary (`4-0050`/`5-0050`/`6-0052`/`7-0054`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EepromCalibrationData {
+    pub module_id: u8,
+    pub awb: Option<EepromAwbCalib>,
+    pub af: Option<EepromAfCalib>,
+}
+
+/// Parses the standard OPLUS/QTI EEPROM header and AWB calibration block
+/// (`0x20..0x31`: little-endian u16 unit R/Gr/Gb/B + golden R/Gr/Gb/B) with strict
+/// sanity checks so unprogrammed or differently laid-out EEPROMs degrade cleanly.
+pub fn parse_oplus_eeprom_bytes(raw: &[u8]) -> Option<EepromCalibrationData> {
+    if raw.len() < 0x32 {
+        return None;
+    }
+    let module_id = raw[0];
+    if module_id == 0x00 || module_id == 0xff {
+        return None;
+    }
+    let u16_le = |off: usize| -> u16 { u16::from_le_bytes([raw[off], raw[off + 1]]) };
+
+    // OPLUS AWB block at 0x20..0x30: unit (R, Gr, Gb, B) + golden (R, Gr, Gb, B).
+    let ur = u16_le(0x20) as f32;
+    let ugr = u16_le(0x22) as f32;
+    let ugb = u16_le(0x24) as f32;
+    let ub = u16_le(0x26) as f32;
+    let gr = u16_le(0x28) as f32;
+    let ggr = u16_le(0x2a) as f32;
+    let ggb = u16_le(0x2c) as f32;
+    let gb = u16_le(0x2e) as f32;
+
+    let ug = 0.5 * (ugr + ugb);
+    let gg = 0.5 * (ggr + ggb);
+    let awb = if ur > 64.0 && ub > 64.0 && ug > 64.0 && gr > 64.0 && gb > 64.0 && gg > 64.0 {
+        let unit_rg = ur / ug;
+        let unit_bg = ub / ug;
+        let golden_rg = gr / gg;
+        let golden_bg = gb / gg;
+        let rg_ok = (0.20..=1.50).contains(&unit_rg) && (0.20..=1.50).contains(&golden_rg);
+        let bg_ok = (0.20..=1.50).contains(&unit_bg) && (0.20..=1.50).contains(&golden_bg);
+        if rg_ok && bg_ok {
+            Some(EepromAwbCalib {
+                unit_rg,
+                unit_bg,
+                golden_rg,
+                golden_bg,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Some(EepromCalibrationData {
+        module_id,
+        awb,
+        af: None,
+    })
+}
+
 /// Complete color & optical calibration for one physical camera sensor.
 #[derive(Clone, Debug)]
 pub struct SensorCalibration {
     pub locus: Vec<LocusPoint>,
     pub ccms: Vec<CcmEntry>,
     pub shading: Vec<ShadingTable>,
+    pub tuning: ChromatixTuningMeta,
+    pub eeprom_awb: Option<EepromAwbCalib>,
+    pub eeprom_af: Option<EepromAfCalib>,
+    pub photo_tone_points: Option<Vec<(f32, f32)>>,
+    pub video_tone_points: Option<Vec<(f32, f32)>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -60,6 +197,16 @@ struct BraunCalibrationToml {
     ccm: Vec<CcmEntry>,
     #[serde(default)]
     shading: Vec<BraunShadingToml>,
+    #[serde(default)]
+    tuning: Option<ChromatixTuningMeta>,
+    #[serde(default)]
+    eeprom_awb: Option<EepromAwbCalib>,
+    #[serde(default)]
+    eeprom_af: Option<EepromAfCalib>,
+    #[serde(default)]
+    photo_tone_points: Option<Vec<(f32, f32)>>,
+    #[serde(default)]
+    video_tone_points: Option<Vec<(f32, f32)>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -71,36 +218,59 @@ struct BraunShadingToml {
 }
 
 impl SensorCalibration {
-    /// Loads calibration from `/etc/opluscam`, `/etc/braun`, or kernel module tail,
-    /// falling back to realistic physical defaults for `sensor_entity`.
+    /// Loads calibration from `/etc/opluscam/chromatix`, `/etc/opluscam`, `/etc/braun`,
+    /// or kernel module tail, falling back to realistic physical defaults for `sensor_entity`.
     pub fn load_or_default(sensor_entity: &str) -> Self {
+        Self::load_with_eeprom(sensor_entity, None)
+    }
+
+    /// Loads Chromatix/Braun TOML calibration and optionally fuses live factory
+    /// EEPROM bytes (e.g. `/sys/bus/i2c/devices/4-0050/eeprom`) for per-unit AWB/AF.
+    pub fn load_with_eeprom(sensor_entity: &str, eeprom_sysfs_path: Option<&str>) -> Self {
         let short = sensor_entity
             .split_whitespace()
             .next()
             .unwrap_or(sensor_entity)
             .to_ascii_lowercase();
         let candidates = [
+            format!("/etc/opluscam/chromatix/{short}.toml"),
             format!("/etc/opluscam/{short}.toml"),
             format!("/etc/braun/{short}.toml"),
             std::fs::read_to_string("/proc/sys/kernel/osrelease")
                 .map(|r| format!("/usr/lib/modules/{}/braun/{short}.toml", r.trim()))
                 .unwrap_or_default(),
         ];
+        let mut cal = None;
         for path in &candidates {
             if path.is_empty() {
                 continue;
             }
-            if let Some(cal) = Self::try_load_braun_toml(Path::new(path)) {
-                return cal;
+            if let Some(loaded) = Self::try_load_braun_toml(Path::new(path), &short) {
+                cal = Some(loaded);
+                break;
             }
         }
-        Self::default_for_sensor(&short)
+        let mut cal = cal.unwrap_or_else(|| Self::default_for_sensor(&short));
+        if let Some(ep) = eeprom_sysfs_path {
+            if let Ok(bytes) = std::fs::read(ep) {
+                if let Some(parsed) = parse_oplus_eeprom_bytes(&bytes) {
+                    cal.apply_eeprom(&parsed);
+                }
+            }
+        }
+        cal
     }
 
-    fn try_load_braun_toml(path: &Path) -> Option<Self> {
-        let text = std::fs::read_to_string(path).ok()?;
-        let parsed: BraunCalibrationToml = toml::from_str(&text).ok()?;
-        if parsed.ccm.is_empty() && parsed.locus.is_empty() && parsed.shading.is_empty() {
+    /// Parses a Chromatix V3.5 / Braun-compatible TOML calibration string directly.
+    pub fn from_chromatix_toml_str(text: &str, sensor_hint: &str) -> Option<Self> {
+        let parsed: BraunCalibrationToml = toml::from_str(text).ok()?;
+        if parsed.ccm.is_empty()
+            && parsed.locus.is_empty()
+            && parsed.shading.is_empty()
+            && parsed.tuning.is_none()
+            && parsed.eeprom_af.is_none()
+            && parsed.eeprom_awb.is_none()
+        {
             return None;
         }
         let mut shading = Vec::new();
@@ -116,17 +286,82 @@ impl SensorCalibration {
                 shading.push(ShadingTable { ct: s.ct, gains });
             }
         }
-        let mut fallback = Self::default_for_sensor("imx766");
+        let mut cal = Self::default_for_sensor(sensor_hint);
         if parsed.locus.len() >= 2 {
-            fallback.locus = parsed.locus;
+            cal.locus = parsed.locus;
         }
         if !parsed.ccm.is_empty() {
-            fallback.ccms = parsed.ccm;
+            cal.ccms = parsed.ccm;
         }
         if !shading.is_empty() {
-            fallback.shading = shading;
+            cal.shading = shading;
         }
-        Some(fallback)
+        if let Some(tuning) = parsed.tuning {
+            cal.tuning = tuning;
+        }
+        if let Some(awb) = parsed.eeprom_awb {
+            cal.apply_eeprom_awb(awb);
+        }
+        if let Some(af) = parsed.eeprom_af {
+            cal.eeprom_af = Some(af);
+        }
+        if let Some(pts) = parsed.photo_tone_points {
+            if pts.len() >= 4 {
+                cal.photo_tone_points = Some(pts);
+            }
+        }
+        if let Some(pts) = parsed.video_tone_points {
+            if pts.len() >= 4 {
+                cal.video_tone_points = Some(pts);
+            }
+        }
+        Some(cal)
+    }
+
+    fn try_load_braun_toml(path: &Path, sensor_hint: &str) -> Option<Self> {
+        let text = std::fs::read_to_string(path).ok()?;
+        Self::from_chromatix_toml_str(&text, sensor_hint)
+    }
+
+    /// Applies per-unit EEPROM AWB ratio correction onto the Planckian locus and
+    /// stores AF infinity/macro DAC bounds if present.
+    pub fn apply_eeprom(&mut self, data: &EepromCalibrationData) {
+        if self.eeprom_awb.is_none() {
+            if let Some(awb) = data.awb {
+                self.apply_eeprom_awb(awb);
+            }
+        }
+        if self.eeprom_af.is_none() {
+            if let Some(af) = data.af {
+                self.eeprom_af = Some(af);
+            }
+        }
+    }
+
+    fn apply_eeprom_awb(&mut self, awb: EepromAwbCalib) {
+        let rg_s = awb.rg_scale();
+        let bg_s = awb.bg_scale();
+        for pt in &mut self.locus {
+            pt.rg *= rg_s;
+            pt.bg *= bg_s;
+        }
+        self.eeprom_awb = Some(awb);
+    }
+
+    /// Builds the sensor's calibrated Photo tone LUT (Chromatix curve or default).
+    pub fn photo_tone_lut(&self) -> ToneCurveLut {
+        self.photo_tone_points
+            .as_deref()
+            .and_then(ToneCurveLut::from_control_points)
+            .unwrap_or_else(ToneCurveLut::photo)
+    }
+
+    /// Builds the sensor's calibrated Video Rec.709 tone LUT (Chromatix curve or default).
+    pub fn video_tone_lut(&self) -> ToneCurveLut {
+        self.video_tone_points
+            .as_deref()
+            .and_then(ToneCurveLut::from_control_points)
+            .unwrap_or_else(ToneCurveLut::video)
     }
 
     /// Physical per-sensor defaults (multi-CCT CCM + Planckian locus + radial LSC)
@@ -183,6 +418,11 @@ impl SensorCalibration {
                     },
                 ],
                 shading: vec![radial_lsc(5000.0, 2.35, 2.05, 2.15)],
+                tuning: ChromatixTuningMeta::default(),
+                eeprom_awb: None,
+                eeprom_af: None,
+                photo_tone_points: None,
+                video_tone_points: None,
             }
         } else if lower.contains("gc02m1") {
             Self {
@@ -214,6 +454,11 @@ impl SensorCalibration {
                     },
                 ],
                 shading: vec![radial_lsc(5000.0, 1.75, 1.60, 1.68)],
+                tuning: ChromatixTuningMeta::default(),
+                eeprom_awb: None,
+                eeprom_af: None,
+                photo_tone_points: None,
+                video_tone_points: None,
             }
         } else if lower.contains("imx615") {
             Self {
@@ -259,6 +504,11 @@ impl SensorCalibration {
                     },
                 ],
                 shading: vec![radial_lsc(5000.0, 1.95, 1.75, 1.85)],
+                tuning: ChromatixTuningMeta::default(),
+                eeprom_awb: None,
+                eeprom_af: None,
+                photo_tone_points: None,
+                video_tone_points: None,
             }
         } else {
             // Sony IMX766 50MP 1/1.56" main camera (aligned to Sony IMX766/IMX890 spectral response)
@@ -318,6 +568,11 @@ impl SensorCalibration {
                     },
                 ],
                 shading: vec![radial_lsc(5000.0, 2.25, 1.98, 2.08)],
+                tuning: ChromatixTuningMeta::default(),
+                eeprom_awb: None,
+                eeprom_af: None,
+                photo_tone_points: None,
+                video_tone_points: None,
             }
         }
     }
@@ -553,15 +808,18 @@ const VIDEO_TONE_POINTS: [(f32, f32); 14] = [
     (TONE_RANGE, 1.0),
 ];
 
-fn eval_monotone_cubic(points_in: &[(f32, f32); 14], light: f32) -> f32 {
+fn eval_monotone_cubic(points_in: &[(f32, f32)], light: f32) -> f32 {
     let (first_l, first_s) = points_in[0];
     if light <= first_l {
         return (light * first_s / first_l).max(0.0);
     }
-    let pts = points_in.map(|(l, s)| (l.ln(), s.ln()));
+    let pts: Vec<(f32, f32)> = points_in
+        .iter()
+        .map(|&(l, s)| (l.max(1e-6).ln(), s.max(1e-6).ln()))
+        .collect();
     let slopes: Vec<f32> = pts
         .windows(2)
-        .map(|p| (p[1].1 - p[0].1) / (p[1].0 - p[0].0))
+        .map(|p| (p[1].1 - p[0].1) / (p[1].0 - p[0].0).max(1e-6))
         .collect();
     let mut tangents = vec![0.0_f32; pts.len()];
     tangents[0] = slopes[0];
@@ -580,7 +838,7 @@ fn eval_monotone_cubic(points_in: &[(f32, f32); 14], light: f32) -> f32 {
         .position(|p| x <= p[1].0)
         .unwrap_or(pts.len() - 2);
     let ((x0, y0), (x1, y1)) = (pts[idx], pts[idx + 1]);
-    let h = x1 - x0;
+    let h = (x1 - x0).max(1e-6);
     let t = (x - x0) / h;
     let t2 = t * t;
     let t3 = t2 * t;
@@ -606,7 +864,25 @@ impl ToneCurveLut {
         Self::from_points(&VIDEO_TONE_POINTS)
     }
 
-    fn from_points(pts: &[(f32, f32); 14]) -> Self {
+    /// Builds a monotone cubic tone LUT from arbitrary strictly increasing
+    /// Chromatix control points `(linear_in, linear_out)`.
+    pub fn from_control_points(pts: &[(f32, f32)]) -> Option<Self> {
+        if pts.len() < 4 {
+            return None;
+        }
+        for pair in pts.windows(2) {
+            if pair[0].0 <= 0.0
+                || pair[1].0 <= pair[0].0
+                || pair[0].1 <= 0.0
+                || pair[1].1 < pair[0].1
+            {
+                return None;
+            }
+        }
+        Some(Self::from_points(pts))
+    }
+
+    fn from_points(pts: &[(f32, f32)]) -> Self {
         let mut srgb_u8 = Vec::with_capacity(TONE_LUT_LEN);
         srgb_u8.push(0);
         for idx in 1..TONE_LUT_LEN {
@@ -667,5 +943,44 @@ mod tests {
         assert_eq!(lsc.len(), LSC_NODES);
         assert!((lsc[6 * LSC_COLS + 8][1] - 1.0).abs() < 0.05);
         assert!(lsc[0][0] > 1.5);
+    }
+
+    #[test]
+    fn chromatix_toml_and_eeprom_awb_af_fuse_cleanly() {
+        let toml = r#"
+[tuning]
+source = "odm_a-chromatix-v3.5"
+chromatix_version = "3.5"
+sharpen_photo = 0.40
+sharpen_video = 0.22
+
+[eeprom_af]
+infinity_dac = 190
+macro_dac = 780
+middle_dac = 360
+
+[eeprom_awb]
+unit_rg = 0.56
+unit_bg = 0.62
+golden_rg = 0.54
+golden_bg = 0.60
+"#;
+        let cal = SensorCalibration::from_chromatix_toml_str(toml, "imx766").unwrap();
+        assert_eq!(cal.tuning.chromatix_version, "3.5");
+        assert_eq!(cal.eeprom_af.unwrap().infinity_dac, 190);
+        assert_eq!(cal.eeprom_af.unwrap().macro_dac, 780);
+        assert!(cal.eeprom_awb.is_some());
+
+        // Verify raw OPLUS EEPROM AWB parser.
+        let mut bytes = vec![0u8; 64];
+        bytes[0] = 0x05; // module ID
+        let vals: [u16; 8] = [520, 960, 960, 580, 500, 960, 960, 560];
+        for (i, v) in vals.iter().enumerate() {
+            bytes[0x20 + i * 2..0x22 + i * 2].copy_from_slice(&v.to_le_bytes());
+        }
+        let parsed = parse_oplus_eeprom_bytes(&bytes).unwrap();
+        assert_eq!(parsed.module_id, 0x05);
+        let awb = parsed.awb.unwrap();
+        assert!((awb.rg_scale() - 1.04).abs() < 1e-3);
     }
 }

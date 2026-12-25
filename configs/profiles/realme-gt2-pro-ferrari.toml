@@ -10,9 +10,10 @@ media_device_driver = "qcom-camss"
 require_full_link_reset = true
 
 [flash]
-# Stock DT routes rear main, ultrawide, and microscope fill to the same
-# PM8350C MVFLASH dual-channel LED controller.
+# Stock DT routes rear main/ultrawide to `white:flash` and microscope ring LEDs
+# to `white:microscope-torch` on the PM8350C MVFLASH 4-channel controller.
 led_sysfs_path = "/sys/class/leds/white:flash"
+microscope_led_sysfs_path = "/sys/class/leds/white:microscope-torch"
 max_torch_ma = 500
 max_flash_ma = 1500
 max_flash_timeout_ms = 1280
@@ -32,6 +33,8 @@ role = "rear_main"
 sensor_entity = "imx766"
 csiphy_entity = "msm_csiphy1"
 vcm_entity = "ak7375"
+ois_entity = "bu63169"
+eeprom_sysfs_path = "/sys/bus/i2c/devices/4-0050/eeprom"
 facing = "back"
 rotation_ccw = 270
 bayer_order = "RGGB"
@@ -40,11 +43,41 @@ black_level = 64
 white_level = 1000
 default_width = 4096
 default_height = 3072
-max_fps = 30
+hires_width = 8192
+hires_height = 6144
+max_fps = 60
 focal_length_mm = 5.59
 equiv_35mm_mm = 24.0
 aperture_f = 1.8
 supports_2x_crop = true
+
+[[cameras.modes]]
+width = 4096
+height = 3072
+fps = 30
+is_video = false
+supports_pdaf = true
+
+[[cameras.modes]]
+width = 4096
+height = 2304
+fps = 60
+is_video = true
+supports_pdaf = true
+
+[[cameras.modes]]
+width = 2048
+height = 1152
+fps = 60
+is_video = true
+supports_pdaf = true
+
+[[cameras.modes]]
+width = 8192
+height = 6144
+fps = 15
+is_video = false
+supports_pdaf = false
 
 [cameras.analogue_gain]
 m0 = 0
@@ -57,9 +90,9 @@ max_gain = 16.0
 min_position = 0
 max_position = 1023
 default_position = 320
-coarse_step = 80
-fine_step = 16
-settle_frames = 1
+coarse_step = 48
+fine_step = 12
+settle_frames = 2
 
 [[cameras]]
 id = "rear_ultrawide"
@@ -67,6 +100,7 @@ label = "0.6x"
 role = "rear_ultrawide"
 sensor_entity = "s5kjn1"
 csiphy_entity = "msm_csiphy3"
+eeprom_sysfs_path = "/sys/bus/i2c/devices/5-0050/eeprom"
 facing = "back"
 rotation_ccw = 270
 bayer_order = "GRBG"
@@ -113,6 +147,7 @@ label = "Micro"
 role = "rear_microscope"
 sensor_entity = "gc02m1"
 csiphy_entity = "msm_csiphy5"
+eeprom_sysfs_path = "/sys/bus/i2c/devices/6-0052/eeprom"
 facing = "back"
 rotation_ccw = 270
 bayer_order = "RGGB"
@@ -140,6 +175,7 @@ label = "Front"
 role = "front"
 sensor_entity = "imx615"
 csiphy_entity = "msm_csiphy4"
+eeprom_sysfs_path = "/sys/bus/i2c/devices/7-0054/eeprom"
 facing = "front"
 rotation_ccw = 90
 mirror_preview = true
@@ -149,10 +185,28 @@ black_level = 64
 white_level = 1000
 default_width = 3280
 default_height = 2464
-max_fps = 30
+max_fps = 60
 focal_length_mm = 3.23
 equiv_35mm_mm = 26.0
 aperture_f = 2.4
+
+[[cameras.modes]]
+width = 3280
+height = 2464
+fps = 30
+is_video = false
+
+[[cameras.modes]]
+width = 3280
+height = 1856
+fps = 30
+is_video = true
+
+[[cameras.modes]]
+width = 1920
+height = 1080
+fps = 60
+is_video = true
 
 [cameras.analogue_gain]
 m0 = 0

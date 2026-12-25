@@ -7,6 +7,7 @@ pub mod ffmpeg_recorder;
 pub mod gst_runtime;
 pub mod nv12;
 pub mod planner;
+pub mod v4l2_m2m_enc;
 
 use cam_core::VideoCodec;
 use thiserror::Error;
@@ -34,6 +35,11 @@ pub use planner::{
     filter_supported_profiles, plan_recording_session, EncoderBackend, EncoderCapabilities,
     VideoRecordingPlan,
 };
+pub use v4l2_m2m_enc::{
+    compute_m2m_nv12_geometry, probe_v4l2_m2m_encoder, V4l2M2mEncoderInfo, V4l2M2mNv12Geometry,
+};
+#[cfg(target_os = "linux")]
+pub use v4l2_m2m_enc::V4l2M2mEncoder;
 
 #[cfg(test)]
 mod tests {

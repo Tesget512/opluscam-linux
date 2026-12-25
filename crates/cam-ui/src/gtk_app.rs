@@ -24,12 +24,12 @@ use crate::sensor_level::AttitudeMonitor;
 use crate::state::CameraUiState;
 use crate::viewfinder::{DmabufFrameDesc, ViewfinderTransport};
 use cam_backend::{
-    CameraBackend, CaptureControls, MockReplayBackend, MockSceneConfig, V4l2McBackend,
+    CameraBackend, CaptureControls, MockReplayBackend, MockSceneConfig, StreamFormat, V4l2McBackend,
 };
 use cam_core::{
-    AeState, AspectRatio, AwbController, AwbGains, CameraMode, CameraRole, CdafController,
-    ColorFilter, DeviceProfile, FlashMode, FocalPreset, GridStyle, SensorCalibration, StillFormat,
-    VideoCodec, VideoProfile,
+    AeState, AspectRatio, AwbController, AwbGains, CameraMode, CameraRole, ColorFilter,
+    DeviceProfile, FlashMode, FocalPreset, GridStyle, HybridAfController, HybridAfPhase,
+    SensorCalibration, StillFormat, StreamIntent, VideoCodec, VideoProfile,
 };
 use cam_isp::{IspConfig, LensShadingGrid};
 use cam_photo::capture::encode_rgba8_to_jpeg;
@@ -131,6 +131,7 @@ struct LiveFrame {
     iso: u32,
     exposure_us: u64,
     focus_pos: Option<u32>,
+    af_locked: bool,
 }
 
 enum WorkerEvent {
@@ -215,16 +216,75 @@ fn set_pro_btn_text(btn: &gtk4::Button, title: &str, val: &str) {
     }
 }
 
-/// Computes upright preview dimensions matching the active mode's aspect ratio
-/// so Photo (4:3 / 1:1 / 16:9 / Full), Video (16:9), and Movie (21:9) each render
-/// with their true sensor crop and proportions.
-fn preview_dims_for_aspect(aspect: AspectRatio) -> (u32, u32) {
-    match aspect {
-        AspectRatio::Ratio4x3 => (720, 960),
-        AspectRatio::Ratio1x1 => (720, 720),
-        AspectRatio::Ratio16x9 => (540, 960),
-        AspectRatio::Ratio21x9 => (416, 960),
-        AspectRatio::Full => (432, 960),
+/// Computes crisp upright viewfinder dimensions matching the active mode's aspect
+/// ratio. On Adreno 730 Vulkan, renders at native 1080px short-edge density so the
+/// 1440x3216 2K OLED viewfinder is razor-sharp in both Photo (4:3) and Video (16:9).
+fn preview_dims_for_aspect(aspect: AspectRatio, is_vulkan: bool) -> (u32, u32) {
+    if is_vulkan {
+        match aspect {
+            AspectRatio::Ratio4x3 => (1080, 1440),
+            AspectRatio::Ratio1x1 => (1080, 1080),
+            AspectRatio::Ratio16x9 => (1080, 1920),
+            AspectRatio::Ratio21x9 => (824, 1920),
+            AspectRatio::Full => (864, 1920),
+        }
+    } else {
+        match aspect {
+            AspectRatio::Ratio4x3 => (720, 960),
+            AspectRatio::Ratio1x1 => (720, 720),
+            AspectRatio::Ratio16x9 => (540, 960),
+            AspectRatio::Ratio21x9 => (416, 960),
+            AspectRatio::Full => (432, 960),
+        }
+    }
+}
+
+/// Active live video recording backend ordered by zero-copy hardware efficiency:
+/// 1. Native Linux V4L2 M2M `V4L2_MEMORY_DMABUF` directly from Vulkan NV12 ring -> Iris VPU20
+/// 2. Native Linux V4L2 M2M `V4L2_MEMORY_MMAP` direct -> Iris VPU20 (zero raw-NV12 pipe)
+/// 3. Portable `ffmpeg` subprocess fallback (`hevc_v4l2m2m` / `h264_v4l2m2m` / `libx264`)
+enum ActiveRecorder {
+    #[cfg(target_os = "linux")]
+    V4l2Dmabuf {
+        encoder: cam_video::V4l2M2mEncoder,
+        dmabuf_fds: Vec<(i32, usize)>,
+        started_at: Instant,
+    },
+    #[cfg(target_os = "linux")]
+    V4l2Mmap {
+        encoder: cam_video::V4l2M2mEncoder,
+        started_at: Instant,
+    },
+    Ffmpeg(LiveVideoRecorder),
+}
+
+impl ActiveRecorder {
+    fn audio_recorded(&self) -> bool {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::V4l2Dmabuf { encoder, .. } | Self::V4l2Mmap { encoder, .. } => {
+                encoder.audio_recorded()
+            }
+            Self::Ffmpeg(rec) => rec.audio_recorded(),
+        }
+    }
+
+    fn mode_label(&self) -> &'static str {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::V4l2Dmabuf { .. } => "零拷贝硬编",
+            #[cfg(target_os = "linux")]
+            Self::V4l2Mmap { .. } => "V4L2硬编",
+            Self::Ffmpeg(_) => "硬编",
+        }
+    }
+
+    fn finish(self) -> Result<cam_video::RecordingSummary, cam_video::VideoError> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::V4l2Dmabuf { encoder, .. } | Self::V4l2Mmap { encoder, .. } => encoder.finish(),
+            Self::Ffmpeg(rec) => rec.finish(),
+        }
     }
 }
 
@@ -237,12 +297,13 @@ struct CameraRuntime {
     backend: Box<dyn CameraBackend>,
     state: CameraUiState,
     active_role: CameraRole,
-    active_hires: bool,
+    active_intent: StreamIntent,
+    active_stream_fmt: StreamFormat,
     ae: AeState,
     awb: AwbController,
-    cdaf: Option<CdafController>,
+    af: Option<HybridAfController>,
     focus_pos: Option<u32>,
-    recorder: Option<LiveVideoRecorder>,
+    recorder: Option<ActiveRecorder>,
     rec_output_path: Option<PathBuf>,
     rec_first_thumb: Option<SquareThumb>,
     rec_started_at: Option<Instant>,
@@ -255,9 +316,30 @@ struct CameraRuntime {
 }
 
 impl CameraRuntime {
+    fn desired_stream_intent_for(state: &CameraUiState) -> StreamIntent {
+        if state.mode == CameraMode::HiRes {
+            StreamIntent::HiRes
+        } else if state.is_video_shutter() {
+            let vp = if state.mode == CameraMode::Microscope {
+                VideoProfile::hd_720_30(state.video_profile.codec)
+            } else if state.mode == CameraMode::Timelapse {
+                VideoProfile::fhd_1080_30(state.video_profile.codec)
+            } else {
+                state.video_profile
+            };
+            StreamIntent::Video {
+                target_width: vp.width,
+                target_height: vp.height,
+                target_fps: vp.fps,
+            }
+        } else {
+            StreamIntent::Photo
+        }
+    }
+
     fn open_active_camera(&mut self, event_tx: &mpsc::Sender<WorkerEvent>) {
         let role = self.state.focal.target_role();
-        let hires = self.state.mode == CameraMode::HiRes;
+        let intent = Self::desired_stream_intent_for(&self.state);
         let _ = self.backend.stop_stream();
         if let Err(e) = self.backend.select_camera(role) {
             let _ = event_tx.send(WorkerEvent::Toast(format!("切换镜头失败: {e}")));
@@ -266,43 +348,54 @@ impl CameraRuntime {
         let Some(cam) = self.backend.active_camera().cloned() else {
             return;
         };
-        let (w, h) = if hires {
-            match (cam.hires_width, cam.hires_height) {
-                (Some(hw), Some(hh)) => (hw, hh),
-                _ => (cam.default_width, cam.default_height),
+        let fmt = match self.backend.start_stream_for_intent(intent) {
+            Ok(f) => f,
+            Err(e) => {
+                if intent != StreamIntent::Photo {
+                    match self.backend.start_stream_for_intent(StreamIntent::Photo) {
+                        Ok(f) => f,
+                        Err(e2) => {
+                            let _ = event_tx.send(WorkerEvent::Toast(format!(
+                                "启动预览流失败: {e2}"
+                            )));
+                            return;
+                        }
+                    }
+                } else {
+                    let _ = event_tx.send(WorkerEvent::Toast(format!("启动预览流失败: {e}")));
+                    return;
+                }
             }
-        } else {
-            (cam.default_width, cam.default_height)
         };
-        if let Err(e) = self.backend.start_stream(w, h) {
-            if hires {
-                let _ = self
-                    .backend
-                    .start_stream(cam.default_width, cam.default_height);
-            } else {
-                let _ = event_tx.send(WorkerEvent::Toast(format!("启动预览流失败: {e}")));
-                return;
-            }
-        }
         self.active_role = role;
-        self.active_hires = hires;
+        self.active_intent = intent;
+        self.active_stream_fmt = fmt;
         self.ae = AeState::new(cam.analogue_gain.max_gain);
         if self.state.mode == CameraMode::Night {
             self.ae.configure_night_mode();
         } else {
-            self.ae
-                .configure_pipeline(self.state.is_video_shutter(), self.state.video_profile.fps);
+            self.ae.configure_pipeline(
+                self.state.is_video_shutter(),
+                fmt.fps.max(self.state.video_profile.fps),
+            );
         }
-        let cal = SensorCalibration::load_or_default(&cam.sensor_entity);
+        let cal = SensorCalibration::load_with_eeprom(
+            &cam.sensor_entity,
+            cam.eeprom_sysfs_path.as_deref(),
+        );
+        let eeprom_af = cal.eeprom_af;
         self.awb = AwbController::new(cal);
-        self.cdaf = cam.focus.clone().map(CdafController::new);
-        self.focus_pos = cam.focus.as_ref().map(|f| f.default_position);
+        self.af = cam
+            .focus
+            .as_ref()
+            .map(|f| HybridAfController::from_profile(f, eeprom_af));
+        self.focus_pos = self.af.as_ref().map(HybridAfController::current_position);
         if self.state.mode == CameraMode::Macro {
-            if let Some(cdaf) = &mut self.cdaf {
-                self.focus_pos = Some(cdaf.trigger_macro());
+            if let Some(af) = &mut self.af {
+                self.focus_pos = Some(af.trigger_macro());
             }
-        } else if let Some(cdaf) = &mut self.cdaf {
-            self.focus_pos = Some(cdaf.trigger());
+        } else if let Some(af) = &mut self.af {
+            self.focus_pos = Some(af.trigger());
         }
         self.apply_controls();
     }
@@ -564,14 +657,21 @@ impl CameraRuntime {
         );
     }
 
-    fn toggle_recording(&mut self, rotation_deg: u32, event_tx: &mpsc::Sender<WorkerEvent>) {
+    fn toggle_recording(
+        &mut self,
+        rotation_deg: u32,
+        isp: &mut PreviewIspEngine,
+        event_tx: &mpsc::Sender<WorkerEvent>,
+    ) {
         if let Some(rec) = self.recorder.take() {
             let saved_path = self.rec_output_path.take();
             let first_thumb = self.rec_first_thumb.take();
             self.rec_started_at = None;
             self.last_timelapse_push = None;
             let _ = event_tx.send(WorkerEvent::RecordingState(false));
-            match rec.finish() {
+            let finish_res = rec.finish();
+            isp.release_nv12_dmabuf_pool();
+            match finish_res {
                 Ok(sum) => {
                     let mb = sum.bytes_on_disk as f64 / (1024.0 * 1024.0);
                     let aud_tag = if sum.audio_recorded {
@@ -618,13 +718,60 @@ impl CameraRuntime {
             with_audio: self.state.audio_enabled && self.state.mode != CameraMode::Timelapse,
             rotation_deg,
         };
-        match LiveVideoRecorder::start_with_options(&path, &opts) {
+
+        // 1. Prefer zero-copy Vulkan DMA-BUF -> Iris VPU20 (/dev/video1) V4L2 M2M encoder.
+        let mut started: Option<ActiveRecorder> = None;
+        #[cfg(target_os = "linux")]
+        if isp.supports_nv12_dmabuf() {
+            if let Ok(enc) = cam_video::V4l2M2mEncoder::open(&path, &opts, true) {
+                let g = enc.geometry();
+                match isp.prepare_nv12_dmabuf_pool(
+                    g.visible_width,
+                    g.visible_height,
+                    g.stride_bytes,
+                    g.aligned_height,
+                    g.slot_count,
+                ) {
+                    Ok(dmabuf_fds) => {
+                        started = Some(ActiveRecorder::V4l2Dmabuf {
+                            encoder: enc,
+                            dmabuf_fds,
+                            started_at: Instant::now(),
+                        });
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "opluscam: Vulkan DMA-BUF NV12 pool unavailable ({e}), falling back"
+                        );
+                        drop(enc);
+                    }
+                }
+            }
+        }
+        // 2. Fallback: native V4L2 M2M MMAP encoder (eliminates raw-NV12 ffmpeg pipe).
+        #[cfg(target_os = "linux")]
+        if started.is_none() {
+            if let Ok(enc) = cam_video::V4l2M2mEncoder::open(&path, &opts, false) {
+                started = Some(ActiveRecorder::V4l2Mmap {
+                    encoder: enc,
+                    started_at: Instant::now(),
+                });
+            }
+        }
+        // 3. Portable fallback: ffmpeg subprocess (`hevc_v4l2m2m` / `h264_v4l2m2m` / `libx264`).
+        let recorder_res = match started {
+            Some(r) => Ok(r),
+            None => LiveVideoRecorder::start_with_options(&path, &opts).map(ActiveRecorder::Ffmpeg),
+        };
+
+        match recorder_res {
             Ok(rec) => {
                 let aud = if rec.audio_recorded() {
                     ""
                 } else {
                     " (静音)"
                 };
+                let mode_tag = rec.mode_label();
                 self.recorder = Some(rec);
                 self.rec_output_path = Some(path);
                 self.rec_first_thumb = None;
@@ -632,8 +779,9 @@ impl CameraRuntime {
                 self.last_timelapse_push = None;
                 let _ = event_tx.send(WorkerEvent::RecordingState(true));
                 let _ = event_tx.send(WorkerEvent::Toast(format!(
-                    "开始录制 {}{}",
+                    "开始录制 {} · {}{}",
                     vp.short_label(),
+                    mode_tag,
                     aud
                 )));
             }
@@ -665,17 +813,24 @@ fn spawn_camera_worker(
         };
         let mut isp = PreviewIspEngine::auto();
         let backend_label = isp.backend_label();
+        let is_vulkan_isp = isp.is_vulkan();
         let initial_role = initial_state.focal.target_role();
+        let initial_intent = CameraRuntime::desired_stream_intent_for(&initial_state);
 
         let mut rt = CameraRuntime {
             profile,
             backend,
             state: initial_state,
             active_role: initial_role,
-            active_hires: false,
+            active_intent: initial_intent,
+            active_stream_fmt: StreamFormat {
+                width: 4080,
+                height: 3060,
+                fps: 30,
+            },
             ae: AeState::new(16.0),
             awb: AwbController::new(SensorCalibration::default_for_sensor("imx766")),
-            cdaf: None,
+            af: None,
             focus_pos: None,
             recorder: None,
             rec_output_path: None,
@@ -694,8 +849,10 @@ fn spawn_camera_worker(
             while let Ok(cmd) = cmd_rx.try_recv() {
                 match cmd {
                     WorkerCommand::SyncState(new_st) => {
-                        let need_reopen = new_st.focal.target_role() != rt.active_role
-                            || (new_st.mode == CameraMode::HiRes) != rt.active_hires;
+                        let new_intent = CameraRuntime::desired_stream_intent_for(&new_st);
+                        let need_reopen = rt.recorder.is_none()
+                            && (new_st.focal.target_role() != rt.active_role
+                                || new_intent != rt.active_intent);
                         let entered_macro =
                             new_st.mode == CameraMode::Macro && rt.state.mode != CameraMode::Macro;
                         let mode_changed = new_st.is_video_shutter() != rt.state.is_video_shutter()
@@ -717,8 +874,8 @@ fn spawn_camera_worker(
                                 }
                             }
                             if entered_macro {
-                                if let Some(cdaf) = &mut rt.cdaf {
-                                    rt.focus_pos = Some(cdaf.trigger_macro());
+                                if let Some(af) = &mut rt.af {
+                                    rt.focus_pos = Some(af.trigger_macro());
                                 }
                             }
                             rt.apply_controls();
@@ -726,11 +883,11 @@ fn spawn_camera_worker(
                     }
                     WorkerCommand::TapFocus { x, y } => {
                         rt.state.set_tap_focus(x, y);
-                        if let Some(cdaf) = &mut rt.cdaf {
+                        if let Some(af) = &mut rt.af {
                             rt.focus_pos = Some(if rt.state.mode == CameraMode::Macro {
-                                cdaf.trigger_macro()
+                                af.trigger_macro()
                             } else {
-                                cdaf.trigger()
+                                af.trigger()
                             });
                             rt.apply_controls();
                         }
@@ -739,7 +896,7 @@ fn spawn_camera_worker(
                         rt.capture_still(&event_tx);
                     }
                     WorkerCommand::ToggleRecording { rotation_deg } => {
-                        rt.toggle_recording(rotation_deg, &event_tx);
+                        rt.toggle_recording(rotation_deg, &mut isp, &event_tx);
                     }
                     WorkerCommand::VideoSnapshot => {
                         rt.pending_video_snap = true;
@@ -748,6 +905,7 @@ fn spawn_camera_worker(
                         if let Some(rec) = rt.recorder.take() {
                             let _ = rec.finish();
                         }
+                        isp.release_nv12_dmabuf_pool();
                         let _ = rt.backend.apply_controls(&CaptureControls {
                             flash_mode: FlashMode::Off,
                             torch_ratio: 0.0,
@@ -772,7 +930,7 @@ fn spawn_camera_worker(
                 .active_camera()
                 .map_or(90, |c| c.upright_rotation_cw());
             let aspect = rt.state.effective_aspect();
-            let (pw, ph) = preview_dims_for_aspect(aspect);
+            let (pw, ph) = preview_dims_for_aspect(aspect, is_vulkan_isp);
             let is_video_pipe = rt.state.is_video_shutter();
             let cfg = rt.build_isp_config(cam_rot, false);
 
@@ -791,20 +949,89 @@ fn spawn_camera_worker(
             };
 
             let t0 = Instant::now();
-            // Single-upload dual-dispatch when recording: eliminates redundant 16 MiB RAW upload!
-            let (out, rec_nv12) = if should_push_video {
-                let (vw, vh) = rt
-                    .recorder
-                    .as_ref()
-                    .map_or((1920, 1080), LiveVideoRecorder::dimensions);
+            let mut rec_push_err: Option<cam_video::VideoError> = None;
+            let mut rec_pushed = false;
+
+            // Zero-copy Vulkan DMA-BUF -> Iris VPU20 OR single-upload dual-dispatch NV12 fallback.
+            let out = if should_push_video {
                 let vcfg = rt.build_isp_config(0, true);
-                match isp.process_preview_and_nv12(&raw, &cfg, pw, ph, &vcfg, vw, vh) {
-                    Ok((o, nv12)) => (o, Some(nv12)),
-                    Err(_) => continue,
+                match rt.recorder.as_mut() {
+                    #[cfg(target_os = "linux")]
+                    Some(ActiveRecorder::V4l2Dmabuf {
+                        encoder,
+                        dmabuf_fds,
+                        started_at,
+                    }) => match encoder.acquire_output_slot() {
+                        Ok(slot) => match isp.process_preview_and_nv12_dmabuf(
+                            &raw, &cfg, pw, ph, &vcfg, slot,
+                        ) {
+                            Ok((o, bytesused)) => {
+                                if let Some(&(fd, _)) = dmabuf_fds.get(slot) {
+                                    let pts_us = started_at.elapsed().as_micros() as u64;
+                                    match encoder.submit_dmabuf_slot(slot, fd, bytesused, pts_us) {
+                                        Ok(()) => rec_pushed = true,
+                                        Err(e) => rec_push_err = Some(e),
+                                    }
+                                }
+                                o
+                            }
+                            Err(_) => continue,
+                        },
+                        Err(e) => {
+                            rec_push_err = Some(e);
+                            match isp.process_preview_exact(&raw, &cfg, pw, ph) {
+                                Ok(o) => o,
+                                Err(_) => continue,
+                            }
+                        }
+                    },
+                    #[cfg(target_os = "linux")]
+                    Some(ActiveRecorder::V4l2Mmap {
+                        encoder,
+                        started_at,
+                    }) => {
+                        let g = encoder.geometry();
+                        match isp.process_preview_and_nv12(
+                            &raw,
+                            &cfg,
+                            pw,
+                            ph,
+                            &vcfg,
+                            g.visible_width,
+                            g.visible_height,
+                        ) {
+                            Ok((o, nv12)) => {
+                                let pts_us = started_at.elapsed().as_micros() as u64;
+                                match encoder.submit_mmap_nv12(&nv12, pts_us) {
+                                    Ok(()) => rec_pushed = true,
+                                    Err(e) => rec_push_err = Some(e),
+                                }
+                                o
+                            }
+                            Err(_) => continue,
+                        }
+                    }
+                    Some(ActiveRecorder::Ffmpeg(rec)) => {
+                        let (vw, vh) = rec.dimensions();
+                        match isp.process_preview_and_nv12(&raw, &cfg, pw, ph, &vcfg, vw, vh) {
+                            Ok((o, nv12)) => {
+                                match rec.push_nv12_owned(nv12) {
+                                    Ok(()) => rec_pushed = true,
+                                    Err(e) => rec_push_err = Some(e),
+                                }
+                                o
+                            }
+                            Err(_) => continue,
+                        }
+                    }
+                    None => match isp.process_preview_exact(&raw, &cfg, pw, ph) {
+                        Ok(o) => o,
+                        Err(_) => continue,
+                    },
                 }
             } else {
                 match isp.process_preview_exact(&raw, &cfg, pw, ph) {
-                    Ok(o) => (o, None),
+                    Ok(o) => o,
                     Err(_) => continue,
                 }
             };
@@ -814,10 +1041,12 @@ fn spawn_camera_worker(
                 rt.ae.update(&out.stats, rt.state.pro.ev_bias);
                 rt.awb.update(&out.stats, is_video_pipe);
                 if rt.state.pro.manual_focus_pos.is_none() {
-                    if let Some(cdaf) = &mut rt.cdaf {
-                        if let Some(next_pos) = cdaf.step_frame(out.stats.sharpness) {
+                    if let Some(af) = &mut rt.af {
+                        if let Some(next_pos) =
+                            af.step_frame(out.stats.sharpness, out.stats.mean_luma)
+                        {
                             rt.focus_pos = Some(next_pos);
-                        } else if let Some(caf_pos) = cdaf.observe_caf(
+                        } else if let Some(caf_pos) = af.observe_caf(
                             out.stats.mean_luma,
                             out.stats.sharpness,
                             rt.state.mode == CameraMode::Macro,
@@ -829,26 +1058,23 @@ fn spawn_camera_worker(
                 rt.apply_controls();
             }
 
-            if let Some(nv12) = rec_nv12 {
+            if rec_pushed {
                 if rt.rec_first_thumb.is_none() {
                     rt.rec_first_thumb =
                         SquareThumb::from_rgba(&out.rgba8, out.width, out.height, 128);
                 }
-                let push_err = if let Some(rec) = &mut rt.recorder {
-                    rec.push_nv12_owned(nv12).err()
-                } else {
-                    None
-                };
-                if let Some(e) = push_err {
-                    let _ = event_tx.send(WorkerEvent::Toast(format!("录像中断: {e}")));
-                    if let Some(rec) = rt.recorder.take() {
-                        let _ = rec.finish();
-                    }
-                    rt.rec_started_at = None;
-                    let _ = event_tx.send(WorkerEvent::RecordingState(false));
-                } else if rt.state.mode == CameraMode::Timelapse {
+                if rt.state.mode == CameraMode::Timelapse {
                     rt.last_timelapse_push = Some(Instant::now());
                 }
+            }
+            if let Some(e) = rec_push_err {
+                let _ = event_tx.send(WorkerEvent::Toast(format!("录像中断: {e}")));
+                if let Some(rec) = rt.recorder.take() {
+                    let _ = rec.finish();
+                }
+                isp.release_nv12_dmabuf_pool();
+                rt.rec_started_at = None;
+                let _ = event_tx.send(WorkerEvent::RecordingState(false));
             }
 
             if rt.recorder.is_some() && rt.pending_video_snap {
@@ -872,19 +1098,29 @@ fn spawn_camera_worker(
             }
 
             let iso = (rt.ae.analogue_gain * 100.0).round() as u32;
+            let af_locked = rt.af.as_ref().is_some_and(HybridAfController::is_locked);
+            let af_tag = match rt.af.as_ref().map(HybridAfController::phase) {
+                Some(HybridAfPhase::Locked) => {
+                    format!("AF:LOCK({})", rt.focus_pos.unwrap_or(0))
+                }
+                Some(HybridAfPhase::Idle) | None => "AF:FF".into(),
+                Some(_) => format!("AF:SCAN({})", rt.focus_pos.unwrap_or(0)),
+            };
             let hud = format!(
-                "{} | {} | {}x{} {:.1}fps ({:.1}ms) | ISO {} {} dig:{:.1}x {:.0}K | {:?}",
+                "{} | {} {}x{}@{} | VF {}x{} {:.1}fps ({:.1}ms) | ISO {} {} {:.0}K | {}",
                 backend_label,
                 rt.state.mode.label(),
+                rt.active_stream_fmt.width,
+                rt.active_stream_fmt.height,
+                rt.active_stream_fmt.fps,
                 out.width,
                 out.height,
                 rt.measured_fps,
                 isp_ms,
                 iso,
                 format_shutter_speed(rt.ae.exposure_us),
-                rt.ae.digital_gain,
                 rt.awb.shown_ct,
-                aspect,
+                af_tag,
             );
             let frame = LiveFrame {
                 width: out.width,
@@ -897,6 +1133,7 @@ fn spawn_camera_worker(
                 iso,
                 exposure_us: rt.ae.exposure_us,
                 focus_pos: rt.focus_pos,
+                af_locked,
             };
             if let Ok(mut slot) = latest_frame.lock() {
                 *slot = Some(frame);
@@ -3075,7 +3312,11 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
                         frame.height,
                     );
                     picture.set_paintable(Some(&tex));
-                    hud_state.borrow_mut().histogram = frame.histogram;
+                    {
+                        let mut hs = hud_state.borrow_mut();
+                        hs.histogram = frame.histogram;
+                        hs.af_locked = frame.af_locked;
+                    }
                     debug_hud_lbl.set_text(&frame.hud);
 
                     if frame.recording {
@@ -3116,6 +3357,44 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
                 hud_area.queue_draw();
                 glib::ControlFlow::Continue
             });
+        }
+
+        // Denial System Back Gesture (XF86Back / KEY_BACK 158) & Escape Priority Stack:
+        //   1. Dismiss Gallery info sheet / armed delete / fullscreen Gallery overlay
+        //   2. Close active top/mode drawer (VideoSpec / Filters / TopMore / MoreModes)
+        //   3. Close active Pro manual slider drawer
+        //   4. Cleanly stop recording, CAMSS stream, VCM, and flash, then close window
+        {
+            let back_ctrl = gtk4::EventControllerKey::new();
+            back_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
+            let viewer_b = gallery_viewer.clone();
+            let drawer_b = Rc::clone(&active_drawer);
+            let pro_param_b = Rc::clone(&active_pro_param);
+            let pro_slider_b = pro_slider_row.clone();
+            let refresh_b = Rc::clone(&refresh_ui);
+            let win_b = window.clone();
+            back_ctrl.connect_key_pressed(move |_, key, _, _| {
+                if matches!(key, gdk::Key::Back | gdk::Key::Escape) {
+                    if viewer_b.handle_back() {
+                        return glib::Propagation::Stop;
+                    }
+                    if *drawer_b.borrow() != ActiveDrawer::None {
+                        *drawer_b.borrow_mut() = ActiveDrawer::None;
+                        refresh_b();
+                        return glib::Propagation::Stop;
+                    }
+                    if pro_param_b.get().is_some() {
+                        pro_param_b.set(None);
+                        pro_slider_b.set_visible(false);
+                        refresh_b();
+                        return glib::Propagation::Stop;
+                    }
+                    win_b.close();
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
+            });
+            window.add_controller(back_ctrl);
         }
 
         // Clean Shutdown

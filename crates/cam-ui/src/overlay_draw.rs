@@ -18,6 +18,7 @@ pub struct HudOverlayState {
     pub histogram: [u32; 256],
     pub focus_point: Option<(f32, f32)>,
     pub focus_shown_at: Option<Instant>,
+    pub af_locked: bool,
     pub ae_af_locked: bool,
     pub ev_bias: f32,
     pub countdown_value: Option<u32>,
@@ -37,6 +38,7 @@ impl Default for HudOverlayState {
             histogram: [0; 256],
             focus_point: None,
             focus_shown_at: None,
+            af_locked: false,
             ae_af_locked: false,
             ev_bias: 0.0,
             countdown_value: None,
@@ -164,7 +166,13 @@ pub fn draw_hud_overlay(cr: &cairo::Context, width: f64, height: f64, hud: &HudO
             let anim = (1.0 - (age * 6.0).min(1.0)) * 10.0;
             let half = 30.0 + anim;
 
-            cr.set_source_rgba(1.0, 0.784, 0.0, alpha);
+            // Crisp emerald-green ring when Hybrid AF converges & locks; Realme Yellow
+            // while actively scanning or when AE/AF is manually locked.
+            if hud.af_locked && !hud.ae_af_locked {
+                cr.set_source_rgba(0.18, 0.90, 0.42, alpha);
+            } else {
+                cr.set_source_rgba(1.0, 0.784, 0.0, alpha);
+            }
             cr.set_line_width(2.0);
             cr.rectangle(px - half, py - half, half * 2.0, half * 2.0);
             let _ = cr.stroke();

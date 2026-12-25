@@ -1,4 +1,4 @@
-use crate::calibration::{apply_color_look, SensorCalibration};
+use crate::calibration::{apply_color_look, EepromAfCalib, SensorCalibration};
 use crate::profile::FocusProfile;
 
 /// 16x12 metering & AWB grid dimensions (matching GPU-ISP statistics buffer).
@@ -209,8 +209,16 @@ impl AwbController {
                 g: 1.0,
                 b: (1.0 / lbg.max(0.1)).clamp(0.85, 3.4),
             };
-            let sat = if is_video { 1.04 } else { 1.10 };
-            self.ccm = apply_color_look(self.calibration.ccm_at(self.shown_ct), sat, -2.5);
+            let sat = if is_video {
+                self.calibration.tuning.saturation_video
+            } else {
+                self.calibration.tuning.saturation_photo
+            };
+            self.ccm = apply_color_look(
+                self.calibration.ccm_at(self.shown_ct),
+                sat,
+                self.calibration.tuning.hue_shift_deg,
+            );
         } else {
             let tr = (1.0 / rg).clamp(0.85, 3.2);
             let tb = (1.0 / bg).clamp(0.85, 3.2);
@@ -220,8 +228,16 @@ impl AwbController {
     }
 
     pub fn ccm_for_kelvin(&self, kelvin: u32, is_video: bool) -> [[f32; 3]; 3] {
-        let sat = if is_video { 1.04 } else { 1.10 };
-        apply_color_look(self.calibration.ccm_at(kelvin as f32), sat, -2.5)
+        let sat = if is_video {
+            self.calibration.tuning.saturation_video
+        } else {
+            self.calibration.tuning.saturation_photo
+        };
+        apply_color_look(
+            self.calibration.ccm_at(kelvin as f32),
+            sat,
+            self.calibration.tuning.hue_shift_deg,
+        )
     }
 }
 
@@ -534,6 +550,445 @@ impl CdafController {
     }
 }
 
+/// Optional Phase-Detection Autofocus (PDAF) phase-error hint produced by
+/// IMX766 2x1 OCL / QPD embedded data or kernel metadata.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PdafHint {
+    /// Signed lens DAC delta (`> 0` moves closer/macro, `< 0` moves toward infinity).
+    pub defocus_dac: i32,
+    /// Normalized confidence in `[0.0, 1.0]`. Values `>= 0.55` trigger direct jump.
+    pub confidence: f32,
+}
+
+/// Calibrated VCM autofocus travel bounds fused from `FocusProfile` + factory EEPROM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AfCalibration {
+    pub infinity_dac: u32,
+    pub macro_dac: u32,
+    pub middle_dac: u32,
+    pub coarse_step: u32,
+    pub fine_step: u32,
+    /// Minimum frames to wait after moving the VCM so the CAMSS 4-buffer ring settles.
+    pub settle_frames: u32,
+}
+
+impl AfCalibration {
+    pub fn from_profile(profile: &FocusProfile, eeprom: Option<EepromAfCalib>) -> Self {
+        let (inf, mac, mid) = match eeprom {
+            Some(ep) if ep.macro_dac > ep.infinity_dac + 40 => {
+                let lo = ep
+                    .infinity_dac
+                    .saturating_sub(24)
+                    .clamp(profile.min_position, profile.max_position);
+                let hi = ep
+                    .macro_dac
+                    .saturating_add(24)
+                    .clamp(lo + 40, profile.max_position);
+                let mid = ep
+                    .middle_dac
+                    .unwrap_or((lo + hi) / 2)
+                    .clamp(lo, hi);
+                (lo, hi, mid)
+            }
+            _ => {
+                // Trim dead mechanical stop zones (~12% at infinity, ~5% at macro) when uncalibrated.
+                let span = profile.max_position.saturating_sub(profile.min_position);
+                let lo = profile.min_position + (span * 12) / 100;
+                let hi = profile.max_position.saturating_sub((span * 5) / 100).max(lo + 40);
+                let mid = profile.default_position.clamp(lo, hi);
+                (lo, hi, mid)
+            }
+        };
+        Self {
+            infinity_dac: inf,
+            macro_dac: mac,
+            middle_dac: mid,
+            coarse_step: profile.coarse_step.clamp(24, 64),
+            fine_step: profile.fine_step.clamp(6, 16),
+            settle_frames: profile.settle_frames.max(2),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HybridAfPhase {
+    Idle,
+    /// Probing local direction (`center`, `+step`, `-step`) from current lens position.
+    ProbeDirection,
+    /// Adaptive directional hill-climb with early peak detection.
+    HillClimb,
+    /// Full-range fallback sweep when local scene contrast was flat.
+    FullScan,
+    /// Direct PDAF jump waiting to settle before tight fine-CDAF verification.
+    PdafJump,
+    /// Fine bracket sweep around the coarse/PDAF peak + 3-point parabolic vertex lock.
+    FineBracket,
+    /// Focus converged and monitoring CAF hysteresis.
+    Locked,
+}
+
+/// Hybrid PDAF + EEPROM-bounded Hill-Climb + Parabolic Fine-CDAF autofocus controller.
+///
+/// Solves the three failure modes of naive full-range sweeps on SM8450 CAMSS:
+/// 1. Accounts for 4-buffer V4L2 ring latency (`settle_frames >= 2`) so sharpness is
+///    never attributed to the wrong lens position.
+/// 2. Starts from the current lens position with directional hill-climb + early peak
+///    stop (and instant PDAF jump when available), locking 3x faster than `0..1023`.
+/// 3. Uses 3-point parabolic vertex interpolation and CAF cooldown + hysteresis to
+///    prevent hunting.
+#[derive(Clone, Debug)]
+pub struct HybridAfController {
+    cal: AfCalibration,
+    phase: HybridAfPhase,
+    current_pos: u32,
+    range_lo: u32,
+    range_hi: u32,
+    settle_remaining: u32,
+    // Directional probe state: (center_pos, center_s, plus_s, minus_s, step_idx)
+    probe_center: u32,
+    probe_scores: [(u32, f64); 3],
+    probe_idx: usize,
+    // Hill-climb / scan state
+    climb_dir: i32,
+    climb_step: u32,
+    best_pos: u32,
+    best_sharpness: f64,
+    min_sharpness: f64,
+    decline_count: u32,
+    // Fine bracket state (stores samples for 3-point parabolic vertex interpolation)
+    fine_samples: Vec<(u32, f64)>,
+    fine_end: u32,
+    // CAF lock + hysteresis state
+    locked_sharpness: f64,
+    locked_luma: f32,
+    caf_cooldown: u32,
+    caf_trigger_frames: u32,
+}
+
+impl HybridAfController {
+    pub fn new(cal: AfCalibration) -> Self {
+        let start = cal.middle_dac.clamp(cal.infinity_dac, cal.macro_dac);
+        Self {
+            cal,
+            phase: HybridAfPhase::Idle,
+            current_pos: start,
+            range_lo: cal.infinity_dac,
+            range_hi: cal.macro_dac,
+            settle_remaining: 0,
+            probe_center: start,
+            probe_scores: [(start, 0.0); 3],
+            probe_idx: 0,
+            climb_dir: 1,
+            climb_step: cal.coarse_step,
+            best_pos: start,
+            best_sharpness: -1.0,
+            min_sharpness: f64::MAX,
+            decline_count: 0,
+            fine_samples: Vec::with_capacity(16),
+            fine_end: start,
+            locked_sharpness: 0.0,
+            locked_luma: 0.0,
+            caf_cooldown: 0,
+            caf_trigger_frames: 0,
+        }
+    }
+
+    pub fn from_profile(profile: &FocusProfile, eeprom: Option<EepromAfCalib>) -> Self {
+        Self::new(AfCalibration::from_profile(profile, eeprom))
+    }
+
+    pub fn phase(&self) -> HybridAfPhase {
+        self.phase
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.phase == HybridAfPhase::Locked
+    }
+
+    pub fn current_position(&self) -> u32 {
+        self.current_pos
+    }
+
+    pub fn calibration(&self) -> AfCalibration {
+        self.cal
+    }
+
+    /// Triggers fast directional hybrid AF over the calibrated infinity..macro range.
+    pub fn trigger(&mut self) -> u32 {
+        self.trigger_bounded(self.cal.infinity_dac, self.cal.macro_dac)
+    }
+
+    /// Triggers close-range macro AF in the upper half of calibrated VCM travel.
+    pub fn trigger_macro(&mut self) -> u32 {
+        let span = self.cal.macro_dac.saturating_sub(self.cal.infinity_dac);
+        let lo = self.cal.infinity_dac + (span * 52) / 100;
+        self.trigger_bounded(lo, self.cal.macro_dac)
+    }
+
+    /// Triggers directional hill-climb AF bounded to `[lo, hi]`.
+    pub fn trigger_bounded(&mut self, lo: u32, hi: u32) -> u32 {
+        self.range_lo = lo.clamp(self.cal.infinity_dac, self.cal.macro_dac);
+        self.range_hi = hi.clamp(self.range_lo, self.cal.macro_dac);
+        let center = self.current_pos.clamp(self.range_lo, self.range_hi);
+        self.phase = HybridAfPhase::ProbeDirection;
+        self.probe_center = center;
+        self.probe_idx = 0;
+        self.best_pos = center;
+        self.best_sharpness = -1.0;
+        self.min_sharpness = f64::MAX;
+        self.decline_count = 0;
+        self.caf_trigger_frames = 0;
+        self.current_pos = center;
+        self.settle_remaining = self.cal.settle_frames;
+        self.current_pos
+    }
+
+    /// Consumes a kernel/embedded PDAF phase-error estimate. When confidence is
+    /// sufficient (`>= 0.55`), jumps directly to the predicted focal plane and
+    /// runs a tight fine-CDAF verification bracket instead of coarse sweeping.
+    pub fn feed_pdaf_hint(&mut self, hint: PdafHint) -> Option<u32> {
+        if hint.confidence < 0.55 {
+            return None;
+        }
+        let target = (self.current_pos as i32 + hint.defocus_dac)
+            .clamp(self.range_lo as i32, self.range_hi as i32) as u32;
+        if self.phase == HybridAfPhase::Locked
+            && target.abs_diff(self.current_pos) <= self.cal.fine_step
+        {
+            return None;
+        }
+        self.phase = HybridAfPhase::PdafJump;
+        self.best_pos = target;
+        self.best_sharpness = -1.0;
+        self.current_pos = target;
+        self.settle_remaining = self.cal.settle_frames;
+        Some(target)
+    }
+
+    /// Continuous Autofocus (CAF) observer with post-lock cooldown and sustained-change
+    /// hysteresis so small hand tremor or noise ripples never trigger focus hunting.
+    pub fn observe_caf(&mut self, luma: f32, sharpness: f64, is_macro: bool) -> Option<u32> {
+        if self.phase != HybridAfPhase::Locked {
+            return None;
+        }
+        if self.caf_cooldown > 0 {
+            self.caf_cooldown -= 1;
+            if self.locked_sharpness <= 1e-4 && sharpness > 1e-4 {
+                self.locked_sharpness = sharpness;
+                self.locked_luma = luma;
+            }
+            return None;
+        }
+        if self.locked_sharpness <= 1e-4 {
+            self.locked_sharpness = sharpness.max(1e-3);
+            self.locked_luma = luma;
+            return None;
+        }
+        let sharp_drop = sharpness < self.locked_sharpness * 0.65;
+        let sharp_jump = sharpness > self.locked_sharpness * 1.65;
+        let luma_shift = (luma - self.locked_luma).abs() > 0.14;
+        if sharp_drop || sharp_jump || luma_shift {
+            self.caf_trigger_frames += 1;
+            if self.caf_trigger_frames >= 10 {
+                self.caf_trigger_frames = 0;
+                return Some(if is_macro {
+                    self.trigger_macro()
+                } else {
+                    self.trigger()
+                });
+            }
+        } else {
+            self.caf_trigger_frames = self.caf_trigger_frames.saturating_sub(1);
+        }
+        None
+    }
+
+    fn begin_fine_bracket(&mut self, center: u32, half_window: u32) -> u32 {
+        let start = center.saturating_sub(half_window).max(self.range_lo);
+        let end = (center + half_window).min(self.range_hi);
+        self.phase = HybridAfPhase::FineBracket;
+        self.fine_samples.clear();
+        self.fine_end = end;
+        self.best_pos = center.clamp(start, end);
+        self.best_sharpness = -1.0;
+        self.current_pos = start;
+        self.settle_remaining = self.cal.settle_frames;
+        start
+    }
+
+    fn parabolic_peak(&self) -> u32 {
+        if self.fine_samples.is_empty() {
+            return self.best_pos;
+        }
+        let mut best_i = 0usize;
+        for i in 1..self.fine_samples.len() {
+            if self.fine_samples[i].1 > self.fine_samples[best_i].1 {
+                best_i = i;
+            }
+        }
+        let (p1, s1) = self.fine_samples[best_i];
+        if best_i > 0 && best_i + 1 < self.fine_samples.len() {
+            let (p0, s0) = self.fine_samples[best_i - 1];
+            let (p2, s2) = self.fine_samples[best_i + 1];
+            let denom = s0 - 2.0 * s1 + s2;
+            if denom < -1e-9 {
+                let step = ((p2 as f64) - (p0 as f64)) * 0.5;
+                let offset = 0.5 * step * (s0 - s2) / denom;
+                let clamped_off = offset.clamp(-step, step);
+                let refined = ((p1 as f64) + clamped_off).round() as i64;
+                return refined.clamp(self.range_lo as i64, self.range_hi as i64) as u32;
+            }
+        }
+        p1
+    }
+
+    /// Feeds one frame's sharpness and luma metrics. Returns `Some(new_vcm_position)`
+    /// whenever the VCM should be moved, or `None` while settling or locked.
+    pub fn step_frame(&mut self, sharpness: f64, luma: f32) -> Option<u32> {
+        if matches!(self.phase, HybridAfPhase::Idle | HybridAfPhase::Locked) {
+            return None;
+        }
+        if self.settle_remaining > 0 {
+            self.settle_remaining -= 1;
+            return None;
+        }
+
+        if sharpness < self.min_sharpness {
+            self.min_sharpness = sharpness;
+        }
+        if sharpness > self.best_sharpness {
+            self.best_sharpness = sharpness;
+            self.best_pos = self.current_pos;
+        }
+
+        match self.phase {
+            HybridAfPhase::ProbeDirection => {
+                self.probe_scores[self.probe_idx] = (self.current_pos, sharpness);
+                self.probe_idx += 1;
+                let delta = self.cal.coarse_step;
+                if self.probe_idx == 1 {
+                    let plus = (self.probe_center + delta).min(self.range_hi);
+                    if plus != self.probe_center {
+                        self.current_pos = plus;
+                        self.settle_remaining = self.cal.settle_frames;
+                        return Some(self.current_pos);
+                    }
+                    self.probe_scores[1] = self.probe_scores[0];
+                    self.probe_idx = 2;
+                }
+                if self.probe_idx == 2 {
+                    let minus = self.probe_center.saturating_sub(delta).max(self.range_lo);
+                    if minus != self.probe_center {
+                        self.current_pos = minus;
+                        self.settle_remaining = self.cal.settle_frames;
+                        return Some(self.current_pos);
+                    }
+                    self.probe_scores[2] = self.probe_scores[0];
+                    self.probe_idx = 3;
+                }
+
+                // Decide uphill direction from the 3 local probe points.
+                let (p_c, s_c) = self.probe_scores[0];
+                let (p_p, s_p) = self.probe_scores[1];
+                let (p_m, s_m) = self.probe_scores[2];
+                let s_max = s_c.max(s_p).max(s_m);
+                let s_min = s_c.min(s_p).min(s_m).max(1e-9);
+                if s_max / s_min < 1.03 {
+                    // Local gradient is flat (far out of focus): run calibrated full scan.
+                    self.phase = HybridAfPhase::FullScan;
+                    self.climb_step = self.cal.coarse_step;
+                    self.best_pos = self.range_lo;
+                    self.best_sharpness = -1.0;
+                    self.decline_count = 0;
+                    self.current_pos = self.range_lo;
+                    self.settle_remaining = self.cal.settle_frames;
+                    return Some(self.current_pos);
+                }
+                if s_c >= s_p && s_c >= s_m {
+                    // Peak is already inside [p_m, p_p] -> go straight to fine bracket!
+                    return Some(self.begin_fine_bracket(p_c, delta));
+                }
+                self.phase = HybridAfPhase::HillClimb;
+                self.climb_step = delta;
+                self.decline_count = 0;
+                if s_p >= s_m {
+                    self.climb_dir = 1;
+                    self.best_pos = p_p;
+                    self.best_sharpness = s_p;
+                    let next = (p_p + delta).min(self.range_hi);
+                    if next == p_p {
+                        return Some(self.begin_fine_bracket(p_p, delta));
+                    }
+                    self.current_pos = next;
+                } else {
+                    self.climb_dir = -1;
+                    self.best_pos = p_m;
+                    self.best_sharpness = s_m;
+                    let next = p_m.saturating_sub(delta).max(self.range_lo);
+                    if next == p_m {
+                        return Some(self.begin_fine_bracket(p_m, delta));
+                    }
+                    self.current_pos = next;
+                }
+                self.settle_remaining = self.cal.settle_frames;
+                Some(self.current_pos)
+            }
+            HybridAfPhase::HillClimb => {
+                if sharpness >= self.best_sharpness * 0.995 {
+                    self.decline_count = 0;
+                } else if sharpness < self.best_sharpness * 0.94 {
+                    self.decline_count += 1;
+                }
+                let next_i = self.current_pos as i32 + self.climb_dir * (self.climb_step as i32);
+                let hit_bound = next_i < self.range_lo as i32 || next_i > self.range_hi as i32;
+                if self.decline_count >= 2 || hit_bound {
+                    return Some(self.begin_fine_bracket(self.best_pos, self.climb_step));
+                }
+                self.current_pos = next_i as u32;
+                self.settle_remaining = self.cal.settle_frames;
+                Some(self.current_pos)
+            }
+            HybridAfPhase::FullScan => {
+                if sharpness < self.best_sharpness * 0.88
+                    && self.best_sharpness > self.min_sharpness * 1.15
+                {
+                    self.decline_count += 1;
+                } else if sharpness >= self.best_sharpness * 0.99 {
+                    self.decline_count = 0;
+                }
+                if self.decline_count >= 3 || self.current_pos + self.climb_step > self.range_hi {
+                    return Some(self.begin_fine_bracket(self.best_pos, self.climb_step));
+                }
+                self.current_pos += self.climb_step;
+                self.settle_remaining = self.cal.settle_frames;
+                Some(self.current_pos)
+            }
+            HybridAfPhase::PdafJump => {
+                let half_win = (self.cal.fine_step * 3).max(28);
+                Some(self.begin_fine_bracket(self.current_pos, half_win))
+            }
+            HybridAfPhase::FineBracket => {
+                self.fine_samples.push((self.current_pos, sharpness));
+                let step = self.cal.fine_step.max(1);
+                if self.current_pos + step <= self.fine_end {
+                    self.current_pos += step;
+                    self.settle_remaining = self.cal.settle_frames;
+                    return Some(self.current_pos);
+                }
+                let peak = self.parabolic_peak();
+                self.phase = HybridAfPhase::Locked;
+                self.current_pos = peak;
+                self.locked_sharpness = self.best_sharpness.max(0.0);
+                self.locked_luma = luma;
+                self.caf_cooldown = 24;
+                self.caf_trigger_frames = 0;
+                Some(peak)
+            }
+            HybridAfPhase::Idle | HybridAfPhase::Locked => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -580,5 +1035,74 @@ mod tests {
         }
         assert_eq!(af.phase(), FocusPhase::Locked);
         assert!((pos as i32 - true_peak as i32).abs() <= 16);
+    }
+
+    #[test]
+    fn hybrid_af_locks_accurately_with_parabolic_refinement_and_pdaf_fast_path() {
+        let profile = FocusProfile {
+            min_position: 0,
+            max_position: 1023,
+            default_position: 320,
+            coarse_step: 48,
+            fine_step: 12,
+            settle_frames: 2,
+        };
+        let eeprom = EepromAfCalib {
+            infinity_dac: 160,
+            macro_dac: 820,
+            middle_dac: Some(340),
+        };
+        let mut af = HybridAfController::from_profile(&profile, Some(eeprom));
+        let true_peak = 493.0_f64;
+        let mut pos = af.trigger();
+        let mut frames = 0u32;
+
+        for _ in 0..200 {
+            frames += 1;
+            let dist = (pos as f64) - true_peak;
+            let sharpness = 1000.0 / (1.0 + (dist / 42.0).powi(2));
+            if let Some(next) = af.step_frame(sharpness, 0.25) {
+                pos = next;
+            }
+            if af.is_locked() {
+                break;
+            }
+        }
+        assert!(af.is_locked());
+        assert!(
+            (pos as i32 - true_peak as i32).abs() <= 6,
+            "parabolic peak {pos} too far from {true_peak}"
+        );
+        assert!(frames < 80, "hill-climb should lock quickly, took {frames}");
+
+        // CAF cooldown prevents spurious re-triggers right after lock.
+        for _ in 0..15 {
+            assert!(af.observe_caf(0.25, 200.0, false).is_none());
+        }
+
+        // PDAF fast jump locks on a new target rapidly.
+        let new_peak = 640.0_f64;
+        let jump = af
+            .feed_pdaf_hint(PdafHint {
+                defocus_dac: (new_peak as i32) - (pos as i32),
+                confidence: 0.9,
+            })
+            .expect("high-confidence PDAF should jump");
+        pos = jump;
+        let mut pdaf_frames = 0u32;
+        for _ in 0..60 {
+            pdaf_frames += 1;
+            let dist = (pos as f64) - new_peak;
+            let sharpness = 1000.0 / (1.0 + (dist / 42.0).powi(2));
+            if let Some(next) = af.step_frame(sharpness, 0.25) {
+                pos = next;
+            }
+            if af.is_locked() {
+                break;
+            }
+        }
+        assert!(af.is_locked());
+        assert!((pos as i32 - new_peak as i32).abs() <= 6);
+        assert!(pdaf_frames <= 30);
     }
 }

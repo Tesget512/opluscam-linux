@@ -1,9 +1,10 @@
 use crate::flash::{FlashController, SysfsFlashController};
 #[cfg(target_os = "linux")]
 use crate::linux_camss::{probe_camss_available, LiveCamssStream};
-use crate::{BackendError, CameraBackend, CaptureControls};
+use crate::{BackendError, CameraBackend, CaptureControls, StreamFormat};
 use cam_core::{
     rdi_bytes_per_line, BayerOrder, CameraProfile, CameraRole, DeviceProfile, FlashMode, RawFrame,
+    StreamIntent,
 };
 
 /// Media controller link flag constants matching `<linux/media.h>`.
@@ -216,6 +217,7 @@ impl V4l2McBackend {
 
     fn turn_off_torch(&mut self) {
         if let Some(flash) = &mut self.flash {
+            let _ = flash.set_mode_for_microscope(FlashMode::Off, 0.0, false);
             let _ = flash.set_mode(FlashMode::Off, 0.0);
         }
     }
@@ -295,6 +297,37 @@ impl CameraBackend for V4l2McBackend {
         }
     }
 
+    fn start_stream_for_intent(
+        &mut self,
+        intent: StreamIntent,
+    ) -> Result<StreamFormat, BackendError> {
+        let cam = self
+            .active_camera()
+            .cloned()
+            .ok_or(BackendError::CameraNotFound(CameraRole::RearMain))?;
+        let (pref_w, pref_h, pref_fps) = cam.preferred_mode_for_intent(intent);
+        let plan = self.plan_active_route(&MediaGraph::default(), pref_w)?;
+        self.last_plan = Some(plan);
+
+        #[cfg(target_os = "linux")]
+        {
+            self.live = None;
+            let mut stream = LiveCamssStream::open_for_intent(&self.profile, &cam, intent)?;
+            let fmt = stream.active_format();
+            let _ = stream.apply_controls(&self.last_controls);
+            self.live = Some(stream);
+            self.streaming = true;
+            Ok(fmt)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (pref_h, pref_fps);
+            Err(BackendError::Unsupported(
+                "V4L2 media-controller streaming requires Linux",
+            ))
+        }
+    }
+
     fn stop_stream(&mut self) -> Result<(), BackendError> {
         #[cfg(target_os = "linux")]
         {
@@ -307,8 +340,12 @@ impl CameraBackend for V4l2McBackend {
 
     fn apply_controls(&mut self, controls: &CaptureControls) -> Result<(), BackendError> {
         self.last_controls = controls.clone();
+        let is_micro = self
+            .active_camera()
+            .is_some_and(|c| c.role == CameraRole::RearMicroscope);
         if let Some(flash) = &mut self.flash {
-            let _ = flash.set_mode(controls.flash_mode, controls.torch_ratio);
+            let _ =
+                flash.set_mode_for_microscope(controls.flash_mode, controls.torch_ratio, is_micro);
         }
         #[cfg(target_os = "linux")]
         if let Some(stream) = &mut self.live {

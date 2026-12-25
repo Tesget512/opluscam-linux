@@ -358,9 +358,35 @@ button.more-tile {
 }
 
 .gallery-bottom-bar {
-    background-image: linear-gradient(to top, rgba(0, 0, 0, 0.90), rgba(0, 0, 0, 0.0));
-    padding: 20px 18px 26px 18px;
-    min-height: 88px;
+    background-image: linear-gradient(to top, rgba(0, 0, 0, 0.94), rgba(0, 0, 0, 0.65), rgba(0, 0, 0, 0.0));
+    padding: 14px 14px 22px 14px;
+    min-height: 148px;
+}
+
+.gallery-filmstrip-scroll {
+    background-color: transparent;
+    min-height: 66px;
+}
+
+.gallery-filmstrip-box {
+    padding: 4px 2px;
+}
+
+button.gallery-thumb-btn {
+    background-color: #161618;
+    background-image: none;
+    border: 2px solid rgba(255, 255, 255, 0.16);
+    border-radius: 10px;
+    padding: 0px;
+    min-width: 56px;
+    min-height: 56px;
+    box-shadow: none;
+    overflow: hidden;
+}
+
+button.gallery-thumb-btn.active {
+    border: 2.5px solid #ffc800;
+    box-shadow: 0 0 8px rgba(255, 200, 0, 0.45);
 }
 
 .gallery-title {

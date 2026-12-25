@@ -28,6 +28,7 @@ struct PreviewUniforms {
     ccm_row0: vec4<f32>,       // [m00, m01, m02, eis_u]
     ccm_row1: vec4<f32>,       // [m10, m11, m12, eis_v]
     ccm_row2: vec4<f32>,       // [m20, m21, m22, white_level]
+    nv12_layout: vec4<u32>,    // [stride_words, y_rows, 0, 0]
 }
 
 const TONE_RANGE: f32 = 4.0;
@@ -94,6 +95,27 @@ fn sample_bayer_quad_dn(x: u32, y: u32) -> vec4<f32> {
     } else {
         return vec4<f32>(p11, p10, p01, p00);
     }
+}
+
+fn sample_bayer_quad_bilinear(uvc: vec2<f32>) -> vec4<f32> {
+    let max_qx = f32(max(params.src_width >> 1u, 2u) - 2u);
+    let max_qy = f32(max(params.src_height >> 1u, 2u) - 2u);
+    let qfx = clamp(uvc.x * max_qx, 0.0, max_qx);
+    let qfy = clamp(uvc.y * max_qy, 0.0, max_qy);
+    let qx0 = u32(floor(qfx));
+    let qy0 = u32(floor(qfy));
+    let fx = qfx - f32(qx0);
+    let fy = qfy - f32(qy0);
+    let bx0 = qx0 << 1u;
+    let by0 = qy0 << 1u;
+    let bx1 = min(bx0 + 2u, max(params.src_width, 2u) - 2u);
+    let by1 = min(by0 + 2u, max(params.src_height, 2u) - 2u);
+
+    let c00 = sample_bayer_quad_dn(bx0, by0);
+    let c10 = sample_bayer_quad_dn(bx1, by0);
+    let c01 = sample_bayer_quad_dn(bx0, by1);
+    let c11 = sample_bayer_quad_dn(bx1, by1);
+    return mix(mix(c00, c10, fx), mix(c01, c11, fx), fy);
 }
 
 fn lift_rgb(v: vec3<f32>, digital: f32) -> vec3<f32> {
@@ -206,10 +228,8 @@ fn eval_srgb(px: u32, py: u32, crop_x: f32, crop_y: f32) -> vec3<f32> {
 
     let in_bounds = uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0;
     let uvc = clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0));
-    let sx = u32(uvc.x * f32(max(params.src_width, 1u) - 1u));
-    let sy = u32(uvc.y * f32(max(params.src_height, 1u) - 1u));
 
-    let q0 = sample_bayer_quad_dn(sx, sy);
+    let q0 = sample_bayer_quad_bilinear(uvc);
     let brightest = max(max(q0.x, q0.y), max(q0.z, q0.w));
     let white_lvl = max(params.ccm_row2.w, 950.0);
     let knee = white_lvl - CLIP_RAMP;
@@ -312,8 +332,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         | (rgb_to_y(c21) << 16u)
         | (rgb_to_y(c31) << 24u);
 
-    out_nv12[y0 * tiles_x + gid.x] = row0_word;
-    out_nv12[(y0 + 1u) * tiles_x + gid.x] = row1_word;
+    let stride_words = select(tiles_x, params.nv12_layout.x, params.nv12_layout.x >= tiles_x);
+    let y_rows = select(params.dst_height, params.nv12_layout.y, params.nv12_layout.y >= params.dst_height);
+
+    out_nv12[y0 * stride_words + gid.x] = row0_word;
+    out_nv12[(y0 + 1u) * stride_words + gid.x] = row1_word;
 
     let avg0 = 0.25 * (c00 + c10 + c01 + c11);
     let avg1 = 0.25 * (c20 + c30 + c21 + c31);
@@ -322,6 +345,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         | (rgb_to_u(avg1) << 16u)
         | (rgb_to_v(avg1) << 24u);
 
-    let y_words = params.dst_height * tiles_x;
-    out_nv12[y_words + gid.y * tiles_x + gid.x] = uv_word;
+    let y_words = y_rows * stride_words;
+    out_nv12[y_words + gid.y * stride_words + gid.x] = uv_word;
 }

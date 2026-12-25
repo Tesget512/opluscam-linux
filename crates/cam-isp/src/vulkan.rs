@@ -150,6 +150,7 @@ struct PreviewUniformsGpu {
     ccm_row0: [f32; 4],       // [m00, m01, m02, eis_u]
     ccm_row1: [f32; 4],       // [m10, m11, m12, eis_v]
     ccm_row2: [f32; 4],       // [m20, m21, m22, white_level]
+    nv12_layout: [u32; 4],    // [stride_words, y_rows, 0, 0]
 }
 
 #[repr(C)]
@@ -167,7 +168,7 @@ struct PreviewStatsGpu {
     sharpness_luma: u32,
 }
 
-const _: () = assert!(std::mem::size_of::<PreviewUniformsGpu>() == 176);
+const _: () = assert!(std::mem::size_of::<PreviewUniformsGpu>() == 192);
 const _: () = assert!(std::mem::size_of::<PreviewStatsGpu>() == (256 + 768 + 8) * 4);
 
 struct MappedGpuBuffer {
@@ -251,10 +252,46 @@ impl MappedGpuBuffer {
     }
 }
 
+#[cfg(unix)]
+struct DmabufNv12Slot {
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    size: u64,
+    desc_set: vk::DescriptorSet,
+    fd: std::os::fd::OwnedFd,
+}
+
+#[cfg(unix)]
+struct DmabufNv12Pool {
+    width: u32,
+    height: u32,
+    stride_bytes: u32,
+    aligned_height: u32,
+    total_bytes: usize,
+    desc_pool: vk::DescriptorPool,
+    slots: Vec<DmabufNv12Slot>,
+}
+
+#[cfg(unix)]
+impl DmabufNv12Pool {
+    fn destroy(self, device: &ash::Device) {
+        unsafe {
+            let _ = device.device_wait_idle();
+            for slot in self.slots {
+                drop(slot.fd);
+                device.destroy_buffer(slot.buffer, None);
+                device.free_memory(slot.memory, None);
+            }
+            device.destroy_descriptor_pool(self.desc_pool, None);
+        }
+    }
+}
+
 /// Persistent Vulkan 1.1 Compute ISP engine executing `preview_fast.wgsl` &
 /// `preview_nv12.wgsl` on Adreno 730 (Mesa Turnip) or any Vulkan compute ICD.
-/// Supports single-upload dual-dispatch (`process_preview_and_nv12`) to eliminate
-/// redundant 16 MiB RAW10 uploads during high-FPS video recording.
+/// Supports single-upload dual-dispatch (`process_preview_and_nv12`) and
+/// zero-copy DMA-BUF NV12 export (`process_preview_and_nv12_dmabuf`) directly
+/// into Qualcomm Iris VPU20 (`V4L2_MEMORY_DMABUF`) without CPU readback.
 pub struct VulkanPreviewIsp {
     _entry: ash::Entry,
     instance: ash::Instance,
@@ -281,6 +318,9 @@ pub struct VulkanPreviewIsp {
     photo_tone_buf: MappedGpuBuffer,
     video_tone_buf: MappedGpuBuffer,
     bound_preview_video_lut: bool,
+    dmabuf_export_supported: bool,
+    #[cfg(unix)]
+    dmabuf_pool: Option<DmabufNv12Pool>,
     last_raw_sig: Option<(u64, u64, usize)>,
     device_name: String,
 }
@@ -364,6 +404,7 @@ fn build_uniforms(raw: &RawFrame, cfg: &IspConfig, dst_w: u32, dst_h: u32) -> Pr
             cfg.ccm[2][2],
             raw.white_level as f32,
         ],
+        nv12_layout: [0, 0, 0, 0],
     }
 }
 
@@ -429,11 +470,29 @@ impl VulkanPreviewIsp {
             .ok_or_else(|| IspError::VulkanUnavailable("no Vulkan compute queue family".into()))?
             as u32;
 
+        let exts =
+            unsafe { instance.enumerate_device_extension_properties(pdev) }.unwrap_or_default();
+        let has_ext = |target: &CStr| {
+            exts.iter().any(|e| {
+                let c = unsafe { CStr::from_ptr(e.extension_name.as_ptr()) };
+                c == target
+            })
+        };
+        let dmabuf_export_supported = has_ext(ash::khr::external_memory_fd::NAME)
+            && has_ext(ash::ext::external_memory_dma_buf::NAME);
+        let mut enabled_exts = Vec::new();
+        if dmabuf_export_supported {
+            enabled_exts.push(ash::khr::external_memory_fd::NAME.as_ptr());
+            enabled_exts.push(ash::ext::external_memory_dma_buf::NAME.as_ptr());
+        }
+
         let priorities = [1.0_f32];
         let q_info = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(compute_family)
             .queue_priorities(&priorities)];
-        let dev_info = vk::DeviceCreateInfo::default().queue_create_infos(&q_info);
+        let dev_info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&q_info)
+            .enabled_extension_names(&enabled_exts);
         let device = unsafe { instance.create_device(pdev, &dev_info, None) }
             .map_err(|e| IspError::VulkanUnavailable(format!("vkCreateDevice: {e}")))?;
         let queue = unsafe { device.get_device_queue(compute_family, 0) };
@@ -594,7 +653,7 @@ impl VulkanPreviewIsp {
         let out_buf = MappedGpuBuffer::create(
             &device,
             &mem_props,
-            8 * 1024 * 1024,
+            10 * 1024 * 1024,
             vk::BufferUsageFlags::STORAGE_BUFFER,
         )?;
         // Pre-size NV12 output buffer for 4K (3840x2160*3/2 = ~12.44 MiB).
@@ -667,6 +726,9 @@ impl VulkanPreviewIsp {
             photo_tone_buf,
             video_tone_buf,
             bound_preview_video_lut: false,
+            dmabuf_export_supported,
+            #[cfg(unix)]
+            dmabuf_pool: None,
             last_raw_sig: None,
             device_name,
         };
@@ -676,6 +738,256 @@ impl VulkanPreviewIsp {
 
     pub fn device_name(&self) -> &str {
         &self.device_name
+    }
+
+    pub fn supports_nv12_dmabuf(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.dmabuf_export_supported
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = self.dmabuf_export_supported;
+            false
+        }
+    }
+
+    /// Releases any active zero-copy Vulkan DMA-BUF NV12 export pool.
+    pub fn release_nv12_dmabuf_pool(&mut self) {
+        #[cfg(unix)]
+        if let Some(pool) = self.dmabuf_pool.take() {
+            pool.destroy(&self.device);
+        }
+    }
+
+    /// Allocates a ring of `count` Vulkan external-memory DMA-BUF buffers sized for
+    /// strided/aligned BT.709 NV12 (e.g. 128x32-aligned Qualcomm Iris VPU20) and
+    /// returns `(raw_fd, total_bytes)` for each ring slot.
+    #[cfg(unix)]
+    pub fn prepare_nv12_dmabuf_pool(
+        &mut self,
+        width: u32,
+        height: u32,
+        stride_bytes: u32,
+        aligned_height: u32,
+        count: usize,
+    ) -> Result<Vec<(i32, usize)>, IspError> {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        if !self.dmabuf_export_supported {
+            return Err(IspError::VulkanUnavailable(
+                "Vulkan ICD does not advertise VK_KHR_external_memory_fd + VK_EXT_external_memory_dma_buf".into(),
+            ));
+        }
+        self.release_nv12_dmabuf_pool();
+
+        let slot_count = count.clamp(2, 8);
+        let stride = stride_bytes.max(width);
+        let y_rows = aligned_height.max(height);
+        let total_bytes = (stride as usize) * (y_rows as usize) * 3 / 2;
+        let alloc_bytes = total_bytes.max(4096) as u64;
+
+        let pool_sizes = [
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::UNIFORM_BUFFER,
+                descriptor_count: slot_count as u32,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::STORAGE_BUFFER,
+                descriptor_count: (slot_count * 5) as u32,
+            },
+        ];
+        let dp_info = vk::DescriptorPoolCreateInfo::default()
+            .max_sets(slot_count as u32)
+            .pool_sizes(&pool_sizes);
+        let desc_pool = unsafe { self.device.create_descriptor_pool(&dp_info, None) }
+            .map_err(|e| IspError::VulkanUnavailable(format!("dmabuf desc_pool: {e}")))?;
+        let layouts = vec![self.desc_set_layout; slot_count];
+        let ds_alloc = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(desc_pool)
+            .set_layouts(&layouts);
+        let desc_sets = unsafe { self.device.allocate_descriptor_sets(&ds_alloc) }.map_err(|e| {
+            unsafe { self.device.destroy_descriptor_pool(desc_pool, None) };
+            IspError::VulkanUnavailable(format!("dmabuf allocate_descriptor_sets: {e}"))
+        })?;
+
+        let ext_fd_loader = ash::khr::external_memory_fd::Device::new(&self.instance, &self.device);
+        let mut slots = Vec::with_capacity(slot_count);
+        let mut result = Vec::with_capacity(slot_count);
+
+        for desc_set in desc_sets {
+            let mut ext_buf = vk::ExternalMemoryBufferCreateInfo::default()
+                .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+            let buf_info = vk::BufferCreateInfo::default()
+                .push_next(&mut ext_buf)
+                .size(alloc_bytes)
+                .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE);
+            let buffer = match unsafe { self.device.create_buffer(&buf_info, None) } {
+                Ok(b) => b,
+                Err(e) => {
+                    DmabufNv12Pool {
+                        width,
+                        height,
+                        stride_bytes: stride,
+                        aligned_height: y_rows,
+                        total_bytes,
+                        desc_pool,
+                        slots,
+                    }
+                    .destroy(&self.device);
+                    return Err(IspError::VulkanUnavailable(format!(
+                        "dmabuf vkCreateBuffer: {e}"
+                    )));
+                }
+            };
+            let req = unsafe { self.device.get_buffer_memory_requirements(buffer) };
+            let find_mem = |flags: vk::MemoryPropertyFlags| {
+                (0..self.mem_props.memory_type_count).find(|&i| {
+                    (req.memory_type_bits & (1 << i)) != 0
+                        && self.mem_props.memory_types[i as usize]
+                            .property_flags
+                            .contains(flags)
+                })
+            };
+            let mem_type = find_mem(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                .or_else(|| {
+                    find_mem(
+                        vk::MemoryPropertyFlags::HOST_VISIBLE
+                            | vk::MemoryPropertyFlags::HOST_COHERENT,
+                    )
+                })
+                .or_else(|| {
+                    (0..self.mem_props.memory_type_count)
+                        .find(|&i| (req.memory_type_bits & (1 << i)) != 0)
+                });
+            let Some(mem_type) = mem_type else {
+                unsafe { self.device.destroy_buffer(buffer, None) };
+                DmabufNv12Pool {
+                    width,
+                    height,
+                    stride_bytes: stride,
+                    aligned_height: y_rows,
+                    total_bytes,
+                    desc_pool,
+                    slots,
+                }
+                .destroy(&self.device);
+                return Err(IspError::VulkanUnavailable(
+                    "no suitable Vulkan memory type for DMA-BUF NV12".into(),
+                ));
+            };
+
+            let mut export_info = vk::ExportMemoryAllocateInfo::default()
+                .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+            let alloc_info = vk::MemoryAllocateInfo::default()
+                .push_next(&mut export_info)
+                .allocation_size(req.size)
+                .memory_type_index(mem_type);
+            let memory = match unsafe { self.device.allocate_memory(&alloc_info, None) } {
+                Ok(m) => m,
+                Err(e) => {
+                    unsafe { self.device.destroy_buffer(buffer, None) };
+                    DmabufNv12Pool {
+                        width,
+                        height,
+                        stride_bytes: stride,
+                        aligned_height: y_rows,
+                        total_bytes,
+                        desc_pool,
+                        slots,
+                    }
+                    .destroy(&self.device);
+                    return Err(IspError::VulkanUnavailable(format!(
+                        "dmabuf vkAllocateMemory: {e}"
+                    )));
+                }
+            };
+            if let Err(e) = unsafe { self.device.bind_buffer_memory(buffer, memory, 0) } {
+                unsafe {
+                    self.device.free_memory(memory, None);
+                    self.device.destroy_buffer(buffer, None);
+                }
+                DmabufNv12Pool {
+                    width,
+                    height,
+                    stride_bytes: stride,
+                    aligned_height: y_rows,
+                    total_bytes,
+                    desc_pool,
+                    slots,
+                }
+                .destroy(&self.device);
+                return Err(IspError::VulkanUnavailable(format!(
+                    "dmabuf vkBindBufferMemory: {e}"
+                )));
+            }
+            let fd_info = vk::MemoryGetFdInfoKHR::default()
+                .memory(memory)
+                .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+            let raw_fd = match unsafe { ext_fd_loader.get_memory_fd(&fd_info) } {
+                Ok(fd) if fd >= 0 => fd,
+                Ok(_) => {
+                    unsafe {
+                        self.device.free_memory(memory, None);
+                        self.device.destroy_buffer(buffer, None);
+                    }
+                    DmabufNv12Pool {
+                        width,
+                        height,
+                        stride_bytes: stride,
+                        aligned_height: y_rows,
+                        total_bytes,
+                        desc_pool,
+                        slots,
+                    }
+                    .destroy(&self.device);
+                    return Err(IspError::VulkanUnavailable(
+                        "vkGetMemoryFdKHR returned invalid fd".into(),
+                    ));
+                }
+                Err(e) => {
+                    unsafe {
+                        self.device.free_memory(memory, None);
+                        self.device.destroy_buffer(buffer, None);
+                    }
+                    DmabufNv12Pool {
+                        width,
+                        height,
+                        stride_bytes: stride,
+                        aligned_height: y_rows,
+                        total_bytes,
+                        desc_pool,
+                        slots,
+                    }
+                    .destroy(&self.device);
+                    return Err(IspError::VulkanUnavailable(format!(
+                        "vkGetMemoryFdKHR: {e}"
+                    )));
+                }
+            };
+            let owned_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+            result.push((owned_fd.as_raw_fd(), total_bytes));
+            slots.push(DmabufNv12Slot {
+                buffer,
+                memory,
+                size: alloc_bytes,
+                desc_set,
+                fd: owned_fd,
+            });
+        }
+
+        self.dmabuf_pool = Some(DmabufNv12Pool {
+            width,
+            height,
+            stride_bytes: stride,
+            aligned_height: y_rows,
+            total_bytes,
+            desc_pool,
+            slots,
+        });
+        self.update_descriptors(self.bound_preview_video_lut);
+        Ok(result)
     }
 
     fn update_descriptors(&self, preview_uses_video_lut: bool) {
@@ -795,6 +1107,52 @@ impl VulkanPreviewIsp {
         ];
         unsafe {
             self.device.update_descriptor_sets(&writes, &[]);
+        }
+
+        #[cfg(unix)]
+        if let Some(pool) = &self.dmabuf_pool {
+            for slot in &pool.slots {
+                let slot_info = [vk::DescriptorBufferInfo {
+                    buffer: slot.buffer,
+                    offset: 0,
+                    range: slot.size,
+                }];
+                let slot_writes = [
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(slot.desc_set)
+                        .dst_binding(0)
+                        .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                        .buffer_info(&nu_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(slot.desc_set)
+                        .dst_binding(1)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(&raw_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(slot.desc_set)
+                        .dst_binding(2)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(&lsc_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(slot.desc_set)
+                        .dst_binding(3)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(&slot_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(slot.desc_set)
+                        .dst_binding(4)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(&stats_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(slot.desc_set)
+                        .dst_binding(5)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(&v_tone_info),
+                ];
+                unsafe {
+                    self.device.update_descriptor_sets(&slot_writes, &[]);
+                }
+            }
         }
     }
 
@@ -1128,6 +1486,167 @@ impl VulkanPreviewIsp {
         ))
     }
 
+    /// Zero-copy single-upload dual-dispatch GPU pass: renders BOTH viewfinder
+    /// RGBA8 + 3A stats AND aligned BT.709 NV12 directly into DMA-BUF pool `slot`
+    /// with ZERO CPU readback of the NV12 video buffer!
+    #[cfg(unix)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_preview_and_nv12_dmabuf(
+        &mut self,
+        raw: &RawFrame,
+        preview_cfg: &IspConfig,
+        pw: u32,
+        ph: u32,
+        video_cfg: &IspConfig,
+        slot_index: usize,
+    ) -> Result<(IspOutput, usize), IspError> {
+        let (nw, nh, stride_bytes, aligned_height, total_bytes, slot_desc_set) = {
+            let pool = self.dmabuf_pool.as_ref().ok_or_else(|| {
+                IspError::VulkanUnavailable("NV12 DMA-BUF pool not initialized".into())
+            })?;
+            let slot = pool.slots.get(slot_index).ok_or_else(|| {
+                IspError::VulkanUnavailable(format!("invalid DMA-BUF slot {slot_index}"))
+            })?;
+            (
+                (pool.width & !3).max(4),
+                (pool.height & !1).max(2),
+                pool.stride_bytes,
+                pool.aligned_height,
+                pool.total_bytes,
+                slot.desc_set,
+            )
+        };
+        let out_bytes = (pw as u64) * (ph as u64) * 4;
+
+        let mut dirty = self.ensure_raw_uploaded(raw)?;
+        if out_bytes > self.out_buf.size {
+            let new_buf = MappedGpuBuffer::create(
+                &self.device,
+                &self.mem_props,
+                out_bytes,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+            )?;
+            self.out_buf.destroy(&self.device);
+            self.out_buf = new_buf;
+            dirty = true;
+        }
+        if preview_cfg.is_video_pipeline != self.bound_preview_video_lut {
+            self.bound_preview_video_lut = preview_cfg.is_video_pipeline;
+            dirty = true;
+        }
+        if dirty {
+            self.update_descriptors(self.bound_preview_video_lut);
+        }
+
+        let p_uni = build_uniforms(raw, preview_cfg, pw, ph);
+        let mut v_uni = build_uniforms(raw, video_cfg, nw, nh);
+        v_uni.nv12_layout = [stride_bytes / 4, aligned_height, 0, 0];
+        self.upload_lsc(preview_cfg);
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (&p_uni as *const PreviewUniformsGpu).cast::<u8>(),
+                self.uniform_buf.ptr,
+                std::mem::size_of::<PreviewUniformsGpu>(),
+            );
+            std::ptr::copy_nonoverlapping(
+                (&v_uni as *const PreviewUniformsGpu).cast::<u8>(),
+                self.nv12_uniform_buf.ptr,
+                std::mem::size_of::<PreviewUniformsGpu>(),
+            );
+            std::ptr::write_bytes(
+                self.stats_buf.ptr,
+                0,
+                std::mem::size_of::<PreviewStatsGpu>(),
+            );
+        }
+
+        unsafe {
+            self.device
+                .reset_command_buffer(self.command_buffer, vk::CommandBufferResetFlags::empty())
+                .map_err(|e| IspError::VulkanUnavailable(format!("reset_command_buffer: {e}")))?;
+            self.device
+                .begin_command_buffer(
+                    self.command_buffer,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .map_err(|e| IspError::VulkanUnavailable(format!("begin_command_buffer: {e}")))?;
+
+            // Dispatch 1: Viewfinder RGBA8 + 3A/CAF stats
+            self.device.cmd_bind_pipeline(
+                self.command_buffer,
+                vk::PipelineBindPoint::COMPUTE,
+                self.pipeline,
+            );
+            self.device.cmd_bind_descriptor_sets(
+                self.command_buffer,
+                vk::PipelineBindPoint::COMPUTE,
+                self.pipeline_layout,
+                0,
+                &[self.preview_desc_set],
+                &[],
+            );
+            self.device
+                .cmd_dispatch(self.command_buffer, pw.div_ceil(16), ph.div_ceil(16), 1);
+
+            // Dispatch 2: Direct RAW10 -> 128x32-aligned BT.709 NV12 into DMA-BUF slot (ZERO CPU copy!)
+            self.device.cmd_bind_pipeline(
+                self.command_buffer,
+                vk::PipelineBindPoint::COMPUTE,
+                self.nv12_pipeline,
+            );
+            self.device.cmd_bind_descriptor_sets(
+                self.command_buffer,
+                vk::PipelineBindPoint::COMPUTE,
+                self.pipeline_layout,
+                0,
+                &[slot_desc_set],
+                &[],
+            );
+            let tiles_x = nw / 4;
+            let tiles_y = nh / 2;
+            self.device.cmd_dispatch(
+                self.command_buffer,
+                tiles_x.div_ceil(16),
+                tiles_y.div_ceil(16),
+                1,
+            );
+
+            self.device
+                .end_command_buffer(self.command_buffer)
+                .map_err(|e| IspError::VulkanUnavailable(format!("end_command_buffer: {e}")))?;
+
+            self.device
+                .reset_fences(&[self.fence])
+                .map_err(|e| IspError::VulkanUnavailable(format!("reset_fences: {e}")))?;
+            let cbs = [self.command_buffer];
+            let submit = [vk::SubmitInfo::default().command_buffers(&cbs)];
+            self.device
+                .queue_submit(self.queue, &submit, self.fence)
+                .map_err(|e| IspError::VulkanUnavailable(format!("queue_submit: {e}")))?;
+            self.device
+                .wait_for_fences(&[self.fence], true, 5_000_000_000)
+                .map_err(|e| IspError::VulkanUnavailable(format!("wait_for_fences: {e}")))?;
+        }
+
+        let mut rgba8 = vec![0u8; out_bytes as usize];
+        let gpu_stats = unsafe {
+            std::ptr::copy_nonoverlapping(self.out_buf.ptr, rgba8.as_mut_ptr(), out_bytes as usize);
+            std::ptr::read(self.stats_buf.ptr.cast::<PreviewStatsGpu>())
+        };
+        let stats = decode_gpu_stats(&gpu_stats);
+        Ok((
+            IspOutput {
+                width: pw,
+                height: ph,
+                rgba8,
+                stats,
+                nv12: None,
+            },
+            total_bytes,
+        ))
+    }
+
     /// Executes direct RAW10 -> BT.709 tight NV12 GPU compute pass (`preview_nv12.wgsl`).
     pub fn process_nv12_exact(
         &mut self,
@@ -1229,6 +1748,10 @@ impl VulkanPreviewIsp {
 
 impl Drop for VulkanPreviewIsp {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pool) = self.dmabuf_pool.take() {
+            pool.destroy(&self.device);
+        }
         unsafe {
             let _ = self.device.device_wait_idle();
             self.uniform_buf.destroy(&self.device);

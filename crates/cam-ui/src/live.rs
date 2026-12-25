@@ -11,7 +11,9 @@ use cam_isp::{
 };
 use cam_photo::capture::encode_rgba8_to_jpeg;
 use cam_photo::{CaptureRequest, StillCapturePipeline};
-use cam_video::{probe_ffmpeg_encoders, LiveVideoOptions, LiveVideoRecorder};
+use cam_video::{
+    probe_ffmpeg_encoders, probe_v4l2_m2m_encoder, LiveVideoOptions, LiveVideoRecorder,
+};
 use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -46,6 +48,77 @@ impl PreviewIspEngine {
             #[cfg(feature = "vulkan")]
             Self::Vulkan(v) => format!("Vulkan ({})", v.device_name()),
             Self::Cpu => "CPU".into(),
+        }
+    }
+
+    pub fn is_vulkan(&self) -> bool {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(_) => true,
+            Self::Cpu => false,
+        }
+    }
+
+    pub fn supports_nv12_dmabuf(&self) -> bool {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(v) => v.supports_nv12_dmabuf(),
+            Self::Cpu => false,
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn prepare_nv12_dmabuf_pool(
+        &mut self,
+        width: u32,
+        height: u32,
+        stride_bytes: u32,
+        aligned_height: u32,
+        count: usize,
+    ) -> Result<Vec<(i32, usize)>, IspError> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(v) => {
+                v.prepare_nv12_dmabuf_pool(width, height, stride_bytes, aligned_height, count)
+            }
+            Self::Cpu => {
+                let _ = (width, height, stride_bytes, aligned_height, count);
+                Err(IspError::VulkanUnavailable(
+                    "DMA-BUF NV12 pool requires Vulkan backend".into(),
+                ))
+            }
+        }
+    }
+
+    pub fn release_nv12_dmabuf_pool(&mut self) {
+        #[cfg(feature = "vulkan")]
+        if let Self::Vulkan(v) = self {
+            v.release_nv12_dmabuf_pool();
+        }
+    }
+
+    #[cfg(unix)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_preview_and_nv12_dmabuf(
+        &mut self,
+        raw: &RawFrame,
+        preview_cfg: &IspConfig,
+        pw: u32,
+        ph: u32,
+        video_cfg: &IspConfig,
+        slot_index: usize,
+    ) -> Result<(IspOutput, usize), IspError> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(v) => {
+                v.process_preview_and_nv12_dmabuf(raw, preview_cfg, pw, ph, video_cfg, slot_index)
+            }
+            Self::Cpu => {
+                let _ = (raw, preview_cfg, pw, ph, video_cfg, slot_index);
+                Err(IspError::VulkanUnavailable(
+                    "DMA-BUF NV12 dispatch requires Vulkan backend".into(),
+                ))
+            }
         }
     }
 
@@ -152,6 +225,17 @@ pub fn run_live_probe(profile: &DeviceProfile) {
 
     let encoders = probe_ffmpeg_encoders();
     println!("ffmpeg encoders: {encoders:?}");
+    match probe_v4l2_m2m_encoder(VideoCodec::Hevc) {
+        Some(info) => println!(
+            "V4L2 M2M HW encoder: {} (driver='{}', card='{}', h264={}, hevc={})",
+            info.device_path.display(),
+            info.driver,
+            info.card,
+            info.supports_h264,
+            info.supports_hevc
+        ),
+        None => println!("V4L2 M2M HW encoder: none detected"),
+    }
 
     for cam in &profile.cameras {
         println!(

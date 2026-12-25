@@ -2,8 +2,8 @@
 //! Qualcomm SM8450 `qcom-camss` (and compatible Media Controller pipelines).
 
 use crate::v4l2_mc::bayer_to_mbus_code_10;
-use crate::{BackendError, CaptureControls};
-use cam_core::{CameraProfile, DeviceProfile, RawFrame};
+use crate::{BackendError, CaptureControls, StreamFormat};
+use cam_core::{CameraProfile, DeviceProfile, RawFrame, StreamIntent};
 use std::ffi::CStr;
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -185,6 +185,21 @@ struct V4l2SubdevFormat {
 }
 
 #[repr(C)]
+#[derive(Default)]
+struct V4l2SubdevFrameSizeEnum {
+    index: u32,
+    pad: u32,
+    code: u32,
+    min_width: u32,
+    max_width: u32,
+    min_height: u32,
+    max_height: u32,
+    which: u32,
+    stream: u32,
+    reserved: [u32; 7],
+}
+
+#[repr(C)]
 struct V4l2QueryExtCtrl {
     id: u32,
     kind: u32,
@@ -304,6 +319,8 @@ const MEDIA_IOC_G_TOPOLOGY: libc::c_ulong = iowr(b'|', 0x04, std::mem::size_of::
 
 const VIDIOC_SUBDEV_G_FMT: libc::c_ulong = iowr(b'V', 4, std::mem::size_of::<V4l2SubdevFormat>());
 const VIDIOC_SUBDEV_S_FMT: libc::c_ulong = iowr(b'V', 5, std::mem::size_of::<V4l2SubdevFormat>());
+const VIDIOC_SUBDEV_ENUM_FRAME_SIZE: libc::c_ulong =
+    iowr(b'V', 74, std::mem::size_of::<V4l2SubdevFrameSizeEnum>());
 const VIDIOC_S_FMT: libc::c_ulong = iowr(b'V', 5, std::mem::size_of::<V4l2Format>());
 const VIDIOC_REQBUFS: libc::c_ulong = iowr(b'V', 8, std::mem::size_of::<V4l2RequestBuffers>());
 const VIDIOC_QUERYBUF: libc::c_ulong = iowr(b'V', 9, std::mem::size_of::<V4l2Buffer>());
@@ -609,6 +626,81 @@ fn set_subdev_format(file: &File, pad: u32, width: u32, height: u32, code: u32) 
     ioctl_call(file, VIDIOC_SUBDEV_S_FMT, &mut fmt)
 }
 
+fn enum_subdev_frame_sizes(file: &File, pad: u32, code: u32) -> Vec<(u32, u32)> {
+    let mut modes = Vec::new();
+    for index in 0..16u32 {
+        let mut fse = V4l2SubdevFrameSizeEnum {
+            index,
+            pad,
+            code,
+            which: SUBDEV_FORMAT_ACTIVE,
+            ..Default::default()
+        };
+        if ioctl_call(file, VIDIOC_SUBDEV_ENUM_FRAME_SIZE, &mut fse).is_err() {
+            break;
+        }
+        if fse.max_width > 0 && fse.max_height > 0 {
+            modes.push((fse.max_width, fse.max_height));
+        }
+    }
+    modes
+}
+
+/// Chooses the best live kernel-enumerated sensor mode for `intent`, falling back
+/// cleanly to `(pref_w, pref_h)` / `default_width x default_height` if the sensor
+/// driver only exposes a single readout mode.
+fn select_enumerated_sensor_mode(
+    enumerated: &[(u32, u32)],
+    intent: StreamIntent,
+    cam: &CameraProfile,
+) -> (u32, u32) {
+    let (pref_w, pref_h, _) = cam.preferred_mode_for_intent(intent);
+    if enumerated.is_empty() {
+        return (pref_w, pref_h);
+    }
+    // Exact match to profile's preferred mode for this intent wins immediately.
+    if enumerated.contains(&(pref_w, pref_h)) {
+        return (pref_w, pref_h);
+    }
+    match intent {
+        StreamIntent::HiRes => enumerated
+            .iter()
+            .copied()
+            .max_by_key(|&(w, h)| (w as u64) * (h as u64))
+            .unwrap_or((pref_w, pref_h)),
+        StreamIntent::Video {
+            target_width,
+            target_height,
+            ..
+        } => {
+            let req_long = target_width.max(target_height);
+            let req_short = target_width.min(target_height);
+            // Prefer smallest mode >= target resolution (and 16:9-ish aspect if available)
+            // so sensor readout can sustain 60fps cleanly.
+            enumerated
+                .iter()
+                .copied()
+                .filter(|&(w, h)| w.max(h) >= req_long && w.min(h) >= req_short)
+                .min_by_key(|&(w, h)| {
+                    let is_16x9 = (w as f32 / h.max(1) as f32 - 16.0 / 9.0).abs() < 0.2;
+                    (if is_16x9 { 0u8 } else { 1u8 }, (w as u64) * (h as u64))
+                })
+                .unwrap_or_else(|| {
+                    enumerated
+                        .iter()
+                        .copied()
+                        .min_by_key(|&(w, h)| (w as u64) * (h as u64))
+                        .unwrap_or((cam.default_width, cam.default_height))
+                })
+        }
+        StreamIntent::Photo => enumerated
+            .iter()
+            .copied()
+            .find(|&(w, h)| w == cam.default_width && h == cam.default_height)
+            .unwrap_or(enumerated[0]),
+    }
+}
+
 fn query_ctrl_range(file: &File, id: u32) -> io::Result<(i64, i64, u32)> {
     let mut q: V4l2QueryExtCtrl = unsafe { std::mem::zeroed() };
     q.id = id;
@@ -668,6 +760,8 @@ pub struct LiveCamssStream {
     cam: CameraProfile,
     width: u32,
     height: u32,
+    active_fps: u32,
+    video_fps_locked: bool,
     stride: usize,
     line_time_us: f64,
     exp_range: (i32, i32),
@@ -697,11 +791,51 @@ pub fn probe_camss_available(profile: &DeviceProfile) -> bool {
 }
 
 impl LiveCamssStream {
+    pub fn active_format(&self) -> StreamFormat {
+        StreamFormat {
+            width: self.width,
+            height: self.height,
+            fps: self.active_fps,
+        }
+    }
+
     pub fn open(
         profile: &DeviceProfile,
         cam: &CameraProfile,
         req_width: u32,
         req_height: u32,
+    ) -> Result<Self, BackendError> {
+        let intent = if req_width > 0 && req_height > 0 {
+            if Some((req_width, req_height)) == cam.hires_width.zip(cam.hires_height) {
+                StreamIntent::HiRes
+            } else if req_width != cam.default_width || req_height != cam.default_height {
+                StreamIntent::Video {
+                    target_width: req_width,
+                    target_height: req_height,
+                    target_fps: cam.max_fps.max(30),
+                }
+            } else {
+                StreamIntent::Photo
+            }
+        } else {
+            StreamIntent::Photo
+        };
+        Self::open_internal(profile, cam, intent, Some((req_width, req_height)))
+    }
+
+    pub fn open_for_intent(
+        profile: &DeviceProfile,
+        cam: &CameraProfile,
+        intent: StreamIntent,
+    ) -> Result<Self, BackendError> {
+        Self::open_internal(profile, cam, intent, None)
+    }
+
+    fn open_internal(
+        profile: &DeviceProfile,
+        cam: &CameraProfile,
+        intent: StreamIntent,
+        explicit_dims: Option<(u32, u32)>,
     ) -> Result<Self, BackendError> {
         let driver = profile
             .device
@@ -724,17 +858,14 @@ impl LiveCamssStream {
         graph.setup_link(csid_name, 1, rdi_name, 0, true)?;
 
         let sensor = graph.open_node(&cam.sensor_entity)?;
-        let width = if req_width > 0 {
-            req_width
-        } else {
-            cam.default_width
-        };
-        let height = if req_height > 0 {
-            req_height
-        } else {
-            cam.default_height
-        };
         let mbus_code = bayer_to_mbus_code_10(cam.bayer_order);
+        let (width, height) = match explicit_dims {
+            Some((w, h)) if w > 0 && h > 0 => (w, h),
+            _ => {
+                let enumerated = enum_subdev_frame_sizes(&sensor, 0, mbus_code);
+                select_enumerated_sensor_mode(&enumerated, intent, cam)
+            }
+        };
 
         // Apply sensor mode first; then read back active dimensions in case
         // the sensor driver clamps to a fixed mode.
@@ -758,18 +889,37 @@ impl LiveCamssStream {
 
         let pixel_rate = get_ext_ctrl(&sensor, CID_PIXEL_RATE).unwrap_or(560_000_000) as f64;
         let hblank = get_ext_ctrl(&sensor, CID_HBLANK).unwrap_or(500) as f64;
-        let line_time_us = ((width as f64 + hblank) / pixel_rate.max(1.0)) * 1_000_000.0;
+        let line_len = (width as f64 + hblank).max(1.0);
+        let line_time_us = (line_len / pixel_rate.max(1.0)) * 1_000_000.0;
 
         let vblank_range = query_ctrl_range(&sensor, CID_VBLANK)
             .ok()
             .map(|(min, max, _)| (min as i32, max as i32));
-        let default_vblank = vblank_range
-            .map(|(min, _)| min)
-            .or_else(|| get_ext_ctrl(&sensor, CID_VBLANK).ok().map(|v| v as i32))
-            .unwrap_or(0);
-        if let Some((vb_min, _)) = vblank_range {
-            let _ = set_ctrl(&sensor, CID_VBLANK, vb_min);
+        let desired_fps = intent.target_fps().max(1);
+        let default_vblank = if let Some((vb_min, vb_max)) = vblank_range {
+            if intent.is_video() {
+                let target_frame_lines =
+                    (pixel_rate / (line_len * (desired_fps as f64))).round() as i32;
+                target_frame_lines
+                    .saturating_sub(height as i32)
+                    .clamp(vb_min, vb_max)
+            } else {
+                vb_min
+            }
+        } else {
+            get_ext_ctrl(&sensor, CID_VBLANK)
+                .ok()
+                .map(|v| v as i32)
+                .unwrap_or(0)
+        };
+        if vblank_range.is_some() {
+            let _ = set_ctrl(&sensor, CID_VBLANK, default_vblank);
         }
+        let actual_frame_lines = (height as f64 + default_vblank.max(0) as f64).max(1.0);
+        let active_fps = (pixel_rate / (line_len * actual_frame_lines))
+            .round()
+            .clamp(1.0, 240.0) as u32;
+        let video_fps_locked = intent.is_video();
 
         let exp_range = query_ctrl_range(&sensor, CID_EXPOSURE)
             .map(|(min, max, _)| (min as i32, max as i32))
@@ -880,6 +1030,8 @@ impl LiveCamssStream {
             cam: cam.clone(),
             width,
             height,
+            active_fps,
+            video_fps_locked,
             stride,
             line_time_us,
             exp_range,
@@ -921,7 +1073,8 @@ impl LiveCamssStream {
         if let Some(exp_us) = controls.exposure_us {
             let lines = ((exp_us as f64) / self.line_time_us.max(0.1)).round() as i32;
             if let Some((vb_min, vb_max)) = self.vblank_range {
-                let target_vb = if lines > self.base_exp_max {
+                // Never expand VBLANK beyond the locked video frame period (keeps 30/60fps steady!).
+                let target_vb = if !self.video_fps_locked && lines > self.base_exp_max {
                     self.default_vblank
                         .saturating_add(lines - self.base_exp_max + 24)
                         .clamp(vb_min, vb_max)
