@@ -104,7 +104,11 @@ pub fn build_bitstream_remuxer_args(
     if let Some(mic_src) = mic_source {
         // NOTE: Do NOT pass `-thread_queue_size` before `-f pulse` on FFmpeg 9.x
         // (FFmpeg 9.1 rejects it with exit 234 on PulseAudio input URLs).
+        // Pass `-use_wallclock_as_timestamps 1` on BOTH inputs so audio and video
+        // share the same wallclock epoch (preventing a ~1.8e9s PTS gap stall).
         args.extend([
+            "-use_wallclock_as_timestamps".into(),
+            "1".into(),
             "-f".into(),
             "pulse".into(),
             "-ac".into(),
@@ -125,11 +129,15 @@ pub fn build_bitstream_remuxer_args(
             "-b:a".into(),
             "128k".into(),
             "-af".into(),
-            "aresample=async=1:first_pts=0".into(),
+            "aresample=async=1".into(),
             "-shortest".into(),
         ]);
     }
     args.extend([
+        "-avoid_negative_ts".into(),
+        "make_zero".into(),
+        "-max_interleave_delta".into(),
+        "500000".into(),
         "-movflags".into(),
         "+faststart+frag_keyframe+empty_moov".into(),
         "-f".into(),
@@ -154,6 +162,9 @@ mod linux_impl {
     use std::os::unix::fs::OpenOptionsExt;
     use std::path::Path;
     use std::process::{Child, ChildStdin, Command, Stdio};
+    use std::sync::mpsc::{self, SyncSender, TrySendError};
+    use std::sync::{Arc, Mutex};
+    use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
 
     const IOC_NRBITS: u32 = 8;
@@ -600,7 +611,9 @@ mod linux_impl {
         free_slots: Vec<usize>,
         in_flight: usize,
         remux_child: Option<Child>,
-        remux_stdin: Option<ChildStdin>,
+        remux_tx: Option<SyncSender<Vec<u8>>>,
+        remux_writer: Option<JoinHandle<()>>,
+        remux_err: Arc<Mutex<Option<io::Error>>>,
         output_path: PathBuf,
         audio_recorded: bool,
         frames_submitted: u64,
@@ -833,6 +846,21 @@ mod linux_impl {
                 slot_count,
             );
             let free_slots = (0..slot_count).rev().collect();
+            let (remux_tx, remux_rx) = mpsc::sync_channel::<Vec<u8>>(128);
+            let remux_err: Arc<Mutex<Option<io::Error>>> = Arc::new(Mutex::new(None));
+            let err_slot = Arc::clone(&remux_err);
+            let mut writer_stdin = remux_stdin;
+            let remux_writer = thread::spawn(move || {
+                while let Ok(chunk) = remux_rx.recv() {
+                    if let Err(e) = writer_stdin.write_all(&chunk) {
+                        if let Ok(mut guard) = err_slot.lock() {
+                            *guard = Some(e);
+                        }
+                        break;
+                    }
+                }
+                let _ = writer_stdin.flush();
+            });
 
             Ok(Self {
                 dev,
@@ -844,7 +872,9 @@ mod linux_impl {
                 free_slots,
                 in_flight: 0,
                 remux_child: Some(remux_child),
-                remux_stdin: Some(remux_stdin),
+                remux_tx: Some(remux_tx),
+                remux_writer: Some(remux_writer),
+                remux_err,
                 output_path: out_path,
                 audio_recorded,
                 frames_submitted: 0,
@@ -872,8 +902,15 @@ mod linux_impl {
             }
         }
 
+        fn take_remux_writer_err(&self) -> Option<io::Error> {
+            self.remux_err.lock().ok().and_then(|mut g| g.take())
+        }
+
         fn remuxer_write_error(&mut self, write_err: io::Error) -> VideoError {
-            drop(self.remux_stdin.take());
+            drop(self.remux_tx.take());
+            if let Some(h) = self.remux_writer.take() {
+                let _ = h.join();
+            }
             if let Some(child) = self.remux_child.take() {
                 if let Ok(out) = child.wait_with_output() {
                     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -939,12 +976,37 @@ mod linux_impl {
                                 let slice = unsafe {
                                     std::slice::from_raw_parts(region.ptr.add(off), end - off)
                                 };
-                                let write_res = self
-                                    .remux_stdin
-                                    .as_mut()
-                                    .map(|stdin| stdin.write_all(slice));
-                                if let Some(Err(e)) = write_res {
-                                    return Err(self.remuxer_write_error(e));
+                                if let Some(prev_err) = self.take_remux_writer_err() {
+                                    return Err(self.remuxer_write_error(prev_err));
+                                }
+                                if let Some(tx) = &self.remux_tx {
+                                    match tx.try_send(slice.to_vec()) {
+                                        Ok(()) => {}
+                                        Err(TrySendError::Full(pkt)) => {
+                                            if tx.send(pkt).is_err() {
+                                                let err = self
+                                                    .take_remux_writer_err()
+                                                    .unwrap_or_else(|| {
+                                                        io::Error::new(
+                                                            io::ErrorKind::BrokenPipe,
+                                                            "remuxer writer thread exited",
+                                                        )
+                                                    });
+                                                return Err(self.remuxer_write_error(err));
+                                            }
+                                        }
+                                        Err(TrySendError::Disconnected(_)) => {
+                                            let err = self
+                                                .take_remux_writer_err()
+                                                .unwrap_or_else(|| {
+                                                    io::Error::new(
+                                                        io::ErrorKind::BrokenPipe,
+                                                        "remuxer writer thread disconnected",
+                                                    )
+                                                });
+                                            return Err(self.remuxer_write_error(err));
+                                        }
+                                    }
                                 }
                                 self.bytes_encoded += (end - off) as u64;
                             }
@@ -1170,7 +1232,10 @@ mod linux_impl {
             }
 
             self.stop_streams();
-            drop(self.remux_stdin.take());
+            drop(self.remux_tx.take());
+            if let Some(h) = self.remux_writer.take() {
+                let _ = h.join();
+            }
 
             let out = self
                 .remux_child
@@ -1203,7 +1268,10 @@ mod linux_impl {
     impl Drop for V4l2M2mEncoder {
         fn drop(&mut self) {
             self.stop_streams();
-            drop(self.remux_stdin.take());
+            drop(self.remux_tx.take());
+            if let Some(h) = self.remux_writer.take() {
+                let _ = h.join();
+            }
             if let Some(mut child) = self.remux_child.take() {
                 let _ = child.wait();
             }
@@ -1263,6 +1331,29 @@ mod tests {
             !args.iter().any(|a| a == "-thread_queue_size"),
             "FFmpeg 9.x rejects -thread_queue_size on PulseAudio input: {args:?}"
         );
+
+        // Both input 0 (pipe:0) and input 1 (pulse) must share wallclock timestamps,
+        // and audio filter must not reset PTS with `first_pts=0`.
+        let wc_positions: Vec<usize> = args
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| (a == "-use_wallclock_as_timestamps").then_some(i))
+            .collect();
+        let input_positions: Vec<usize> = args
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| (a == "-i").then_some(i))
+            .collect();
+        assert_eq!(wc_positions.len(), 2, "both inputs need wallclock ts: {args:?}");
+        assert_eq!(input_positions.len(), 2);
+        assert!(wc_positions[0] < input_positions[0]);
+        assert!(wc_positions[1] > input_positions[0] && wc_positions[1] < input_positions[1]);
+        assert!(
+            !args.iter().any(|a| a.contains("first_pts=0")),
+            "first_pts=0 causes 1.8e9s A/V PTS mismatch against wallclock video: {args:?}"
+        );
+        assert!(args.iter().any(|a| a == "-avoid_negative_ts"));
+        assert!(args.iter().any(|a| a == "-max_interleave_delta"));
 
         let no_rot = build_bitstream_remuxer_args(out, VideoCodec::H264, 30, 0, None);
         assert!(!no_rot.iter().any(|a| a == "-display_rotation:v:0"));
