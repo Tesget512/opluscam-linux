@@ -376,9 +376,9 @@ impl CameraBackend for V4l2McBackend {
         ))
     }
 
-    fn next_frame_into_slice(
+    fn next_frame_with_sink(
         &mut self,
-        get_dst: &mut dyn FnMut(usize) -> Option<&mut [u8]>,
+        write_raw: &mut dyn FnMut(&[u8]) -> bool,
     ) -> Result<(RawFrame, bool), BackendError> {
         if !self.streaming {
             return Err(BackendError::NotStreaming);
@@ -386,10 +386,10 @@ impl CameraBackend for V4l2McBackend {
         #[cfg(target_os = "linux")]
         {
             if let Some(stream) = &mut self.live {
-                return stream.next_frame_into_slice(get_dst);
+                return stream.next_frame_with_sink(write_raw);
             }
         }
-        let _ = get_dst;
+        let _ = write_raw;
         Err(BackendError::Unsupported(
             "live V4L2 DQBUF loop requires connected CAMSS hardware",
         ))

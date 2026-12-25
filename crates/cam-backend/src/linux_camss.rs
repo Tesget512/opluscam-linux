@@ -1186,16 +1186,16 @@ impl LiveCamssStream {
     }
 
     pub fn next_frame(&mut self) -> Result<RawFrame, BackendError> {
-        let (frame, _) = self.next_frame_into_slice(&mut |_| None)?;
+        let (frame, _) = self.next_frame_with_sink(&mut |_| false)?;
         Ok(frame)
     }
 
-    /// Zero-allocation V4L2 DQBUF fast path: copies directly from the CAMSS MMAP
-    /// buffer into `get_dst(copy_len)` (e.g. Vulkan persistently mapped `raw_buf`)
+    /// Zero-allocation V4L2 DQBUF fast path: passes the CAMSS MMAP RAW10 slice
+    /// directly to `write_raw` (e.g. Vulkan persistently mapped `raw_buf`)
     /// without allocating or freeing a 12 MiB heap `Vec<u8>` every frame.
-    pub fn next_frame_into_slice(
+    pub fn next_frame_with_sink(
         &mut self,
-        get_dst: &mut dyn FnMut(usize) -> Option<&mut [u8]>,
+        write_raw: &mut dyn FnMut(&[u8]) -> bool,
     ) -> Result<(RawFrame, bool), BackendError> {
         let mut pfd = libc::pollfd {
             fd: self.video.as_raw_fd(),
@@ -1235,13 +1235,8 @@ impl LiveCamssStream {
 
         let copy_len = (self.stride * self.height as usize).min(self.buffers[idx as usize].len);
         let src = unsafe { std::slice::from_raw_parts(self.buffers[idx as usize].ptr, copy_len) };
-        let (data, direct) = if let Some(dst) = get_dst(copy_len) {
-            if dst.len() >= copy_len {
-                dst[..copy_len].copy_from_slice(src);
-                (Vec::new(), true)
-            } else {
-                (src.to_vec(), false)
-            }
+        let (data, direct) = if write_raw(src) {
+            (Vec::new(), true)
         } else {
             (src.to_vec(), false)
         };

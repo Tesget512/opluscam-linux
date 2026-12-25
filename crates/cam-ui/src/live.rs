@@ -93,9 +93,14 @@ impl PreviewIspEngine {
         #[cfg(feature = "vulkan")]
         if let Self::Vulkan(v) = self {
             let mut copied_len = 0usize;
-            let (raw, direct) = backend.next_frame_into_slice(&mut |len| {
-                copied_len = len;
-                v.map_raw_upload_slice(len).ok()
+            let (raw, direct) = backend.next_frame_with_sink(&mut |src| {
+                if let Ok(dst) = v.map_raw_upload_slice(src.len()) {
+                    dst.copy_from_slice(src);
+                    copied_len = src.len();
+                    true
+                } else {
+                    false
+                }
             })?;
             if direct {
                 v.commit_preuploaded_raw(&raw, copied_len);

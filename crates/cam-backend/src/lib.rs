@@ -78,13 +78,13 @@ pub trait CameraBackend: Send {
     }
     fn apply_controls(&mut self, controls: &CaptureControls) -> Result<(), BackendError>;
     fn next_frame(&mut self) -> Result<RawFrame, BackendError>;
-    /// Zero-allocation fast path: copies the next RAW10 frame directly into a
-    /// caller-supplied destination slice (e.g., persistently mapped Vulkan staging
-    /// memory) when `get_dst(byte_len)` returns `Some(dst)`. Returns `(frame, true)`
-    /// with empty `frame.data` on direct copy, or `(frame, false)` on fallback.
-    fn next_frame_into_slice(
+    /// Zero-allocation fast path: passes the live V4L2 MMAP RAW10 slice directly
+    /// to `write_raw` (e.g., copying once into persistently mapped Vulkan staging
+    /// memory). Returns `(frame, true)` with empty `frame.data` when `write_raw`
+    /// consumed the payload, or `(frame, false)` on fallback.
+    fn next_frame_with_sink(
         &mut self,
-        _get_dst: &mut dyn FnMut(usize) -> Option<&mut [u8]>,
+        _write_raw: &mut dyn FnMut(&[u8]) -> bool,
     ) -> Result<(RawFrame, bool), BackendError> {
         Ok((self.next_frame()?, false))
     }
