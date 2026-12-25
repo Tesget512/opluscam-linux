@@ -324,9 +324,9 @@ fn remosaic_quad_bayer_parallel(mosaic: &[f32], w: usize, h: usize, bayer: Bayer
             let x0 = qx * 4;
             let mut sums = [0.0_f32; 3];
             let mut cnts = [0.0_f32; 3];
-            for sy in 0..2 {
-                for sx in 0..2 {
-                    let c = colour_of[sy][sx] as usize;
+            for (sy, row_cols) in colour_of.iter().enumerate() {
+                for (sx, &col) in row_cols.iter().enumerate() {
+                    let c = col as usize;
                     let py = y0 + sy * 2;
                     let px = x0 + sx * 2;
                     let avg = 0.25
