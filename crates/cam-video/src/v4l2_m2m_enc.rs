@@ -63,6 +63,82 @@ pub fn compute_m2m_nv12_geometry(
     }
 }
 
+/// Builds the `ffmpeg` CLI argument list for zero-reencode Annex-B bitstream -> MP4
+/// remuxing (`-c:v copy`). Places `-display_rotation:v:0` strictly BEFORE `-i pipe:0`
+/// (FFmpeg requires `display_rotation` as an input option) and omits `-thread_queue_size`
+/// before `-f pulse` for FFmpeg 9.x compatibility.
+pub fn build_bitstream_remuxer_args(
+    output_path: &std::path::Path,
+    codec: VideoCodec,
+    fps: u32,
+    rotation_deg: u32,
+    mic_source: Option<&str>,
+) -> Vec<String> {
+    let in_fmt = match codec {
+        VideoCodec::Hevc => "hevc",
+        VideoCodec::H264 => "h264",
+    };
+    let mut args = vec![
+        "-nostdin".into(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-y".into(),
+        "-fflags".into(),
+        "+genpts".into(),
+        "-use_wallclock_as_timestamps".into(),
+        "1".into(),
+        "-f".into(),
+        in_fmt.into(),
+        "-framerate".into(),
+        fps.max(1).to_string(),
+    ];
+    let norm_rot = rotation_deg % 360;
+    if norm_rot != 0 {
+        let display_rot = (360 - norm_rot) % 360;
+        args.push("-display_rotation:v:0".into());
+        args.push(display_rot.to_string());
+    }
+    args.push("-i".into());
+    args.push("pipe:0".into());
+    if let Some(mic_src) = mic_source {
+        // NOTE: Do NOT pass `-thread_queue_size` before `-f pulse` on FFmpeg 9.x
+        // (FFmpeg 9.1 rejects it with exit 234 on PulseAudio input URLs).
+        args.extend([
+            "-f".into(),
+            "pulse".into(),
+            "-ac".into(),
+            "2".into(),
+            "-ar".into(),
+            "48000".into(),
+            "-i".into(),
+            mic_src.into(),
+        ]);
+    }
+    args.extend(["-map".into(), "0:v:0".into(), "-c:v".into(), "copy".into()]);
+    if mic_source.is_some() {
+        args.extend([
+            "-map".into(),
+            "1:a:0".into(),
+            "-c:a".into(),
+            "aac".into(),
+            "-b:a".into(),
+            "128k".into(),
+            "-af".into(),
+            "aresample=async=1:first_pts=0".into(),
+            "-shortest".into(),
+        ]);
+    }
+    args.extend([
+        "-movflags".into(),
+        "+faststart+frag_keyframe+empty_moov".into(),
+        "-f".into(),
+        "mp4".into(),
+        output_path.to_string_lossy().into_owned(),
+    ]);
+    args
+}
+
 #[cfg(target_os = "linux")]
 mod linux_impl {
     use super::*;
@@ -442,10 +518,6 @@ mod linux_impl {
         rotation_deg: u32,
         with_audio: bool,
     ) -> Result<(Child, ChildStdin, bool), VideoError> {
-        let in_fmt = match codec {
-            VideoCodec::Hevc => "hevc",
-            VideoCodec::H264 => "h264",
-        };
         let want_audio = with_audio && pulse_socket_available();
         let mic_src = if want_audio {
             detect_pulse_mic_source()
@@ -454,64 +526,14 @@ mod linux_impl {
         };
 
         let spawn_once = |enable_audio: bool| -> io::Result<Child> {
+            let mic = if enable_audio {
+                Some(mic_src.as_str())
+            } else {
+                None
+            };
+            let args = build_bitstream_remuxer_args(output_path, codec, fps, rotation_deg, mic);
             let mut cmd = Command::new("ffmpeg");
-            cmd.args([
-                "-nostdin",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-y",
-                "-fflags",
-                "+genpts",
-                "-use_wallclock_as_timestamps",
-                "1",
-                "-f",
-                in_fmt,
-                "-framerate",
-                &fps.to_string(),
-                "-i",
-                "pipe:0",
-            ]);
-            if enable_audio {
-                cmd.args([
-                    "-thread_queue_size",
-                    "1024",
-                    "-f",
-                    "pulse",
-                    "-ac",
-                    "2",
-                    "-ar",
-                    "48000",
-                    "-i",
-                    &mic_src,
-                ]);
-            }
-            cmd.args(["-map", "0:v:0", "-c:v", "copy"]);
-            if enable_audio {
-                cmd.args([
-                    "-map",
-                    "1:a:0",
-                    "-c:a",
-                    "aac",
-                    "-b:a",
-                    "128k",
-                    "-af",
-                    "aresample=async=1:first_pts=0",
-                    "-shortest",
-                ]);
-            }
-            let norm_rot = rotation_deg % 360;
-            if norm_rot != 0 {
-                let display_rot = (360 - norm_rot) % 360;
-                cmd.args(["-display_rotation:v:0", &display_rot.to_string()]);
-            }
-            cmd.args([
-                "-movflags",
-                "+faststart+frag_keyframe+empty_moov",
-                "-f",
-                "mp4",
-            ]);
-            cmd.arg(output_path);
+            cmd.args(&args);
             cmd.stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped());
@@ -520,7 +542,29 @@ mod linux_impl {
 
         let (mut child, audio_ok) = if want_audio {
             match spawn_once(true) {
-                Ok(c) => (c, true),
+                Ok(mut c) => {
+                    std::thread::sleep(Duration::from_millis(50));
+                    if let Ok(Some(_early_exit)) = c.try_wait() {
+                        if let Ok(out) = c.wait_with_output() {
+                            let err = String::from_utf8_lossy(&out.stderr);
+                            if !err.trim().is_empty() {
+                                eprintln!(
+                                    "opluscam: remuxer audio startup failed ({}), retrying video-only: {}",
+                                    out.status,
+                                    err.trim()
+                                );
+                            }
+                        }
+                        (
+                            spawn_once(false).map_err(|e| {
+                                VideoError::GStreamer(format!("ffmpeg remuxer spawn failed: {e}"))
+                            })?,
+                            false,
+                        )
+                    } else {
+                        (c, true)
+                    }
+                }
                 Err(_) => (
                     spawn_once(false).map_err(|e| {
                         VideoError::GStreamer(format!("ffmpeg remuxer spawn failed: {e}"))
@@ -828,6 +872,23 @@ mod linux_impl {
             }
         }
 
+        fn remuxer_write_error(&mut self, write_err: io::Error) -> VideoError {
+            drop(self.remux_stdin.take());
+            if let Some(child) = self.remux_child.take() {
+                if let Ok(out) = child.wait_with_output() {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    let trimmed = stderr.trim();
+                    if !trimmed.is_empty() {
+                        eprintln!("opluscam: MP4 remuxer error ({}): {trimmed}", out.status);
+                        return VideoError::GStreamer(format!(
+                            "remuxer bitstream write failed ({write_err}): {trimmed}"
+                        ));
+                    }
+                }
+            }
+            VideoError::GStreamer(format!("remuxer bitstream write failed: {write_err}"))
+        }
+
         /// Non-blockingly drains all completed encoded NAL packets from CAPTURE_MPLANE
         /// and any completed OUTPUT_MPLANE slots back into `free_slots`.
         /// Returns `true` if `V4L2_BUF_FLAG_LAST` (EOS) was observed.
@@ -878,12 +939,12 @@ mod linux_impl {
                                 let slice = unsafe {
                                     std::slice::from_raw_parts(region.ptr.add(off), end - off)
                                 };
-                                if let Some(stdin) = &mut self.remux_stdin {
-                                    stdin.write_all(slice).map_err(|e| {
-                                        VideoError::GStreamer(format!(
-                                            "remuxer bitstream write failed: {e}"
-                                        ))
-                                    })?;
+                                let write_res = self
+                                    .remux_stdin
+                                    .as_mut()
+                                    .map(|stdin| stdin.write_all(slice));
+                                if let Some(Err(e)) = write_res {
+                                    return Err(self.remuxer_write_error(e));
                                 }
                                 self.bytes_encoded += (end - off) as u64;
                             }
@@ -1177,5 +1238,34 @@ mod tests {
         // Tight fallback if driver reports unpadded sizeimage.
         let g_tight = compute_m2m_nv12_geometry(1920, 1080, 1920, 1920 * 1080 * 3 / 2, 4);
         assert_eq!(g_tight.aligned_height, 1080);
+    }
+
+    #[test]
+    fn remuxer_args_place_display_rotation_before_input_and_omit_pulse_thread_queue() {
+        let out = std::path::Path::new("/tmp/test_60fps.mp4");
+        let args =
+            build_bitstream_remuxer_args(out, VideoCodec::Hevc, 60, 90, Some("alsa_input.mic"));
+        let rot_idx = args
+            .iter()
+            .position(|a| a == "-display_rotation:v:0")
+            .expect("display_rotation must be present when rotation_deg != 0");
+        let input_idx = args
+            .iter()
+            .position(|a| a == "-i")
+            .expect("-i input must be present");
+        assert!(
+            rot_idx < input_idx,
+            "FFmpeg requires -display_rotation:v:0 before -i pipe:0: {args:?}"
+        );
+        assert_eq!(args[rot_idx + 1], "270");
+        assert_eq!(args[input_idx + 1], "pipe:0");
+        assert!(
+            !args.iter().any(|a| a == "-thread_queue_size"),
+            "FFmpeg 9.x rejects -thread_queue_size on PulseAudio input: {args:?}"
+        );
+
+        let no_rot = build_bitstream_remuxer_args(out, VideoCodec::H264, 30, 0, None);
+        assert!(!no_rot.iter().any(|a| a == "-display_rotation:v:0"));
+        assert!(no_rot.iter().any(|a| a == "h264"));
     }
 }

@@ -360,7 +360,9 @@ pub struct VulkanPreviewIsp {
     dmabuf_pool: Option<DmabufNv12Pool>,
     #[cfg(unix)]
     preview_dmabuf_pool: Option<DmabufPreviewPool>,
+    descriptors_dirty: bool,
     last_raw_sig: Option<(u64, u64, usize)>,
+    preuploaded_raw_sig: Option<(u64, u64, usize)>,
     device_name: String,
 }
 
@@ -395,6 +397,9 @@ fn build_uniforms(raw: &RawFrame, cfg: &IspConfig, dst_w: u32, dst_h: u32) -> Pr
     }
     if cfg.is_quad_bayer {
         flags |= 8;
+    }
+    if cfg.skip_stats {
+        flags |= 16;
     }
     let inv_span = 1.0 / (raw.white_level.saturating_sub(raw.black_level).max(1) as f32);
     PreviewUniformsGpu {
@@ -773,7 +778,9 @@ impl VulkanPreviewIsp {
             dmabuf_pool: None,
             #[cfg(unix)]
             preview_dmabuf_pool: None,
+            descriptors_dirty: false,
             last_raw_sig: None,
+            preuploaded_raw_sig: None,
             device_name,
         };
         engine.update_descriptors(false);
@@ -1474,9 +1481,53 @@ impl VulkanPreviewIsp {
         }
     }
 
+    /// Returns a writable slice pointing directly into the persistently mapped
+    /// Vulkan `raw_buf` so V4L2 capture can copy RAW10 once with zero heap allocation.
+    pub fn map_raw_upload_slice(&mut self, len: usize) -> Result<&mut [u8], IspError> {
+        let raw_bytes_aligned = ((len + 3) & !3) as u64;
+        if raw_bytes_aligned > self.raw_buf.size {
+            let new_buf = MappedGpuBuffer::create(
+                &self.device,
+                &self.mem_props,
+                raw_bytes_aligned,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+            )?;
+            self.raw_buf.destroy(&self.device);
+            self.raw_buf = new_buf;
+            self.descriptors_dirty = true;
+        }
+        self.last_raw_sig = None;
+        self.preuploaded_raw_sig = None;
+        let tail = raw_bytes_aligned as usize - len;
+        unsafe {
+            if tail > 0 {
+                std::ptr::write_bytes(self.raw_buf.ptr.add(len), 0, tail);
+            }
+            Ok(std::slice::from_raw_parts_mut(self.raw_buf.ptr, len))
+        }
+    }
+
+    /// Marks `raw_buf` as already populated with `raw`'s payload via `map_raw_upload_slice`.
+    pub fn commit_preuploaded_raw(&mut self, raw: &RawFrame, len: usize) {
+        let sig = (raw.sequence, raw.timestamp_ns, len);
+        self.preuploaded_raw_sig = Some(sig);
+        self.last_raw_sig = Some(sig);
+    }
+
     fn ensure_raw_uploaded(&mut self, raw: &RawFrame) -> Result<bool, IspError> {
+        let mut resized = std::mem::take(&mut self.descriptors_dirty);
+        if raw.data.is_empty() {
+            if let Some((seq, ts, _)) = self.preuploaded_raw_sig {
+                if seq == raw.sequence && ts == raw.timestamp_ns {
+                    return Ok(resized);
+                }
+            }
+            return Err(IspError::VulkanUnavailable(
+                "empty RawFrame passed without matching pre-uploaded Vulkan RAW buffer".into(),
+            ));
+        }
+        self.preuploaded_raw_sig = None;
         let raw_bytes_aligned = ((raw.data.len() + 3) & !3) as u64;
-        let mut resized = false;
         if raw_bytes_aligned > self.raw_buf.size {
             let new_buf = MappedGpuBuffer::create(
                 &self.device,
@@ -2010,11 +2061,13 @@ impl VulkanPreviewIsp {
                 self.uniform_buf.ptr,
                 std::mem::size_of::<PreviewUniformsGpu>(),
             );
-            std::ptr::write_bytes(
-                self.stats_buf.ptr,
-                0,
-                std::mem::size_of::<PreviewStatsGpu>(),
-            );
+            if !cfg.skip_stats {
+                std::ptr::write_bytes(
+                    self.stats_buf.ptr,
+                    0,
+                    std::mem::size_of::<PreviewStatsGpu>(),
+                );
+            }
         }
 
         unsafe {
@@ -2064,13 +2117,18 @@ impl VulkanPreviewIsp {
                 .map_err(|e| IspError::VulkanUnavailable(format!("wait_for_fences: {e}")))?;
         }
 
-        let gpu_stats = unsafe { std::ptr::read(self.stats_buf.ptr.cast::<PreviewStatsGpu>()) };
+        let stats = if cfg.skip_stats {
+            FrameStats::default()
+        } else {
+            let gpu_stats = unsafe { std::ptr::read(self.stats_buf.ptr.cast::<PreviewStatsGpu>()) };
+            decode_gpu_stats(&gpu_stats)
+        };
         Ok(DmabufPreviewOutput {
             fd: cloned_fd,
             width: dst_w,
             height: dst_h,
             stride_bytes,
-            stats: decode_gpu_stats(&gpu_stats),
+            stats,
         })
     }
 
@@ -2146,11 +2204,13 @@ impl VulkanPreviewIsp {
                 self.nv12_uniform_buf.ptr,
                 std::mem::size_of::<PreviewUniformsGpu>(),
             );
-            std::ptr::write_bytes(
-                self.stats_buf.ptr,
-                0,
-                std::mem::size_of::<PreviewStatsGpu>(),
-            );
+            if !preview_cfg.skip_stats {
+                std::ptr::write_bytes(
+                    self.stats_buf.ptr,
+                    0,
+                    std::mem::size_of::<PreviewStatsGpu>(),
+                );
+            }
         }
 
         unsafe {
@@ -2220,14 +2280,19 @@ impl VulkanPreviewIsp {
                 .map_err(|e| IspError::VulkanUnavailable(format!("wait_for_fences: {e}")))?;
         }
 
-        let gpu_stats = unsafe { std::ptr::read(self.stats_buf.ptr.cast::<PreviewStatsGpu>()) };
+        let stats = if preview_cfg.skip_stats {
+            FrameStats::default()
+        } else {
+            let gpu_stats = unsafe { std::ptr::read(self.stats_buf.ptr.cast::<PreviewStatsGpu>()) };
+            decode_gpu_stats(&gpu_stats)
+        };
         Ok((
             DmabufPreviewOutput {
                 fd: p_fd,
                 width: pw,
                 height: ph,
                 stride_bytes: p_stride,
-                stats: decode_gpu_stats(&gpu_stats),
+                stats,
             },
             total_bytes,
         ))
@@ -2502,5 +2567,36 @@ mod tests {
         assert_eq!(out.width, 48);
         assert_eq!(out.height, 64);
         assert!(out.stats.mean_luma > 0.0);
+
+        // Verify zero-alloc pre-uploaded RAW10 path & NV12 fast shader match output geometry.
+        let raw_len = raw.data.len();
+        {
+            let dst = engine
+                .map_raw_upload_slice(raw_len)
+                .expect("map_raw_upload_slice should succeed");
+            dst.copy_from_slice(&raw.data);
+        }
+        let mut header = raw;
+        header.data = Vec::new();
+        engine.commit_preuploaded_raw(&header, raw_len);
+        let out_pre = engine
+            .process_preview_exact(
+                &header,
+                &IspConfig {
+                    rotation_cw: 90,
+                    digital_gain: 2.0,
+                    is_video_pipeline: true,
+                    skip_stats: true,
+                    ..Default::default()
+                },
+                48,
+                64,
+            )
+            .expect("pre-uploaded vulkan preview should execute");
+        assert_eq!(out_pre.rgba8.len(), 48 * 64 * 4);
+        let nv12 = engine
+            .process_nv12_exact(&header, &IspConfig::default(), 64, 48)
+            .expect("pre-uploaded vulkan nv12 should execute");
+        assert_eq!(nv12.len(), 64 * 48 * 3 / 2);
     }
 }

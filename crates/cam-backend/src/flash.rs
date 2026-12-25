@@ -22,6 +22,7 @@ pub struct SysfsFlashController {
     max_flash_ma: u32,
     max_timeout_ms: u32,
     mode: FlashMode,
+    last_applied: Option<(FlashMode, u32, bool)>,
 }
 
 impl SysfsFlashController {
@@ -36,6 +37,7 @@ impl SysfsFlashController {
             max_flash_ma: profile.max_flash_ma,
             max_timeout_ms: profile.max_flash_timeout_ms,
             mode: FlashMode::Off,
+            last_applied: None,
         }
     }
 
@@ -47,24 +49,34 @@ impl SysfsFlashController {
             max_flash_ma,
             max_timeout_ms: 1280,
             mode: FlashMode::Off,
+            last_applied: None,
         }
     }
 
     /// Drives the dedicated microscope ring LED channel (`white:microscope-torch`)
     /// when present in sysfs, cleanly falling back to the primary flash LED node.
+    /// Skips redundant sysfs I/O on unchanged frames during 60fps capture.
     pub fn set_mode_for_microscope(
         &mut self,
         mode: FlashMode,
         torch_ratio: f32,
         use_microscope_channel: bool,
     ) -> Result<(), BackendError> {
+        let ratio_key = match mode {
+            FlashMode::Torch => (torch_ratio.clamp(0.05, 1.0) * 1000.0).round() as u32,
+            FlashMode::Off | FlashMode::Auto | FlashMode::On => 0,
+        };
+        let key = (mode, ratio_key, use_microscope_channel);
+        if self.last_applied == Some(key) {
+            return Ok(());
+        }
         self.mode = mode;
         let micro_dir = self
             .microscope_sysfs_dir
             .as_ref()
             .filter(|d| d.exists())
             .cloned();
-        if use_microscope_channel {
+        let res = if use_microscope_channel {
             if let Some(mdir) = micro_dir {
                 let _ = self.write_u32_in(&self.sysfs_dir, "brightness", 0);
                 let max_b = self.read_max_brightness_in(&mdir);
@@ -74,12 +86,20 @@ impl SysfsFlashController {
                     }
                     FlashMode::Off | FlashMode::Auto | FlashMode::On => 0,
                 };
-                return self.write_u32_in(&mdir, "brightness", brightness);
+                self.write_u32_in(&mdir, "brightness", brightness)
+            } else {
+                self.set_mode(mode, torch_ratio)
             }
-        } else if let Some(mdir) = micro_dir {
-            let _ = self.write_u32_in(&mdir, "brightness", 0);
+        } else {
+            if let Some(mdir) = micro_dir {
+                let _ = self.write_u32_in(&mdir, "brightness", 0);
+            }
+            self.set_mode(mode, torch_ratio)
+        };
+        if res.is_ok() {
+            self.last_applied = Some(key);
         }
-        self.set_mode(mode, torch_ratio)
+        res
     }
 
     fn write_u32_in(&self, dir: &Path, node: &str, value: u32) -> Result<(), BackendError> {
@@ -107,6 +127,7 @@ impl SysfsFlashController {
 
 impl FlashController for SysfsFlashController {
     fn set_mode(&mut self, mode: FlashMode, torch_ratio: f32) -> Result<(), BackendError> {
+        self.last_applied = None;
         self.mode = mode;
         let max_b = self.read_max_brightness();
         let brightness = match mode {
@@ -121,6 +142,7 @@ impl FlashController for SysfsFlashController {
         intensity_ratio: f32,
         timeout_ms: u32,
     ) -> Result<(), BackendError> {
+        self.last_applied = None;
         let ma = ((self.max_flash_ma as f32) * intensity_ratio.clamp(0.1, 1.0)).round() as u32;
         let timeout_us = timeout_ms.clamp(10, self.max_timeout_ms) * 1000;
         self.write_u32("flash_brightness", ma * 1000)?;

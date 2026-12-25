@@ -83,6 +83,28 @@ impl PreviewIspEngine {
         }
     }
 
+    /// Captures the next RAW10 frame directly into Vulkan's persistently mapped
+    /// `raw_buf` (zero heap allocation, single copy from V4L2 MMAP), transparently
+    /// falling back to `backend.next_frame()` on CPU or non-V4L2 backends.
+    pub fn capture_raw_into_isp(
+        &mut self,
+        backend: &mut dyn CameraBackend,
+    ) -> Result<RawFrame, cam_backend::BackendError> {
+        #[cfg(feature = "vulkan")]
+        if let Self::Vulkan(v) = self {
+            let mut copied_len = 0usize;
+            let (raw, direct) = backend.next_frame_into_slice(&mut |len| {
+                copied_len = len;
+                v.map_raw_upload_slice(len).ok()
+            })?;
+            if direct {
+                v.commit_preuploaded_raw(&raw, copied_len);
+            }
+            return Ok(raw);
+        }
+        backend.next_frame()
+    }
+
     #[cfg(all(unix, feature = "vulkan"))]
     pub fn process_preview_dmabuf(
         &mut self,
@@ -673,7 +695,7 @@ pub fn run_live_capture_suite(profile: &DeviceProfile, out_dir: &Path) -> Result
                                 let t_vid = Instant::now();
                                 let mut failed: Option<String> = None;
                                 for i in 0..n_frames {
-                                    let raw = match backend.next_frame() {
+                                    let raw = match isp.capture_raw_into_isp(&mut backend) {
                                         Ok(r) => r,
                                         Err(e) => {
                                             failed = Some(format!("frame {i}: {e}"));

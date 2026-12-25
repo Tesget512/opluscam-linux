@@ -60,6 +60,29 @@ fn read_raw10_dn(x: u32, y: u32) -> f32 {
     return f32((msb << 2u) | lsb);
 }
 
+// Reads an even-aligned pair of adjacent MIPI RAW10 pixels `(bx_even, bx_even+1)`
+// from the same 5-byte group using only 2 u32 storage loads instead of 4.
+fn read_raw10_pair_dn(bx_even: u32, y: u32) -> vec2<f32> {
+    let cx = min(bx_even, max(params.src_width, 2u) - 2u);
+    let cy = min(y, params.src_height - 1u);
+    let group = cx >> 2u;
+    let lane = cx & 3u;
+    let base = cy * params.src_stride + group * 5u;
+    let widx = base >> 2u;
+    let off = base & 3u;
+    let w0 = raw_bytes[widx];
+    let w1 = raw_bytes[widx + 1u];
+    let sh = off * 8u;
+    let hi_sh = (32u - sh) & 31u;
+    let msbs = select((w0 >> sh) | (w1 << hi_sh), w0, off == 0u);
+    let lsb_byte = (w1 >> sh) & 0xffu;
+    let m0 = (msbs >> (lane * 8u)) & 0xffu;
+    let m1 = (msbs >> ((lane + 1u) * 8u)) & 0xffu;
+    let l0 = (lsb_byte >> (lane * 2u)) & 3u;
+    let l1 = (lsb_byte >> ((lane + 1u) * 2u)) & 3u;
+    return vec2<f32>(f32((m0 << 2u) | l0), f32((m1 << 2u) | l1));
+}
+
 fn sample_lsc(u: f32, v: f32) -> vec3<f32> {
     let gx = clamp(u * 16.0, 0.0, 16.0);
     let gy = clamp(v * 12.0, 0.0, 12.0);
@@ -98,10 +121,12 @@ fn sample_bayer_quad_dn(x: u32, y: u32) -> vec4<f32> {
     }
     let bx = min(x & 0xfffffffeu, max(params.src_width, 2u) - 2u);
     let by = min(y & 0xfffffffeu, max(params.src_height, 2u) - 2u);
-    let p00 = read_raw10_dn(bx, by);
-    let p10 = read_raw10_dn(bx + 1u, by);
-    let p01 = read_raw10_dn(bx, by + 1u);
-    let p11 = read_raw10_dn(bx + 1u, by + 1u);
+    let row0 = read_raw10_pair_dn(bx, by);
+    let row1 = read_raw10_pair_dn(bx, by + 1u);
+    let p00 = row0.x;
+    let p10 = row0.y;
+    let p01 = row1.x;
+    let p11 = row1.y;
 
     if (params.bayer_order == 0u) {
         return vec4<f32>(p00, p10, p01, p11);
@@ -187,9 +212,9 @@ fn apply_color_filter(rgb_in: vec3<f32>, du_orig: f32, dv_orig: f32) -> vec3<f32
     }
 }
 
-fn eval_srgb(px: u32, py: u32, crop_x: f32, crop_y: f32) -> vec3<f32> {
-    let du_orig = (f32(px) + 0.5) / f32(params.dst_width);
-    let dv_orig = (f32(py) + 0.5) / f32(params.dst_height);
+fn map_sensor_uv(px_f: f32, py_f: f32, crop_x: f32, crop_y: f32) -> vec3<f32> {
+    let du_orig = px_f / f32(params.dst_width);
+    let dv_orig = py_f / f32(params.dst_height);
 
     var du = 0.5 + (du_orig - 0.5) * crop_x;
     let dv = 0.5 + (dv_orig - 0.5) * crop_y;
@@ -242,6 +267,15 @@ fn eval_srgb(px: u32, py: u32, crop_x: f32, crop_y: f32) -> vec3<f32> {
         let t = clamp((radial - (limit - 0.012)) / 0.018, 0.0, 1.0);
         fisheye_mask = 1.0 - t * t * (3.0 - 2.0 * t);
     }
+    return vec3<f32>(uv.x, uv.y, fisheye_mask);
+}
+
+fn eval_srgb(px: u32, py: u32, crop_x: f32, crop_y: f32, lsc: vec3<f32>) -> vec3<f32> {
+    let du_orig = (f32(px) + 0.5) / f32(params.dst_width);
+    let dv_orig = (f32(py) + 0.5) / f32(params.dst_height);
+    let mapped_uv = map_sensor_uv(f32(px) + 0.5, f32(py) + 0.5, crop_x, crop_y);
+    let uv = mapped_uv.xy;
+    let fisheye_mask = mapped_uv.z;
 
     let in_bounds = uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0;
     let uvc = clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0));
@@ -254,7 +288,6 @@ fn eval_srgb(px: u32, py: u32, crop_x: f32, crop_y: f32) -> vec3<f32> {
     let white_lvl = max(params.ccm_row2.w, 950.0);
     let knee = white_lvl - CLIP_RAMP;
 
-    let lsc = sample_lsc(uvc.x, uvc.y);
     var linear_rgb = max(vec3<f32>(q0.x, 0.5 * (q0.y + q0.z), q0.w) - vec3<f32>(params.black_level), vec3<f32>(0.0)) * params.inv_white_span * lsc;
     if (!in_bounds) {
         linear_rgb = vec3<f32>(0.0);
@@ -333,15 +366,23 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let x0 = gid.x << 2u;
     let y0 = gid.y << 1u;
 
-    let c00 = eval_srgb(x0, y0, crop_x, crop_y);
-    let c10 = eval_srgb(x0 + 1u, y0, crop_x, crop_y);
-    let c20 = eval_srgb(x0 + 2u, y0, crop_x, crop_y);
-    let c30 = eval_srgb(x0 + 3u, y0, crop_x, crop_y);
+    // Sample the smooth 17x13 LSC grid once per 4x2 tile (8x fewer lsc_grid fetches).
+    let tile_uv = clamp(
+        map_sensor_uv(f32(x0) + 2.0, f32(y0) + 1.0, crop_x, crop_y).xy,
+        vec2<f32>(0.0),
+        vec2<f32>(1.0)
+    );
+    let tile_lsc = sample_lsc(tile_uv.x, tile_uv.y);
 
-    let c01 = eval_srgb(x0, y0 + 1u, crop_x, crop_y);
-    let c11 = eval_srgb(x0 + 1u, y0 + 1u, crop_x, crop_y);
-    let c21 = eval_srgb(x0 + 2u, y0 + 1u, crop_x, crop_y);
-    let c31 = eval_srgb(x0 + 3u, y0 + 1u, crop_x, crop_y);
+    let c00 = eval_srgb(x0, y0, crop_x, crop_y, tile_lsc);
+    let c10 = eval_srgb(x0 + 1u, y0, crop_x, crop_y, tile_lsc);
+    let c20 = eval_srgb(x0 + 2u, y0, crop_x, crop_y, tile_lsc);
+    let c30 = eval_srgb(x0 + 3u, y0, crop_x, crop_y, tile_lsc);
+
+    let c01 = eval_srgb(x0, y0 + 1u, crop_x, crop_y, tile_lsc);
+    let c11 = eval_srgb(x0 + 1u, y0 + 1u, crop_x, crop_y, tile_lsc);
+    let c21 = eval_srgb(x0 + 2u, y0 + 1u, crop_x, crop_y, tile_lsc);
+    let c31 = eval_srgb(x0 + 3u, y0 + 1u, crop_x, crop_y, tile_lsc);
 
     let row0_word = rgb_to_y(c00)
         | (rgb_to_y(c10) << 8u)

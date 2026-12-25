@@ -28,8 +28,8 @@ use cam_backend::{
 };
 use cam_core::{
     AeState, AspectRatio, AwbController, AwbGains, CameraMode, CameraRole, ColorFilter,
-    DeviceProfile, FlashMode, FocalPreset, GridStyle, HybridAfController, HybridAfPhase,
-    SensorCalibration, StillFormat, StreamIntent, VideoCodec, VideoProfile,
+    DeviceProfile, FlashMode, FocalPreset, FrameStats, GridStyle, HybridAfController,
+    HybridAfPhase, SensorCalibration, StillFormat, StreamIntent, VideoCodec, VideoProfile,
 };
 use cam_isp::{IspConfig, LensShadingGrid, DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR};
 use cam_photo::capture::encode_rgba8_to_jpeg;
@@ -940,6 +940,8 @@ fn spawn_camera_worker(
             measured_fps: 0.0,
         };
         rt.open_active_camera(&event_tx);
+        let mut frame_idx: u64 = 0;
+        let mut cached_stats = FrameStats::default();
 
         loop {
             while let Ok(cmd) = cmd_rx.try_recv() {
@@ -1014,7 +1016,7 @@ fn spawn_camera_worker(
                 }
             }
 
-            let raw = match rt.backend.next_frame() {
+            let raw = match isp.capture_raw_into_isp(rt.backend.as_mut()) {
                 Ok(f) => f,
                 Err(_) => {
                     thread::sleep(Duration::from_millis(20));
@@ -1029,7 +1031,11 @@ fn spawn_camera_worker(
             let aspect = rt.state.effective_aspect();
             let (pw, ph) = preview_dims_for_aspect(aspect, is_vulkan_isp);
             let is_video_pipe = rt.state.is_video_shutter();
-            let cfg = rt.build_isp_config(cam_rot, false);
+            let mut cfg = rt.build_isp_config(cam_rot, false);
+            let skip_stats =
+                is_video_pipe && rt.active_stream_fmt.fps >= 45 && (frame_idx & 1) == 1;
+            cfg.skip_stats = skip_stats;
+            frame_idx = frame_idx.wrapping_add(1);
 
             let should_push_video = if rt.recorder.is_some() {
                 if rt.state.mode == CameraMode::Timelapse {
@@ -1240,25 +1246,28 @@ fn spawn_camera_worker(
             };
             let isp_ms = t0.elapsed().as_secs_f32() * 1000.0;
 
-            if !rt.state.ae_af_locked {
-                rt.ae.update(&out.stats, rt.state.pro.ev_bias);
-                rt.awb.update(&out.stats, is_video_pipe);
-                if rt.state.pro.manual_focus_pos.is_none() {
-                    if let Some(af) = &mut rt.af {
-                        if let Some(next_pos) =
-                            af.step_frame(out.stats.sharpness, out.stats.mean_luma)
-                        {
-                            rt.focus_pos = Some(next_pos);
-                        } else if let Some(caf_pos) = af.observe_caf(
-                            out.stats.mean_luma,
-                            out.stats.sharpness,
-                            rt.state.mode == CameraMode::Macro,
-                        ) {
-                            rt.focus_pos = Some(caf_pos);
+            if !skip_stats {
+                cached_stats = out.stats.clone();
+                if !rt.state.ae_af_locked {
+                    rt.ae.update(&out.stats, rt.state.pro.ev_bias);
+                    rt.awb.update(&out.stats, is_video_pipe);
+                    if rt.state.pro.manual_focus_pos.is_none() {
+                        if let Some(af) = &mut rt.af {
+                            if let Some(next_pos) =
+                                af.step_frame(out.stats.sharpness, out.stats.mean_luma)
+                            {
+                                rt.focus_pos = Some(next_pos);
+                            } else if let Some(caf_pos) = af.observe_caf(
+                                out.stats.mean_luma,
+                                out.stats.sharpness,
+                                rt.state.mode == CameraMode::Macro,
+                            ) {
+                                rt.focus_pos = Some(caf_pos);
+                            }
                         }
                     }
+                    rt.apply_controls();
                 }
-                rt.apply_controls();
             }
 
             if rec_pushed {
@@ -1336,7 +1345,11 @@ fn spawn_camera_worker(
                 rgba8: out.rgba8,
                 #[cfg(unix)]
                 dmabuf: dmabuf_out,
-                histogram: out.stats.histogram,
+                histogram: if skip_stats {
+                    cached_stats.histogram
+                } else {
+                    out.stats.histogram
+                },
                 hud,
                 recording: rt.recorder.is_some(),
                 rec_elapsed_secs: rt.rec_started_at.map_or(0, |t| t.elapsed().as_secs()),
@@ -3541,15 +3554,20 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
                     }
                 }
 
+                let mut hud_dirty = false;
                 if let Some(att_mon) = attitude.as_ref() {
                     let att = att_mon.snapshot();
                     let mut hs = hud_state.borrow_mut();
-                    hs.roll_deg = att.roll_deg;
-                    hs.is_level = att.is_level;
+                    if (hs.roll_deg - att.roll_deg).abs() >= 0.25 || hs.is_level != att.is_level {
+                        hs.roll_deg = att.roll_deg;
+                        hs.is_level = att.is_level;
+                        hud_dirty = true;
+                    }
                 }
 
                 let frame_opt = latest_frame.lock().ok().and_then(|mut g| g.take());
                 if let Some(frame) = frame_opt {
+                    hud_dirty = true;
                     #[cfg(unix)]
                     let dmabuf_desc = frame.dmabuf.as_ref().map(OwnedDmabufFrame::as_desc);
                     #[cfg(not(unix))]
@@ -3611,7 +3629,9 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
                         }
                     }
                 }
-                hud_area.queue_draw();
+                if hud_dirty {
+                    hud_area.queue_draw();
+                }
                 glib::ControlFlow::Continue
             });
         }

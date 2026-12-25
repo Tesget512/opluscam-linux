@@ -774,6 +774,9 @@ pub struct LiveCamssStream {
     current_exposure_us: u64,
     current_gain: f32,
     current_focus: Option<u32>,
+    last_exp_lines: Option<i32>,
+    last_gain_code: Option<i32>,
+    last_focus_pos: Option<i32>,
     sequence: u64,
 }
 
@@ -1062,6 +1065,9 @@ impl LiveCamssStream {
             current_exposure_us: 10_000,
             current_gain: 1.0,
             current_focus,
+            last_exp_lines: None,
+            last_gain_code: None,
+            last_focus_pos: None,
             sequence: 0,
         })
     }
@@ -1107,13 +1113,21 @@ impl LiveCamssStream {
                         }
                     }
                     let clamped = lines.clamp(self.exp_range.0, self.exp_range.1);
-                    let _ = set_ctrl(&self.sensor, CID_EXPOSURE, clamped);
+                    if self.last_exp_lines != Some(clamped)
+                        && set_ctrl(&self.sensor, CID_EXPOSURE, clamped).is_ok()
+                    {
+                        self.last_exp_lines = Some(clamped);
+                    }
                     self.current_exposure_us =
                         ((clamped as f64) * self.line_time_us).round() as u64;
                 } else if target_vb + 8 < self.current_vblank {
                     let safe_max = self.base_exp_max.min(self.exp_range.1);
                     let clamped = lines.clamp(self.exp_range.0, safe_max);
-                    let _ = set_ctrl(&self.sensor, CID_EXPOSURE, clamped);
+                    if self.last_exp_lines != Some(clamped)
+                        && set_ctrl(&self.sensor, CID_EXPOSURE, clamped).is_ok()
+                    {
+                        self.last_exp_lines = Some(clamped);
+                    }
                     if set_ctrl(&self.sensor, CID_VBLANK, target_vb).is_ok() {
                         self.current_vblank = target_vb;
                         if let Ok((min, max, _)) = query_ctrl_range(&self.sensor, CID_EXPOSURE) {
@@ -1124,13 +1138,21 @@ impl LiveCamssStream {
                         ((clamped as f64) * self.line_time_us).round() as u64;
                 } else {
                     let clamped = lines.clamp(self.exp_range.0, self.exp_range.1);
-                    let _ = set_ctrl(&self.sensor, CID_EXPOSURE, clamped);
+                    if self.last_exp_lines != Some(clamped)
+                        && set_ctrl(&self.sensor, CID_EXPOSURE, clamped).is_ok()
+                    {
+                        self.last_exp_lines = Some(clamped);
+                    }
                     self.current_exposure_us =
                         ((clamped as f64) * self.line_time_us).round() as u64;
                 }
             } else {
                 let clamped = lines.clamp(self.exp_range.0, self.exp_range.1);
-                let _ = set_ctrl(&self.sensor, CID_EXPOSURE, clamped);
+                if self.last_exp_lines != Some(clamped)
+                    && set_ctrl(&self.sensor, CID_EXPOSURE, clamped).is_ok()
+                {
+                    self.last_exp_lines = Some(clamped);
+                }
                 self.current_exposure_us = ((clamped as f64) * self.line_time_us).round() as u64;
             }
         }
@@ -1140,7 +1162,11 @@ impl LiveCamssStream {
                 .analogue_gain
                 .gain_to_code(gain)
                 .clamp(self.gain_range.0, self.gain_range.1);
-            let _ = set_ctrl(&self.sensor, CID_ANALOGUE_GAIN, code);
+            if self.last_gain_code != Some(code)
+                && set_ctrl(&self.sensor, CID_ANALOGUE_GAIN, code).is_ok()
+            {
+                self.last_gain_code = Some(code);
+            }
             self.current_gain = self.cam.analogue_gain.code_to_gain(code);
         }
         if let (Some(pos), Some(vcm)) = (controls.focus_position, &self.vcm) {
@@ -1149,13 +1175,28 @@ impl LiveCamssStream {
             } else {
                 pos as i32
             };
-            let _ = set_ctrl(vcm, CID_FOCUS_ABSOLUTE, clamped);
+            if self.last_focus_pos != Some(clamped)
+                && set_ctrl(vcm, CID_FOCUS_ABSOLUTE, clamped).is_ok()
+            {
+                self.last_focus_pos = Some(clamped);
+            }
             self.current_focus = Some(clamped as u32);
         }
         Ok(())
     }
 
     pub fn next_frame(&mut self) -> Result<RawFrame, BackendError> {
+        let (frame, _) = self.next_frame_into_slice(&mut |_| None)?;
+        Ok(frame)
+    }
+
+    /// Zero-allocation V4L2 DQBUF fast path: copies directly from the CAMSS MMAP
+    /// buffer into `get_dst(copy_len)` (e.g. Vulkan persistently mapped `raw_buf`)
+    /// without allocating or freeing a 12 MiB heap `Vec<u8>` every frame.
+    pub fn next_frame_into_slice(
+        &mut self,
+        get_dst: &mut dyn FnMut(usize) -> Option<&mut [u8]>,
+    ) -> Result<(RawFrame, bool), BackendError> {
         let mut pfd = libc::pollfd {
             fd: self.video.as_raw_fd(),
             events: libc::POLLIN,
@@ -1193,8 +1234,16 @@ impl LiveCamssStream {
         }
 
         let copy_len = (self.stride * self.height as usize).min(self.buffers[idx as usize].len);
-        let data = unsafe {
-            std::slice::from_raw_parts(self.buffers[idx as usize].ptr, copy_len).to_vec()
+        let src = unsafe { std::slice::from_raw_parts(self.buffers[idx as usize].ptr, copy_len) };
+        let (data, direct) = if let Some(dst) = get_dst(copy_len) {
+            if dst.len() >= copy_len {
+                dst[..copy_len].copy_from_slice(src);
+                (Vec::new(), true)
+            } else {
+                (src.to_vec(), false)
+            }
+        } else {
+            (src.to_vec(), false)
         };
 
         // Immediately re-queue buffer back to CAMSS.
@@ -1209,20 +1258,23 @@ impl LiveCamssStream {
         let seq = self.sequence;
         self.sequence += 1;
 
-        Ok(RawFrame {
-            width: self.width,
-            height: self.height,
-            stride: self.stride,
-            bayer: self.cam.bayer_order,
-            black_level: self.cam.black_level,
-            white_level: self.cam.white_level,
-            exposure_us: self.current_exposure_us,
-            analogue_gain: self.current_gain,
-            focus_position: self.current_focus,
-            sequence: seq,
-            timestamp_ns: ts_ns,
-            data,
-        })
+        Ok((
+            RawFrame {
+                width: self.width,
+                height: self.height,
+                stride: self.stride,
+                bayer: self.cam.bayer_order,
+                black_level: self.cam.black_level,
+                white_level: self.cam.white_level,
+                exposure_us: self.current_exposure_us,
+                analogue_gain: self.current_gain,
+                focus_position: self.current_focus,
+                sequence: seq,
+                timestamp_ns: ts_ns,
+                data,
+            },
+            direct,
+        ))
     }
 }
 

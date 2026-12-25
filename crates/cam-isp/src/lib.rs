@@ -93,6 +93,9 @@ pub struct IspConfig {
     pub is_video_pipeline: bool,
     /// True when the raw sensor buffer uses 4-cell Quad-Bayer / Tetracell CFA (e.g. S5KJN1 50MP).
     pub is_quad_bayer: bool,
+    /// Skips GPU 3A/histogram/AF atomic accumulation on alternating 60fps Video frames
+    /// (keeping 3A/AF running at 30 Hz while eliminating global atomic contention).
+    pub skip_stats: bool,
     /// Real-time EIS translational stabilization offset in normalized sensor UV (`[-0.06, 0.06]`).
     pub eis_offset: (f32, f32),
     /// Edge-aware micro-sharpening strength (`0.0 ..= 0.8`).
@@ -129,6 +132,7 @@ impl Default for IspConfig {
             digital_gain: 1.0,
             is_video_pipeline: false,
             is_quad_bayer: false,
+            skip_stats: false,
             eis_offset: (0.0, 0.0),
             sharpen_strength: 0.30,
             rotation_cw: 0,

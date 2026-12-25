@@ -18,7 +18,7 @@ struct PreviewUniforms {
     rotation_cw: u32,
     mirror_x: u32,
     undistort_mode: u32, // 0=off, 1=Kannala-Brandt rectilinear, 2=circular fisheye mask
-    flags: u32,          // bit0=focus_peaking, bit1=zebra, bit2=video_pipeline, bit3=quad_bayer
+    flags: u32,          // bit0=focus_peaking, bit1=zebra, bit2=video_pipeline, bit3=quad_bayer, bit4=skip_stats
     color_filter: u32,   // ColorFilter::shader_index()
     _pad0: u32,
     black_level: f32,
@@ -81,6 +81,29 @@ fn read_raw10_dn(x: u32, y: u32) -> f32 {
     return f32((msb << 2u) | lsb);
 }
 
+// Reads an even-aligned pair of adjacent MIPI RAW10 pixels `(bx_even, bx_even+1)`
+// from the same 5-byte group using only 2 u32 storage loads instead of 4.
+fn read_raw10_pair_dn(bx_even: u32, y: u32) -> vec2<f32> {
+    let cx = min(bx_even, max(params.src_width, 2u) - 2u);
+    let cy = min(y, params.src_height - 1u);
+    let group = cx >> 2u;
+    let lane = cx & 3u;
+    let base = cy * params.src_stride + group * 5u;
+    let widx = base >> 2u;
+    let off = base & 3u;
+    let w0 = raw_bytes[widx];
+    let w1 = raw_bytes[widx + 1u];
+    let sh = off * 8u;
+    let hi_sh = (32u - sh) & 31u;
+    let msbs = select((w0 >> sh) | (w1 << hi_sh), w0, off == 0u);
+    let lsb_byte = (w1 >> sh) & 0xffu;
+    let m0 = (msbs >> (lane * 8u)) & 0xffu;
+    let m1 = (msbs >> ((lane + 1u) * 8u)) & 0xffu;
+    let l0 = (lsb_byte >> (lane * 2u)) & 3u;
+    let l1 = (lsb_byte >> ((lane + 1u) * 2u)) & 3u;
+    return vec2<f32>(f32((m0 << 2u) | l0), f32((m1 << 2u) | l1));
+}
+
 fn sample_lsc(u: f32, v: f32) -> vec3<f32> {
     let gx = clamp(u * 16.0, 0.0, 16.0);
     let gy = clamp(v * 12.0, 0.0, 12.0);
@@ -121,10 +144,12 @@ fn sample_bayer_quad_dn(x: u32, y: u32) -> vec4<f32> {
     }
     let bx = min(x & 0xfffffffeu, max(params.src_width, 2u) - 2u);
     let by = min(y & 0xfffffffeu, max(params.src_height, 2u) - 2u);
-    let p00 = read_raw10_dn(bx, by);
-    let p10 = read_raw10_dn(bx + 1u, by);
-    let p01 = read_raw10_dn(bx, by + 1u);
-    let p11 = read_raw10_dn(bx + 1u, by + 1u);
+    let row0 = read_raw10_pair_dn(bx, by);
+    let row1 = read_raw10_pair_dn(bx, by + 1u);
+    let p00 = row0.x;
+    let p10 = row0.y;
+    let p01 = row1.x;
+    let p11 = row1.y;
 
     if (params.bayer_order == 0u) {
         return vec4<f32>(p00, p10, p01, p11); // R, G1, G2, B
@@ -342,9 +367,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var rgb = lift_rgb(wb_rgb, digital);
 
     // Gather 16x12 Planckian AWB zones, 256-bin highlight histogram, and exposure-normalized CDAF sharpness.
+    // Video mode samples 1 thread per 16x16 workgroup (16x less atomic contention on Adreno 730)
+    // and honors skip_stats (bit 4) on alternating 60fps frames; Photo mode uses an 8x8 grid.
     let af_u = params.dist_k2_af_roi.y;
     let af_v = params.dist_k2_af_roi.z;
-    if ((gid.x & 3u) == 0u && (gid.y & 3u) == 0u && in_bounds) {
+    let stats_mask = select(7u, 15u, (params.flags & 4u) != 0u);
+    if ((params.flags & 16u) == 0u
+        && (gid.x & stats_mask) == 0u
+        && (gid.y & stats_mask) == 0u
+        && in_bounds) {
         let raw_bright_norm = clamp((brightest - params.black_level) * params.inv_white_span, 0.0, 1.0);
         let hbin = min(u32(raw_bright_norm * 255.0), 255u);
         atomicAdd(&stats.histogram[hbin], 1u);
@@ -379,8 +410,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let qr = sample_bayer_quad_dn(sx_p, sy);
             let qt = sample_bayer_quad_dn(sx, sy_m);
             let qb = sample_bayer_quad_dn(sx, sy_p);
-            let qc = sample_bayer_quad_dn(sx, sy);
-            let g0 = max(0.5 * (qc.y + qc.z) - params.black_level, 0.0) * params.inv_white_span;
+            let g0 = max(0.5 * (q0.y + q0.z) - params.black_level, 0.0) * params.inv_white_span;
             let gl_v = max(0.5 * (ql.y + ql.z) - params.black_level, 0.0) * params.inv_white_span;
             let gr_v = max(0.5 * (qr.y + qr.z) - params.black_level, 0.0) * params.inv_white_span;
             let gt_v = max(0.5 * (qt.y + qt.z) - params.black_level, 0.0) * params.inv_white_span;

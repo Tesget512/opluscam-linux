@@ -78,6 +78,16 @@ pub trait CameraBackend: Send {
     }
     fn apply_controls(&mut self, controls: &CaptureControls) -> Result<(), BackendError>;
     fn next_frame(&mut self) -> Result<RawFrame, BackendError>;
+    /// Zero-allocation fast path: copies the next RAW10 frame directly into a
+    /// caller-supplied destination slice (e.g., persistently mapped Vulkan staging
+    /// memory) when `get_dst(byte_len)` returns `Some(dst)`. Returns `(frame, true)`
+    /// with empty `frame.data` on direct copy, or `(frame, false)` on fallback.
+    fn next_frame_into_slice(
+        &mut self,
+        _get_dst: &mut dyn FnMut(usize) -> Option<&mut [u8]>,
+    ) -> Result<(RawFrame, bool), BackendError> {
+        Ok((self.next_frame()?, false))
+    }
 }
 
 pub use flash::{FlashController, SysfsFlashController};
