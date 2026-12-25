@@ -315,8 +315,9 @@ pub(crate) fn preview_dims_for_mode(
 fn equiv_35mm_for_role(role: CameraRole) -> f32 {
     match role {
         CameraRole::RearUltrawide => 15.0,
-        CameraRole::RearWide => 24.0,
+        CameraRole::RearMain => 24.0,
         CameraRole::RearMicroscope => 24.0,
+        CameraRole::RearTelephoto => 50.0,
         CameraRole::Front => 26.0,
     }
 }
@@ -494,7 +495,7 @@ const ZSL_MAX_AGE: Duration = Duration::from_millis(850);
 struct ZslEntry {
     raw: RawFrame,
     captured_at: Instant,
-    sharpness: f32,
+    sharpness: f64,
 }
 
 struct ZslRingBuffer {
@@ -541,7 +542,7 @@ impl ZslRingBuffer {
         });
     }
 
-    fn set_latest_sharpness(&mut self, sharpness: f32) {
+    fn set_latest_sharpness(&mut self, sharpness: f64) {
         if let Some(back) = self.entries.back_mut() {
             back.sharpness = sharpness;
         }
@@ -1376,12 +1377,14 @@ fn spawn_camera_worker(
                 let zsl_raw = RawFrame {
                     width: raw.width,
                     height: raw.height,
-                    bytes_per_line: raw.bytes_per_line,
+                    stride: raw.stride,
                     bayer: raw.bayer,
                     black_level: raw.black_level,
                     white_level: raw.white_level,
                     exposure_us: raw.exposure_us,
                     analogue_gain: raw.analogue_gain,
+                    focus_position: raw.focus_position,
+                    sequence: raw.sequence,
                     timestamp_ns: raw.timestamp_ns,
                     data: zsl_buf,
                 };
@@ -4253,12 +4256,14 @@ mod tests {
         let mk = |tag: u8| RawFrame {
             width: 64,
             height: 48,
-            bytes_per_line: 80,
+            stride: 80,
             bayer: cam_core::BayerOrder::Rggb,
-            black_level: 64.0,
-            white_level: 1023.0,
+            black_level: 64,
+            white_level: 1023,
             exposure_us: 10_000,
             analogue_gain: 1.0,
+            focus_position: None,
+            sequence: tag as u64,
             timestamp_ns: tag as u64,
             data: vec![tag; 48 * 80],
         };
@@ -4278,7 +4283,10 @@ mod tests {
 
         let best = ring.take_fresh_best(2, 64, 48);
         assert_eq!(best.len(), 2);
-        assert_eq!(best[0].timestamp_ns, 4, "sharpest among newest 2 goes first");
+        assert_eq!(
+            best[0].timestamp_ns, 4,
+            "sharpest among newest 2 goes first"
+        );
         assert_eq!(best[1].timestamp_ns, 3);
     }
 

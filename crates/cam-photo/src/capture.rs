@@ -1215,12 +1215,8 @@ fn orient_undistort_crop(
                                 };
                                 [sample(0), sample(1), sample(2)]
                             };
-                            let mut c = apply_filter_rgb(
-                                sampled,
-                                cfg.color_filter,
-                                du_orig,
-                                dv_orig,
-                            );
+                            let mut c =
+                                apply_filter_rgb(sampled, cfg.color_filter, du_orig, dv_orig);
                             c[0] *= fisheye_mask;
                             c[1] *= fisheye_mask;
                             c[2] *= fisheye_mask;
@@ -1344,9 +1340,8 @@ pub fn apply_portrait_bokeh(rgb: &mut [u8], w: usize, h: usize, focus_roi: (f32,
                 for ox in -3..=3_isize {
                     let nx = (mx as isize + ox).clamp(0, mw as isize - 1) as usize;
                     let c1 = proxy_rgb[ny * mw + nx];
-                    let cd2 = (c0[0] - c1[0]).powi(2)
-                        + (c0[1] - c1[1]).powi(2)
-                        + (c0[2] - c1[2]).powi(2);
+                    let cd2 =
+                        (c0[0] - c1[0]).powi(2) + (c0[1] - c1[1]).powi(2) + (c0[2] - c1[2]).powi(2);
                     let sp2 = (ox * ox + oy * oy) as f32;
                     let wgt = (-sp2 * 0.11 - cd2 * 24.0).exp();
                     sum += matte[ny * mw + nx] * wgt;
@@ -1829,9 +1824,7 @@ pub fn parse_jpeg_exif(jpeg: &[u8]) -> Option<ParsedExif> {
     let mut parsed = ParsedExif::default();
     let mut exif_ifd_off: Option<usize> = None;
 
-    let parse_ifd = |ifd_off: usize,
-                     parsed: &mut ParsedExif,
-                     exif_ptr: &mut Option<usize>| {
+    let parse_ifd = |ifd_off: usize, parsed: &mut ParsedExif, exif_ptr: &mut Option<usize>| {
         let Some(count) = r16(ifd_off) else {
             return;
         };
@@ -1952,7 +1945,9 @@ mod quad_bayer_tests {
     fn enriched_exif_roundtrips_all_standard_fields() {
         let toml_text = include_str!("../../../configs/profiles/realme-gt2-pro-ferrari.toml");
         let profile = cam_core::DeviceProfile::from_toml_str(toml_text).unwrap();
-        let cam = profile.camera_by_role(cam_core::CameraRole::RearMain).unwrap();
+        let cam = profile
+            .camera_by_role(cam_core::CameraRole::RearMain)
+            .unwrap();
         let rgb = vec![128u8; 32 * 32 * 3];
         let jpg = encode_rgb8_to_jpeg(&rgb, 32, 32, 92).unwrap();
         let with_exif = inject_basic_exif(&jpg, &profile.device.name, cam, 4000, 200);
@@ -1962,7 +1957,10 @@ mod quad_bayer_tests {
         assert_eq!(parsed.model.as_deref(), Some("Realme GT2 Pro"));
         assert_eq!(parsed.orientation, Some(1));
         assert_eq!(parsed.software.as_deref(), Some("OplusCam Linux"));
-        assert!(parsed.date_time_original.as_deref().is_some_and(|s| s.len() == 19));
+        assert!(parsed
+            .date_time_original
+            .as_deref()
+            .is_some_and(|s| s.len() == 19));
         assert_eq!(parsed.iso, Some(200));
         assert!((parsed.exposure_time_s.unwrap() - 0.004).abs() < 1e-6);
         assert!((parsed.f_number.unwrap() - 1.8).abs() < 0.02);

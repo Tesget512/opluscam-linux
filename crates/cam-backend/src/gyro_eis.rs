@@ -457,10 +457,7 @@ impl GyroEisController {
         if !self.active.load(Ordering::Relaxed) {
             return EisTransform::default();
         }
-        self.transform
-            .lock()
-            .map(|g| *g)
-            .unwrap_or_default()
+        self.transform.lock().map(|g| *g).unwrap_or_default()
     }
 }
 
