@@ -2943,16 +2943,10 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
                     !is_front && !is_micro && !is_macro && !is_portrait && !is_fisheye,
                 );
                 btn_z_1x.set_visible(!is_front && !is_micro && !is_macro && !is_fisheye);
-                btn_z_2x.set_visible(
-                    !is_front && !is_micro && !is_macro && !is_fisheye && !is_hires,
-                );
+                btn_z_2x
+                    .set_visible(!is_front && !is_micro && !is_macro && !is_fisheye && !is_hires);
                 btn_z_5x.set_visible(
-                    !is_front
-                        && !is_micro
-                        && !is_macro
-                        && !is_portrait
-                        && !is_fisheye
-                        && !is_hires,
+                    !is_front && !is_micro && !is_macro && !is_portrait && !is_fisheye && !is_hires,
                 );
                 btn_z_20x.set_visible(is_micro);
                 btn_z_40x.set_visible(is_micro);
@@ -3065,7 +3059,11 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
                 }
                 for (_, icon_box, lbl, mode) in more_tiles_rc.iter() {
                     if *mode == CameraMode::HiRes {
-                        lbl.set_text(if is_front { "超清 32MP" } else { "超清 50MP" });
+                        lbl.set_text(if is_front {
+                            "超清 32MP"
+                        } else {
+                            "超清 50MP"
+                        });
                     }
                     if st.mode == *mode {
                         icon_box.add_css_class("active");
@@ -3685,7 +3683,9 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
                 *active_drawer.borrow_mut() = ActiveDrawer::None;
                 sync_worker();
                 let tip = match target_mode {
-                    CameraMode::HiRes => Some(format!("{} 超清画质模式", hires_mp_label(active_focal))),
+                    CameraMode::HiRes => {
+                        Some(format!("{} 超清画质模式", hires_mp_label(active_focal)))
+                    }
                     CameraMode::Fisheye150 => Some("150° 超广角模式".into()),
                     CameraMode::FisheyeCircle => Some("圆形鱼眼模式".into()),
                     CameraMode::Microscope => Some("显微镜模式 · 请贴近被摄物 2-4mm".into()),
@@ -4166,9 +4166,10 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
                         hs.af_locked = frame.af_locked;
                         // Avoid full-screen Cairo HUD redraws at 60fps when no dynamic overlay is active.
                         if hs.show_histogram
-                            || hs.focus_at.is_some()
+                            || hs.focus_shown_at.is_some()
                             || hs.shutter_flash_at.is_some()
                             || hs.countdown_value.is_some()
+                            || hs.zoom_badge.is_some()
                             || af_changed
                         {
                             hud_dirty = true;
