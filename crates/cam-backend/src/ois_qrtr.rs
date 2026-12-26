@@ -839,8 +839,9 @@ mod tests {
 
     #[test]
     fn qmi_ois_start_packet_encodes_suid_24fields_and_msgid_524() {
-        let cal = OisFactoryCalib::parse_bytes(b"10000\010000\010\010\0-16\06\00\00\0")
-            .expect("must parse RMX3301 mas_calibration.txt");
+        let cal =
+            OisFactoryCalib::parse_bytes(b"10000\x0010000\x0010\x0010\x00-16\x006\x000\x000\x00")
+                .expect("must parse RMX3301 mas_calibration.txt");
         assert_eq!(cal.gain_x, 10_000);
         assert_eq!(cal.gain_y, 10_000);
         assert_eq!(cal.delay_x, 10);
