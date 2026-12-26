@@ -26,9 +26,11 @@ pub const SNS_CLIENT_MSGID_DISABLE_REQ: u32 = 10;
 pub const OIS_SYSTEM_SUID_LOW: u64 = 0x414d_5349_4f4d_4b41;
 /// `ois_system` (`slpi_ois` / `AKMOISMANAGER00Q`) SUID high 64 bits (`"NAGER00Q"` LE).
 pub const OIS_SYSTEM_SUID_HIGH: u64 = 0x5130_3052_4547_414e;
-/// `SNS_OIS_SYSTEM_MSGID_START` (`0x20c`): starts 2 kHz AK7322C + BMI260 closed-loop OIS servo.
+/// `SNS_STD_SENSOR_MSGID_SNS_STD_ON_CHANGE_CONFIG` (`0x202`): subscribes to 200 Hz live Hall/gyro stream.
+pub const SNS_STD_MSGID_ON_CHANGE_CONFIG: u32 = 514;
+/// `SNS_OIS_SYSTEM_MSGID_START` (`0x20c`): stock CamX one-shot start request.
 pub const OIS_SYSTEM_MSGID_START: u32 = 524;
-/// `SNS_OIS_SYSTEM_MSGID_CONFIG` (`0x20d`): dynamically updates active OIS mode/params.
+/// `SNS_OIS_SYSTEM_MSGID_CONFIG` (`0x20d`): configures AK7322C + `mvg_fusion` mode & factory calib.
 pub const OIS_SYSTEM_MSGID_CONFIG: u32 = 525;
 /// `SNS_OIS_SYSTEM_MSGID_EXT` (`0x20e`): extended OIS command channel.
 pub const OIS_SYSTEM_MSGID_EXT: u32 = 526;
@@ -710,12 +712,16 @@ mod linux_impl {
         let mut active_mode = OisMode::from_u8(desired_mode.load(Ordering::Relaxed));
         let start_payload = encode_ois_params_config(active_mode, &calib, 0);
         let mut txn_id: u16 = 1;
-        let start_pkt = build_ois_qmi_request(txn_id, OIS_SYSTEM_MSGID_START, Some(&start_payload));
+        // Hardware-verified on RMX3301 SLPI (AK7322C + BMI260 + mvg_fusion):
+        // 1) CONFIG(525) latches 24-field factory calibration (vendor=2, gain/delay/offset,
+        //    use_ocs=1, Still/Movie mode -> 12-bit closed-loop center ~2048).
+        // 2) After 50 ms, ON_CHANGE(514) engages the steady 200 Hz Hall/gyro telemetry stream.
+        let cfg_pkt = build_ois_qmi_request(txn_id, OIS_SYSTEM_MSGID_CONFIG, Some(&start_payload));
         let sent = unsafe {
             libc::sendto(
                 fd,
-                start_pkt.as_ptr().cast::<libc::c_void>(),
-                start_pkt.len(),
+                cfg_pkt.as_ptr().cast::<libc::c_void>(),
+                cfg_pkt.len(),
                 0,
                 (&dst as *const SockAddrQrtr).cast::<libc::sockaddr>(),
                 mem::size_of::<SockAddrQrtr>() as libc::socklen_t,
@@ -726,15 +732,14 @@ mod linux_impl {
             return;
         }
 
-        // Also send an explicit CONFIG(525) immediately so if SLPI already kept an
-        // existing ois_system instance running, factory gain/mode take effect at once.
+        thread::sleep(std::time::Duration::from_millis(50));
         txn_id = txn_id.wrapping_add(1).max(1);
-        let cfg_pkt = build_ois_qmi_request(txn_id, OIS_SYSTEM_MSGID_CONFIG, Some(&start_payload));
+        let stream_pkt = build_ois_qmi_request(txn_id, SNS_STD_MSGID_ON_CHANGE_CONFIG, None);
         unsafe {
             let _ = libc::sendto(
                 fd,
-                cfg_pkt.as_ptr().cast::<libc::c_void>(),
-                cfg_pkt.len(),
+                stream_pkt.as_ptr().cast::<libc::c_void>(),
+                stream_pkt.len(),
                 0,
                 (&dst as *const SockAddrQrtr).cast::<libc::sockaddr>(),
                 mem::size_of::<SockAddrQrtr>() as libc::socklen_t,
@@ -758,6 +763,19 @@ mod linux_impl {
                         fd,
                         pkt.as_ptr().cast::<libc::c_void>(),
                         pkt.len(),
+                        0,
+                        (&dst as *const SockAddrQrtr).cast::<libc::sockaddr>(),
+                        mem::size_of::<SockAddrQrtr>() as libc::socklen_t,
+                    );
+                }
+                thread::sleep(std::time::Duration::from_millis(30));
+                txn_id = txn_id.wrapping_add(1).max(1);
+                let resub = build_ois_qmi_request(txn_id, SNS_STD_MSGID_ON_CHANGE_CONFIG, None);
+                unsafe {
+                    let _ = libc::sendto(
+                        fd,
+                        resub.as_ptr().cast::<libc::c_void>(),
+                        resub.len(),
                         0,
                         (&dst as *const SockAddrQrtr).cast::<libc::sockaddr>(),
                         mem::size_of::<SockAddrQrtr>() as libc::socklen_t,
@@ -808,8 +826,10 @@ mod linux_impl {
                     t.active = true;
                     t.servo_locked = sample.status >= 2;
                     t.rate_hz = ema_rate_hz;
-                    t.hall_x = sample.hall_x;
-                    t.hall_y = sample.hall_y;
+                    if sample.hall_x > 1.0 && sample.hall_y > 1.0 {
+                        t.hall_x = sample.hall_x;
+                        t.hall_y = sample.hall_y;
+                    }
                     t.gyro_dps = (sample.gyro_x_dps, sample.gyro_y_dps);
                     t.sample_count = samples;
                 }
