@@ -133,12 +133,12 @@ fn eval_icon_sdf(p_norm: vec2<f32>, icon_id: u32) -> f32 {
     } else if (icon_id == 6u) {
         // Trash can icon
         let lid = sd_segment(p_norm, vec2<f32>(-0.56, -0.44), vec2<f32>(0.56, -0.44)) - 0.085;
-        let handle = sd_segment(p_norm, vec2<f32>(-0.20, -0.62), vec2<f32>(0.20, -0.62)) - 0.085;
+        let top_bar = sd_segment(p_norm, vec2<f32>(-0.20, -0.62), vec2<f32>(0.20, -0.62)) - 0.085;
         let l = sd_segment(p_norm, vec2<f32>(-0.42, -0.42), vec2<f32>(-0.34, 0.62)) - 0.085;
         let r = sd_segment(p_norm, vec2<f32>(0.42, -0.42), vec2<f32>(0.34, 0.62)) - 0.085;
         let b = sd_segment(p_norm, vec2<f32>(-0.34, 0.62), vec2<f32>(0.34, 0.62)) - 0.085;
         let m = sd_segment(p_norm, vec2<f32>(0.0, -0.18), vec2<f32>(0.0, 0.42)) - 0.075;
-        return min(min(lid, handle), min(min(l, r), min(b, m)));
+        return min(min(lid, top_bar), min(min(l, r), min(b, m)));
     } else if (icon_id == 7u) {
         // Info circle (i)
         let ring = abs(length(p_norm) - 0.68) - 0.085;
@@ -178,73 +178,73 @@ fn eval_icon_sdf(p_norm: vec2<f32>, icon_id: u32) -> f32 {
 }
 
 @fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let mode = u32(in.params.z + 0.5);
+fn fs_main(v_in: VsOut) -> @location(0) vec4<f32> {
+    let mode = u32(v_in.params.z + 0.5);
 
     if (mode == 1u) {
         // Dynamic glyph atlas text
-        let cov = textureSample(tex_atlas, ui_sampler, in.uv).r;
-        let alpha = cov * in.color.a;
+        let cov = textureSampleLevel(tex_atlas, ui_sampler, v_in.uv, 0.0).r;
+        let alpha = cov * v_in.color.a;
         if (alpha < 0.004) {
             discard;
         }
-        return vec4<f32>(in.color.rgb, alpha);
+        return vec4<f32>(v_in.color.rgb, alpha);
     }
 
     if (mode == 2u) {
         // Sampled viewfinder / gallery photo with SDF rounded-corner clip
-        let radius = in.params.x;
-        let dist = sd_rounded_box(in.local_px, in.half_size, radius);
+        let radius = v_in.params.x;
+        let dist = sd_rounded_box(v_in.local_px, v_in.half_size, radius);
         let aa = 1.0 - smoothstep(-0.75, 0.75, dist);
         if (aa < 0.004) {
             discard;
         }
-        let texel = textureSample(tex_image, ui_sampler, in.uv);
-        var rgb = texel.rgb * in.color.rgb;
-        var alpha = texel.a * in.color.a * aa;
-        let bw = in.params.y;
+        let texel = textureSampleLevel(tex_image, ui_sampler, v_in.uv, 0.0);
+        var rgb = texel.rgb * v_in.color.rgb;
+        var alpha = texel.a * v_in.color.a * aa;
+        let bw = v_in.params.y;
         if (bw > 0.0) {
             let border_t = smoothstep(-bw - 0.75, -bw + 0.75, dist);
-            rgb = mix(rgb, in.border_color.rgb, border_t * in.border_color.a);
-            alpha = max(alpha, border_t * in.border_color.a * aa);
+            rgb = mix(rgb, v_in.border_color.rgb, border_t * v_in.border_color.a);
+            alpha = max(alpha, border_t * v_in.border_color.a * aa);
         }
         return vec4<f32>(rgb, alpha);
     }
 
     if (mode == 3u) {
         // Procedural anti-aliased SDF icon
-        let min_dim = max(min(in.half_size.x, in.half_size.y), 1.0);
-        let p_norm = in.local_px / min_dim;
-        let d = eval_icon_sdf(p_norm, u32(in.params.w + 0.5));
+        let min_dim = max(min(v_in.half_size.x, v_in.half_size.y), 1.0);
+        let p_norm = v_in.local_px / min_dim;
+        let d = eval_icon_sdf(p_norm, u32(v_in.params.w + 0.5));
         let px_w = 1.35 / min_dim;
         let cov = 1.0 - smoothstep(-px_w, px_w, d);
-        let alpha = cov * in.color.a;
+        let alpha = cov * v_in.color.a;
         if (alpha < 0.004) {
             discard;
         }
-        return vec4<f32>(in.color.rgb, alpha);
+        return vec4<f32>(v_in.color.rgb, alpha);
     }
 
     // mode == 0u : SDF rounded rect / circle / pill / vertical gradient
-    let radius = in.params.x;
-    let bw = in.params.y;
-    let dist = sd_rounded_box(in.local_px, in.half_size, radius);
+    let radius = v_in.params.x;
+    let bw = v_in.params.y;
+    let dist = sd_rounded_box(v_in.local_px, v_in.half_size, radius);
     let aa = 1.0 - smoothstep(-0.75, 0.75, dist);
     if (aa < 0.004) {
         discard;
     }
 
-    var fill = in.color;
+    var fill = v_in.color;
     if (bw < -0.5) {
         // Negative border_width selects smooth vertical gradient (color -> border_color)
-        let t = clamp((in.local_px.y + in.half_size.y) / max(in.half_size.y * 2.0, 1.0), 0.0, 1.0);
-        fill = mix(in.color, in.border_color, t);
+        let t = clamp((v_in.local_px.y + v_in.half_size.y) / max(v_in.half_size.y * 2.0, 1.0), 0.0, 1.0);
+        fill = mix(v_in.color, v_in.border_color, t);
         return vec4<f32>(fill.rgb, fill.a * aa);
     }
 
     if (bw > 0.0) {
         let border_t = smoothstep(-bw - 0.75, -bw + 0.75, dist);
-        let out_col = mix(fill, in.border_color, border_t);
+        let out_col = mix(fill, v_in.border_color, border_t);
         return vec4<f32>(out_col.rgb, out_col.a * aa);
     }
 
