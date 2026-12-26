@@ -246,8 +246,7 @@ impl Layout {
                 if is_pro {
                     let max_h = (pro_dial.y - top_bar_bottom - 18.0 * s).max(sw * 0.8);
                     let h = (sw * 4.0 / 3.0).min(max_h);
-                    let y =
-                        top_bar_bottom + ((pro_dial.y - top_bar_bottom - h) * 0.5).max(8.0 * s);
+                    let y = top_bar_bottom + ((pro_dial.y - top_bar_bottom - h) * 0.5).max(8.0 * s);
                     let ly = y + h - lens_h - 14.0 * s;
                     (
                         Rect {
@@ -753,10 +752,7 @@ pub fn run_vk_application(profile: DeviceProfile) -> Result<(), String> {
         }
         let pills_now = focal_pills_for_mode(&ui);
         if !pills_now.is_empty() {
-            let active_idx = pills_now
-                .iter()
-                .position(|&fp| fp == ui.focal)
-                .unwrap_or(0) as f32;
+            let active_idx = pills_now.iter().position(|&fp| fp == ui.focal).unwrap_or(0) as f32;
             let max_idx = (pills_now.len() - 1) as f32;
             lens_indicator_pos = lens_indicator_pos.clamp(0.0, max_idx);
             lens_indicator_pos += (active_idx - lens_indicator_pos) * k;
@@ -1848,7 +1844,16 @@ fn draw_camera_ui(
         let zx = (sw - zw) * 0.5;
         let zy = lay.lens_bar.y - zh - 10.0 * s;
         dl.shadow(zx, zy, zw, zh, 15.0 * s, 8.0 * s, SHADOW_COL);
-        dl.glass_rect(zx, zy, zw, zh, 15.0 * s, GLASS_BG_SOLID, 0.95 * s, AMBER_RIM);
+        dl.glass_rect(
+            zx,
+            zy,
+            zw,
+            zh,
+            15.0 * s,
+            GLASS_BG_SOLID,
+            0.95 * s,
+            AMBER_RIM,
+        );
         dl.text_mono_centered(
             &mut gfx.atlas,
             &ztxt,
@@ -2235,16 +2240,7 @@ fn draw_camera_ui(
             (lay.vf.y + 44.0 * s).max(lay.top_bar.y + lay.top_bar.h + 44.0 * s)
         };
         dl.shadow(tx, ty, tw, th, 17.0 * s, 10.0 * s, SHADOW_COL);
-        dl.glass_rect(
-            tx,
-            ty,
-            tw,
-            th,
-            17.0 * s,
-            GLASS_BG_SOLID,
-            0.9 * s,
-            GLASS_RIM,
-        );
+        dl.glass_rect(tx, ty, tw, th, 17.0 * s, GLASS_BG_SOLID, 0.9 * s, GLASS_RIM);
         dl.text_centered(
             &mut gfx.atlas,
             msg,
