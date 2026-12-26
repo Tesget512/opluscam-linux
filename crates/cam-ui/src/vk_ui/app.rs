@@ -21,12 +21,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const AMBER: [f32; 4] = [1.0, 0.72, 0.0, 1.0];
-const CRIMSON: [f32; 4] = [1.0, 0.23, 0.19, 1.0];
+const AMBER: [f32; 4] = [1.0, 0.745, 0.04, 1.0];
+const AMBER_SOFT: [f32; 4] = [1.0, 0.745, 0.04, 0.16];
+const AMBER_RIM: [f32; 4] = [1.0, 0.745, 0.04, 0.62];
+const CRIMSON: [f32; 4] = [0.98, 0.22, 0.19, 1.0];
 const WHITE: [f32; 4] = [1.0, 1.0, 1.0, 0.96];
-const WHITE_DIM: [f32; 4] = [1.0, 1.0, 1.0, 0.62];
-const GLASS_BG: [f32; 4] = [0.09, 0.09, 0.11, 0.76];
-const GLASS_BORDER: [f32; 4] = [1.0, 1.0, 1.0, 0.14];
+const WHITE_MED: [f32; 4] = [1.0, 1.0, 1.0, 0.76];
+const WHITE_DIM: [f32; 4] = [1.0, 1.0, 1.0, 0.50];
+const GLASS_BG: [f32; 4] = [0.075, 0.078, 0.095, 0.68];
+const GLASS_BG_SOLID: [f32; 4] = [0.065, 0.068, 0.082, 0.84];
+const GLASS_RIM: [f32; 4] = [1.0, 1.0, 1.0, 0.15];
+const SHADOW_COL: [f32; 4] = [0.0, 0.0, 0.0, 0.42];
 
 const MODES: &[CameraMode] = &[
     CameraMode::Night,
@@ -110,105 +115,18 @@ struct Layout {
 impl Layout {
     fn compute(sw: f32, sh: f32, scale: f32, aspect: AspectRatio, is_pro: bool) -> Self {
         let s = scale.clamp(1.0, 4.0);
-        let top_h = 76.0 * s;
+        // Clear Realme GT2 Pro top-left punch-hole & status bar cleanly.
         let top_bar = Rect {
-            x: 0.0,
-            y: 12.0 * s,
-            w: sw,
-            h: top_h,
-        };
-
-        let dock_h = 164.0 * s;
-        let mode_h = 44.0 * s;
-        let mode_strip = Rect {
-            x: 0.0,
-            y: sh - dock_h - mode_h,
-            w: sw,
-            h: mode_h,
-        };
-
-        let pro_bar_h = if is_pro { 46.0 * s } else { 0.0 };
-        let pro_dial_h = if is_pro { 54.0 * s } else { 0.0 };
-        let pro_bar = Rect {
-            x: 12.0 * s,
-            y: mode_strip.y - pro_bar_h - 4.0 * s,
-            w: sw - 24.0 * s,
-            h: pro_bar_h,
-        };
-        let pro_dial = Rect {
             x: 16.0 * s,
-            y: pro_bar.y - pro_dial_h - 4.0 * s,
-            w: sw - 32.0 * s,
-            h: pro_dial_h,
+            y: 38.0 * s,
+            w: (sw - 32.0 * s).max(1.0),
+            h: 46.0 * s,
         };
+        let top_bar_bottom = top_bar.y + top_bar.h;
 
-        let lens_h = 40.0 * s;
-        let lens_y = if is_pro {
-            pro_dial.y - lens_h - 8.0 * s
-        } else {
-            mode_strip.y - lens_h - 10.0 * s
-        };
-        let lens_bar = Rect {
-            x: sw * 0.14,
-            y: lens_y,
-            w: sw * 0.72,
-            h: lens_h,
-        };
-
-        // True commercial aspect framing on OLED canvas.
-        let vf = match aspect {
-            AspectRatio::Full => Rect {
-                x: 0.0,
-                y: 0.0,
-                w: sw,
-                h: sh,
-            },
-            AspectRatio::Ratio16x9 => {
-                let h = (sw * 16.0 / 9.0).min(sh);
-                let y = ((sh - dock_h - h) * 0.45).max(0.0);
-                Rect {
-                    x: 0.0,
-                    y,
-                    w: sw,
-                    h,
-                }
-            }
-            AspectRatio::Ratio21x9 => {
-                let h = (sw * 21.0 / 9.0).min(sh);
-                let y = ((sh - h) * 0.45).max(0.0);
-                Rect {
-                    x: 0.0,
-                    y,
-                    w: sw,
-                    h,
-                }
-            }
-            AspectRatio::Ratio1x1 => {
-                let h = sw;
-                let y = top_bar.y
-                    + top_bar.h
-                    + ((lens_y - top_bar.y - top_bar.h - h) * 0.42).max(8.0 * s);
-                Rect {
-                    x: 0.0,
-                    y,
-                    w: sw,
-                    h,
-                }
-            }
-            AspectRatio::Ratio4x3 => {
-                let h = (sw * 4.0 / 3.0).min(sh - top_bar.h - dock_h);
-                let y = top_bar.y + top_bar.h + 10.0 * s;
-                Rect {
-                    x: 0.0,
-                    y,
-                    w: sw,
-                    h,
-                }
-            }
-        };
-
-        let shutter_cy = sh - dock_h * 0.56;
+        // Ergonomic bottom thumb dock (65dp gesture safe margin on 20:9 OLED).
         let sh_sz = 82.0 * s;
+        let shutter_cy = sh - 106.0 * s;
         let shutter_btn = Rect {
             x: sw * 0.5 - sh_sz * 0.5,
             y: shutter_cy - sh_sz * 0.5,
@@ -217,16 +135,155 @@ impl Layout {
         };
         let side_sz = 54.0 * s;
         let thumb_btn = Rect {
-            x: sw * 0.18 - side_sz * 0.5,
+            x: sw * 0.175 - side_sz * 0.5,
             y: shutter_cy - side_sz * 0.5,
             w: side_sz,
             h: side_sz,
         };
         let flip_btn = Rect {
-            x: sw * 0.82 - side_sz * 0.5,
+            x: sw * 0.825 - side_sz * 0.5,
             y: shutter_cy - side_sz * 0.5,
             w: side_sz,
             h: side_sz,
+        };
+
+        let mode_h = 46.0 * s;
+        let mode_strip = Rect {
+            x: 0.0,
+            y: shutter_btn.y - 32.0 * s - mode_h,
+            w: sw,
+            h: mode_h,
+        };
+
+        let pro_bar_h = if is_pro { 48.0 * s } else { 0.0 };
+        let pro_dial_h = if is_pro { 56.0 * s } else { 0.0 };
+        let pro_bar = Rect {
+            x: 14.0 * s,
+            y: mode_strip.y - pro_bar_h - 10.0 * s,
+            w: (sw - 28.0 * s).max(1.0),
+            h: pro_bar_h,
+        };
+        let pro_dial = Rect {
+            x: 14.0 * s,
+            y: pro_bar.y - pro_dial_h - 8.0 * s,
+            w: (sw - 28.0 * s).max(1.0),
+            h: pro_dial_h,
+        };
+
+        let lens_h = if is_pro { 38.0 * s } else { 42.0 * s };
+        let (vf, lens_y) = match aspect {
+            AspectRatio::Full => {
+                let ly = if is_pro {
+                    pro_dial.y - lens_h - 12.0 * s
+                } else {
+                    mode_strip.y - lens_h - 26.0 * s
+                };
+                (
+                    Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        w: sw,
+                        h: sh,
+                    },
+                    ly,
+                )
+            }
+            AspectRatio::Ratio16x9 => {
+                let h = (sw * 16.0 / 9.0).min(sh);
+                let y = ((sh - 138.0 * s - h) * 0.42).max(0.0);
+                let ly = if is_pro {
+                    pro_dial.y - lens_h - 12.0 * s
+                } else {
+                    mode_strip.y - lens_h - 26.0 * s
+                };
+                (
+                    Rect {
+                        x: 0.0,
+                        y,
+                        w: sw,
+                        h,
+                    },
+                    ly,
+                )
+            }
+            AspectRatio::Ratio21x9 => {
+                let h = (sw * 21.0 / 9.0).min(sh);
+                let y = ((sh - h) * 0.45).max(0.0);
+                let ly = if is_pro {
+                    pro_dial.y - lens_h - 12.0 * s
+                } else {
+                    mode_strip.y - lens_h - 26.0 * s
+                };
+                (
+                    Rect {
+                        x: 0.0,
+                        y,
+                        w: sw,
+                        h,
+                    },
+                    ly,
+                )
+            }
+            AspectRatio::Ratio1x1 => {
+                let ly = if is_pro {
+                    pro_dial.y - lens_h - 12.0 * s
+                } else {
+                    mode_strip.y - lens_h - 30.0 * s
+                };
+                let h = sw.min((ly - top_bar_bottom - 20.0 * s).max(sw * 0.5));
+                let y = top_bar_bottom + ((ly - top_bar_bottom - h) * 0.48).max(10.0 * s);
+                (
+                    Rect {
+                        x: 0.0,
+                        y,
+                        w: sw,
+                        h,
+                    },
+                    ly,
+                )
+            }
+            AspectRatio::Ratio4x3 => {
+                if is_pro {
+                    let max_h = (pro_dial.y - top_bar_bottom - 18.0 * s).max(sw * 0.8);
+                    let h = (sw * 4.0 / 3.0).min(max_h);
+                    let y =
+                        top_bar_bottom + ((pro_dial.y - top_bar_bottom - h) * 0.5).max(8.0 * s);
+                    let ly = y + h - lens_h - 14.0 * s;
+                    (
+                        Rect {
+                            x: 0.0,
+                            y,
+                            w: sw,
+                            h,
+                        },
+                        ly,
+                    )
+                } else {
+                    let max_h = (mode_strip.y - top_bar_bottom - lens_h - 32.0 * s).max(sw * 0.8);
+                    let h = (sw * 4.0 / 3.0).min(max_h);
+                    let spare = (mode_strip.y - top_bar_bottom - h - lens_h).max(0.0);
+                    let top_gap = (spare * 0.34).max(12.0 * s);
+                    let mid_gap = (spare * 0.37).max(12.0 * s);
+                    let y = top_bar_bottom + top_gap;
+                    let ly = (y + h + mid_gap).min(mode_strip.y - lens_h - 16.0 * s);
+                    (
+                        Rect {
+                            x: 0.0,
+                            y,
+                            w: sw,
+                            h,
+                        },
+                        ly,
+                    )
+                }
+            }
+        };
+
+        let lens_bar = Rect {
+            x: sw * 0.14,
+            y: lens_y,
+            w: sw * 0.72,
+            h: lens_h,
         };
 
         Self {
@@ -243,6 +300,18 @@ impl Layout {
             thumb_btn,
             flip_btn,
         }
+    }
+}
+
+fn lens_pill_rect(lay: &Layout, count: usize) -> Rect {
+    let s = lay.s;
+    let cell = 52.0 * s;
+    let w = (count as f32 * cell + 14.0 * s).min(lay.lens_bar.w);
+    Rect {
+        x: (lay.sw - w) * 0.5,
+        y: lay.lens_bar.y,
+        w,
+        h: lay.lens_bar.h,
     }
 }
 
@@ -300,6 +369,7 @@ pub fn run_vk_application(profile: DeviceProfile) -> Result<(), String> {
     let mut switch_dim = 0.0f32;
     let mut flash_alpha = 0.0f32;
     let mut mode_scroll = mode_index(ui.mode) as f32;
+    let mut lens_indicator_pos = 1.0f32;
     let mut active_pro = ProParam::Iso;
     let mut toast: Option<(String, Instant)> = None;
     let mut focus_reticle: Option<(f32, f32, Instant)> = None;
@@ -681,6 +751,16 @@ pub fn run_vk_application(profile: DeviceProfile) -> Result<(), String> {
             let target_mode = mode_index(ui.mode) as f32;
             mode_scroll += (target_mode - mode_scroll) * k;
         }
+        let pills_now = focal_pills_for_mode(&ui);
+        if !pills_now.is_empty() {
+            let active_idx = pills_now
+                .iter()
+                .position(|&fp| fp == ui.focal)
+                .unwrap_or(0) as f32;
+            let max_idx = (pills_now.len() - 1) as f32;
+            lens_indicator_pos = lens_indicator_pos.clamp(0.0, max_idx);
+            lens_indicator_pos += (active_idx - lens_indicator_pos) * k;
+        }
         if let Some((_, dl_ts)) = &toast {
             if now >= *dl_ts {
                 toast = None;
@@ -722,6 +802,7 @@ pub fn run_vk_application(profile: DeviceProfile) -> Result<(), String> {
                 switch_dim,
                 flash_alpha,
                 mode_scroll,
+                lens_indicator_pos,
                 active_pro,
                 focus_reticle,
                 ev_overlay_until.is_some() || gesture == CamGesture::VfEvDrag,
@@ -934,9 +1015,10 @@ fn handle_camera_tap(
         return;
     }
 
-    // 4. Top Bar (6 even pill buttons)
+    // 4. Top Bar (6 even optical slots inside the floating glass island)
     if lay.top_bar.contains(x, y) {
-        let idx = ((x / lay.sw.max(1.0)) * 6.0).floor() as usize;
+        let rel = ((x - lay.top_bar.x) / lay.top_bar.w.max(1.0)).clamp(0.0, 0.999);
+        let idx = (rel * 6.0) as usize;
         match idx {
             0 => {
                 if ui.mode == CameraMode::Microscope {
@@ -1034,18 +1116,21 @@ fn handle_camera_tap(
         return;
     }
 
-    // 5. Lens Focal Pill Bar
-    if !ui.recording && lay.lens_bar.contains(x, y) {
-        let pills = focal_pills_for_mode(ui);
-        if !pills.is_empty() {
-            let rel = ((x - lay.lens_bar.x) / lay.lens_bar.w.max(1.0)).clamp(0.0, 0.999);
+    // 5. Lens Focal Pill Bar (exact hit-test matching drawn frosted glass capsule)
+    let pills = focal_pills_for_mode(ui);
+    if !ui.recording && !pills.is_empty() {
+        let pill_rect = lens_pill_rect(lay, pills.len());
+        if pill_rect.contains(x, y) {
+            let pad = 7.0 * lay.s;
+            let inner_w = (pill_rect.w - pad * 2.0).max(1.0);
+            let rel = ((x - (pill_rect.x + pad)) / inner_w).clamp(0.0, 0.999);
             let idx = (rel * pills.len() as f32) as usize;
             if let Some(&f) = pills.get(idx) {
                 ui.set_focal(f);
                 sync(ui);
             }
+            return;
         }
-        return;
     }
 
     // 6. Pro Parameter Selector Bar
@@ -1097,6 +1182,7 @@ fn draw_camera_ui(
     switch_dim: f32,
     flash_alpha: f32,
     mode_scroll: f32,
+    lens_indicator_pos: f32,
     active_pro: ProParam,
     focus_reticle: Option<(f32, f32, Instant)>,
     show_ev_slider: bool,
@@ -1118,8 +1204,13 @@ fn draw_camera_ui(
     let s = lay.s;
     let sw = lay.sw;
     let sh = lay.sh;
+    let eff_aspect = ui.effective_aspect();
+    let full_bleed = matches!(
+        eff_aspect,
+        AspectRatio::Full | AspectRatio::Ratio16x9 | AspectRatio::Ratio21x9
+    );
 
-    // 1. Live Zero-Copy Viewfinder Quad (center-cropped cleanly to match `lay.vf` aspect!)
+    // 1. Live Zero-Copy Viewfinder Quad (center-cropped cleanly to match `lay.vf` aspect)
     let tex_aspect = vf_tex_dims.0 as f32 / vf_tex_dims.1.max(1) as f32;
     let dst_aspect = lay.vf.w / lay.vf.h.max(1.0);
     let (u0, v0, u1, v1) = if tex_aspect > dst_aspect {
@@ -1137,10 +1228,15 @@ fn draw_camera_ui(
         1.0 - switch_dim * 0.65,
         1.0,
     ];
-    let vf_radius = if ui.effective_aspect() == AspectRatio::Full {
+    let vf_radius = if eff_aspect == AspectRatio::Full {
         0.0
     } else {
-        16.0 * s
+        18.0 * s
+    };
+    let vf_border_w = if eff_aspect == AspectRatio::Full {
+        0.0
+    } else {
+        0.85 * s
     };
     dl.image(
         TEX_VIEWFINDER,
@@ -1151,61 +1247,84 @@ fn draw_camera_ui(
         [u0, v0, u1, v1],
         vf_radius,
         vf_tint,
-        0.0,
-        [0.0; 4],
+        vf_border_w,
+        [1.0, 1.0, 1.0, 0.085],
     );
 
-    // 2. Composition Grid overlay
+    // Subtle bottom vignette inside viewfinder when focal pills float inside it (Pro 4:3)
+    if ui.mode == CameraMode::Pro && eff_aspect == AspectRatio::Ratio4x3 {
+        let scrim_h = 74.0 * s;
+        dl.gradient_v(
+            lay.vf.x,
+            lay.vf.y + lay.vf.h - scrim_h,
+            lay.vf.w,
+            scrim_h,
+            vf_radius,
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.52],
+        );
+    }
+
+    // 2. Composition Grid overlay (delicate optical hairlines)
     if ui.grid != GridStyle::Off {
         let (f1, f2) = if ui.grid == GridStyle::GoldenRatio {
             (0.382, 0.618)
         } else {
             (0.3333, 0.6667)
         };
-        let line_c = [1.0, 1.0, 1.0, 0.28];
-        let lw = (1.0 * s).max(1.0);
+        let line_c = [1.0, 1.0, 1.0, 0.22];
+        let lw = (0.9 * s).max(1.0);
         for f in [f1, f2] {
             dl.rect(lay.vf.x + lay.vf.w * f, lay.vf.y, lw, lay.vf.h, 0.0, line_c);
             dl.rect(lay.vf.x, lay.vf.y + lay.vf.h * f, lay.vf.w, lw, 0.0, line_c);
         }
     }
 
-    // 3. Horizon Spirit Level (subtle commercial crosshair near center)
+    // 3. Horizon Spirit Level (refined Leica-style center crosshair)
     if att.available && att.roll_deg.abs() < 28.0 {
         let cx = lay.vf.cx();
         let cy = lay.vf.cy();
         let col = if att.is_level {
             AMBER
         } else {
-            [1.0, 1.0, 1.0, 0.50]
+            [1.0, 1.0, 1.0, 0.44]
         };
-        let half_w = 24.0 * s;
-        let gap = 8.0 * s;
-        let dy = (att.roll_deg.to_radians().sin()) * half_w;
+        let half_w = 22.0 * s;
+        let gap = 7.0 * s;
+        let dy = att.roll_deg.to_radians().sin() * half_w;
         dl.rect(
             cx - half_w - gap,
-            cy - 1.0 * s - dy,
+            cy - 0.9 * s - dy,
             half_w,
-            2.0 * s,
-            1.0 * s,
+            1.8 * s,
+            0.9 * s,
             col,
         );
-        dl.rect(cx + gap, cy - 1.0 * s + dy, half_w, 2.0 * s, 1.0 * s, col);
+        dl.rect(cx + gap, cy - 0.9 * s + dy, half_w, 1.8 * s, 0.9 * s, col);
+        if att.is_level {
+            dl.rect(cx - 0.9 * s, cy - 3.5 * s, 1.8 * s, 7.0 * s, 0.9 * s, AMBER);
+        }
     }
 
-    // 4. Tap-to-Focus Animated Reticle + EV Sun Slider
+    // 4. Tap-to-Focus Optical Rangefinder Reticle + EV Sun Slider
     if let Some((fx, fy, ts)) = focus_reticle {
         let age = ts.elapsed().as_secs_f32();
+        let fade = if ui.ae_af_locked {
+            1.0
+        } else {
+            ((3.0 - age) / 0.4).clamp(0.0, 1.0)
+        };
         let pop = 1.0 + 0.24 * (-age * 14.0).exp();
         let rsz = 68.0 * s * pop;
-        let rcol = if ui.ae_af_locked || af_locked {
+        let mut rcol = if ui.ae_af_locked || af_locked {
             AMBER
         } else {
             WHITE
         };
+        rcol[3] *= fade;
         dl.icon(fx, fy, rsz, 10, rcol);
 
-        // EV bar beside reticle
+        // Precision vertical EV track + active amber fill beside reticle
         let ev_x = if fx > sw * 0.72 {
             fx - 48.0 * s
         } else {
@@ -1218,130 +1337,178 @@ fn draw_camera_ui(
             2.0 * s,
             bar_h,
             1.0 * s,
-            [1.0, 1.0, 1.0, 0.42],
+            [1.0, 1.0, 1.0, 0.34 * fade],
         );
         let ev_t = (-ui.pro.ev_bias / 3.0).clamp(-1.0, 1.0);
-        let sun_y = fy + ev_t * (bar_h * 0.46);
-        dl.icon(ev_x, sun_y, 20.0 * s, 9, AMBER);
+        let sun_y = fy + ev_t * (bar_h * 0.45);
+        if (sun_y - fy).abs() > 1.0 {
+            let y0 = fy.min(sun_y);
+            let h0 = (sun_y - fy).abs();
+            dl.rect(
+                ev_x - 1.1 * s,
+                y0,
+                2.2 * s,
+                h0,
+                1.1 * s,
+                [AMBER[0], AMBER[1], AMBER[2], 0.85 * fade],
+            );
+        }
+        dl.circle(ev_x, sun_y, 11.5 * s, [0.0, 0.0, 0.0, 0.48 * fade]);
+        dl.icon(
+            ev_x,
+            sun_y,
+            19.0 * s,
+            9,
+            [AMBER[0], AMBER[1], AMBER[2], fade],
+        );
         if ui.pro.ev_bias.abs() >= 0.05 {
             let ev_txt = format!("{:+.1} EV", ui.pro.ev_bias);
-            dl.text_centered(
+            dl.text_mono_centered(
                 &mut gfx.atlas,
                 &ev_txt,
                 ev_x,
                 fy + bar_h * 0.5 + 14.0 * s,
                 11.0 * s,
-                AMBER,
+                [AMBER[0], AMBER[1], AMBER[2], fade],
             );
         }
 
         if ui.ae_af_locked {
             let bw = 96.0 * s;
-            let bh = 22.0 * s;
-            dl.rect(
-                fx - bw * 0.5,
-                fy - rsz * 0.5 - bh - 6.0 * s,
-                bw,
-                bh,
-                11.0 * s,
-                [0.0, 0.0, 0.0, 0.65],
-            );
+            let bh = 23.0 * s;
+            let bx = (fx - bw * 0.5).clamp(lay.vf.x + 8.0 * s, lay.vf.x + lay.vf.w - bw - 8.0 * s);
+            let by = (fy - rsz * 0.5 - bh - 8.0 * s).max(lay.vf.y + 8.0 * s);
+            dl.glass_rect(bx, by, bw, bh, bh * 0.5, GLASS_BG_SOLID, 0.9 * s, AMBER_RIM);
             dl.text_centered(
                 &mut gfx.atlas,
                 "AE/AF 锁定",
-                fx,
-                fy - rsz * 0.5 - bh * 0.5 - 6.0 * s,
+                bx + bw * 0.5,
+                by + bh * 0.5,
                 11.0 * s,
                 AMBER,
             );
         }
     } else if show_ev_slider {
-        // Dedicated floating EV sun slider when dragging vertically anywhere on viewfinder.
+        // Dedicated floating frosted glass EV sun slider during vertical viewfinder drag
         let ev_x = sw - 34.0 * s;
         let ev_cy = lay.vf.cy();
         let bar_h = 148.0 * s;
-        dl.rect_border(
-            ev_x - 16.0 * s,
-            ev_cy - bar_h * 0.5 - 14.0 * s,
-            32.0 * s,
-            bar_h + 28.0 * s,
+        let cap_x = ev_x - 16.0 * s;
+        let cap_y = ev_cy - bar_h * 0.5 - 14.0 * s;
+        let cap_w = 32.0 * s;
+        let cap_h = bar_h + 28.0 * s;
+        dl.shadow(cap_x, cap_y, cap_w, cap_h, 16.0 * s, 10.0 * s, SHADOW_COL);
+        dl.glass_rect(
+            cap_x,
+            cap_y,
+            cap_w,
+            cap_h,
             16.0 * s,
-            [0.06, 0.06, 0.08, 0.72],
-            1.0 * s,
-            GLASS_BORDER,
+            GLASS_BG,
+            0.9 * s,
+            GLASS_RIM,
         );
         dl.rect(
-            ev_x - 1.5 * s,
+            ev_x - 1.25 * s,
             ev_cy - bar_h * 0.44,
-            3.0 * s,
+            2.5 * s,
             bar_h * 0.88,
-            1.5 * s,
-            [1.0, 1.0, 1.0, 0.32],
+            1.25 * s,
+            [1.0, 1.0, 1.0, 0.26],
         );
         let ev_t = (-ui.pro.ev_bias / 3.0).clamp(-1.0, 1.0);
         let sun_y = ev_cy + ev_t * (bar_h * 0.42);
-        dl.icon(ev_x, sun_y, 22.0 * s, 9, AMBER);
+        if (sun_y - ev_cy).abs() > 1.0 {
+            let y0 = ev_cy.min(sun_y);
+            let h0 = (sun_y - ev_cy).abs();
+            dl.rect(ev_x - 1.3 * s, y0, 2.6 * s, h0, 1.3 * s, AMBER);
+        }
+        dl.icon(ev_x, sun_y, 21.0 * s, 9, AMBER);
+
         let ev_badge = format!("EV {:+.1}", ui.pro.ev_bias);
-        let bw = gfx.atlas.measure_width(&ev_badge, 13.0 * s) + 22.0 * s;
+        let bw = gfx.atlas.measure_width_mono(&ev_badge, 12.5 * s) + 24.0 * s;
         let bh = 28.0 * s;
-        dl.rect_border(
-            (sw - bw) * 0.5,
-            lay.vf.y + 46.0 * s,
-            bw,
-            bh,
-            14.0 * s,
-            [0.06, 0.06, 0.08, 0.80],
-            1.0 * s,
-            AMBER,
-        );
-        dl.text_centered(
+        let bx = (sw - bw) * 0.5;
+        let by = (lay.top_bar.y + lay.top_bar.h + 14.0 * s).max(lay.vf.y + 14.0 * s);
+        dl.shadow(bx, by, bw, bh, 14.0 * s, 8.0 * s, SHADOW_COL);
+        dl.glass_rect(bx, by, bw, bh, 14.0 * s, GLASS_BG_SOLID, 0.9 * s, AMBER_RIM);
+        dl.text_mono_centered(
             &mut gfx.atlas,
             &ev_badge,
             sw * 0.5,
-            lay.vf.y + 46.0 * s + bh * 0.5,
-            13.0 * s,
+            by + bh * 0.5,
+            12.5 * s,
             AMBER,
         );
     }
 
-    // 5. Top Scrim + Translucent Glass Bar
-    dl.gradient_v(
-        0.0,
-        0.0,
-        sw,
-        lay.top_bar.y + lay.top_bar.h + 18.0 * s,
-        0.0,
-        [0.0, 0.0, 0.0, 0.74],
-        [0.0, 0.0, 0.0, 0.0],
+    // 5. Unified Minimalist Top Frosted Glass Island (clears punch-hole & status bar)
+    if full_bleed {
+        dl.gradient_v(
+            0.0,
+            0.0,
+            sw,
+            lay.top_bar.y + lay.top_bar.h + 26.0 * s,
+            0.0,
+            [0.0, 0.0, 0.0, 0.72],
+            [0.0, 0.0, 0.0, 0.0],
+        );
+    }
+    dl.shadow(
+        lay.top_bar.x,
+        lay.top_bar.y,
+        lay.top_bar.w,
+        lay.top_bar.h,
+        lay.top_bar.h * 0.5,
+        10.0 * s,
+        SHADOW_COL,
     );
-    let tb_cy = lay.top_bar.cy();
-    let slot_w = sw / 6.0;
+    dl.glass_rect(
+        lay.top_bar.x,
+        lay.top_bar.y,
+        lay.top_bar.w,
+        lay.top_bar.h,
+        lay.top_bar.h * 0.5,
+        GLASS_BG,
+        0.9 * s,
+        GLASS_RIM,
+    );
 
-    // [0] Flash icon
-    let flash_icon = if ui.flash == FlashMode::Off { 4 } else { 3 };
-    let flash_col = if ui.flash == FlashMode::Off {
-        WHITE_DIM
-    } else {
-        AMBER
-    };
-    dl.icon(slot_w * 0.5, tb_cy, 24.0 * s, flash_icon, flash_col);
-    let flash_sub = match ui.flash {
-        FlashMode::Auto => "A",
-        FlashMode::Torch => "补",
-        _ => "",
-    };
-    if !flash_sub.is_empty() {
-        dl.text(
-            &mut gfx.atlas,
-            flash_sub,
-            slot_w * 0.5 + 10.0 * s,
-            tb_cy + 12.0 * s,
-            10.0 * s,
-            AMBER,
-        );
+    let tb_cy = lay.top_bar.cy();
+    let slot_w = lay.top_bar.w / 6.0;
+    let slot_cx = |idx: usize| lay.top_bar.x + (idx as f32 + 0.5) * slot_w;
+
+    // [0] Flash (sculpted bolt + subtle amber halo when active)
+    let flash_on = ui.flash != FlashMode::Off;
+    let flash_x = slot_cx(0);
+    if flash_on {
+        dl.glass_circle(flash_x, tb_cy, 15.5 * s, AMBER_SOFT, 0.8 * s, AMBER_RIM);
+    }
+    dl.icon(
+        flash_x,
+        tb_cy,
+        20.0 * s,
+        if flash_on { 3 } else { 4 },
+        if flash_on { AMBER } else { WHITE_MED },
+    );
+    match ui.flash {
+        FlashMode::Auto => {
+            dl.text_mono(
+                &mut gfx.atlas,
+                "A",
+                flash_x + 7.5 * s,
+                tb_cy + 10.0 * s,
+                9.0 * s,
+                AMBER,
+            );
+        }
+        FlashMode::Torch => {
+            dl.circle(flash_x + 10.5 * s, tb_cy - 8.5 * s, 2.5 * s, AMBER);
+        }
+        _ => {}
     }
 
-    // [1] HDR / EIS pill
+    // [1] HDR / EIS badge (clean typography; soft amber glass capsule only when ON)
     let (p1_lbl, p1_on) = if ui.is_video_shutter() {
         (
             "EIS",
@@ -1350,9 +1517,9 @@ fn draw_camera_ui(
     } else {
         ("HDR", ui.hdr_enabled)
     };
-    draw_top_pill(dl, gfx, slot_w * 1.5, tb_cy, p1_lbl, p1_on, s);
+    draw_top_badge(dl, gfx, slot_cx(1), tb_cy, p1_lbl, p1_on, s);
 
-    // [2] Aspect or Video Resolution/FPS pill
+    // [2] Aspect ratio or Video Resolution/FPS badge
     let p2_lbl = if ui.is_video_shutter() {
         ui.video_profile.compact_badge()
     } else {
@@ -1364,120 +1531,159 @@ fn draw_camera_ui(
             AspectRatio::Ratio21x9 => "21:9".into(),
         }
     };
-    draw_top_pill(
-        dl,
-        gfx,
-        slot_w * 2.5,
-        tb_cy,
-        &p2_lbl,
-        ui.is_video_shutter() && ui.video_profile.fps >= 60,
-        s,
-    );
+    let p2_hi =
+        ui.is_video_shutter() && (ui.video_profile.fps >= 60 || ui.video_profile.height >= 2160);
+    draw_top_badge(dl, gfx, slot_cx(2), tb_cy, &p2_lbl, p2_hi, s);
 
-    // [3] Grid
+    // [3] Framed 3x3 Viewfinder Composition Grid icon
+    let grid_on = ui.grid != GridStyle::Off;
+    let grid_x = slot_cx(3);
+    if grid_on {
+        dl.glass_circle(grid_x, tb_cy, 15.5 * s, AMBER_SOFT, 0.8 * s, AMBER_RIM);
+    }
     dl.icon(
-        slot_w * 3.5,
+        grid_x,
         tb_cy,
-        22.0 * s,
+        19.5 * s,
         8,
-        if ui.grid != GridStyle::Off {
-            AMBER
-        } else {
-            WHITE_DIM
-        },
+        if grid_on { AMBER } else { WHITE_MED },
     );
 
-    // [4] Timer
-    let t_lbl = if ui.timer_sec == 0 {
-        "定时".into()
+    // [4] Stopwatch Timer icon (expands cleanly into compact amber pill when 3s/10s)
+    let timer_x = slot_cx(4);
+    if ui.timer_sec == 0 {
+        dl.icon(timer_x, tb_cy, 20.0 * s, 11, WHITE_MED);
     } else {
-        format!("{}s", ui.timer_sec)
-    };
-    draw_top_pill(dl, gfx, slot_w * 4.5, tb_cy, &t_lbl, ui.timer_sec > 0, s);
-
-    // [5] HUD
-    draw_top_pill(dl, gfx, slot_w * 5.5, tb_cy, "HUD", ui.show_debug_hud, s);
-
-    // 6. Recording Red Timer Pill OR Live Diagnostic HUD + Histogram
-    if ui.recording {
-        let rec_txt = format!(
-            "● {:02}:{:02}",
-            rec_elapsed_secs / 60,
-            rec_elapsed_secs % 60
+        let t_lbl = format!("{}s", ui.timer_sec);
+        let pw = 50.0 * s;
+        let ph = 26.0 * s;
+        dl.glass_rect(
+            timer_x - pw * 0.5,
+            tb_cy - ph * 0.5,
+            pw,
+            ph,
+            ph * 0.5,
+            AMBER_SOFT,
+            0.85 * s,
+            AMBER_RIM,
         );
-        let pw = 98.0 * s;
+        dl.icon(timer_x - 11.0 * s, tb_cy, 15.0 * s, 11, AMBER);
+        dl.text_mono_centered(
+            &mut gfx.atlas,
+            &t_lbl,
+            timer_x + 9.0 * s,
+            tb_cy,
+            11.0 * s,
+            AMBER,
+        );
+    }
+
+    // [5] Telemetry / Pro HUD Sliders icon (replaces clunky "HUD" text box)
+    let hud_x = slot_cx(5);
+    if ui.show_debug_hud {
+        dl.glass_circle(hud_x, tb_cy, 15.5 * s, AMBER_SOFT, 0.8 * s, AMBER_RIM);
+    }
+    dl.icon(
+        hud_x,
+        tb_cy,
+        19.5 * s,
+        12,
+        if ui.show_debug_hud { AMBER } else { WHITE_MED },
+    );
+
+    // 6. Recording Pill OR Expanded Telemetry HUD + Histogram OR Whisper-Quiet Exposure Pill
+    if ui.recording {
+        let rec_txt = format!("{:02}:{:02}", rec_elapsed_secs / 60, rec_elapsed_secs % 60);
+        let pw = 92.0 * s;
         let ph = 30.0 * s;
-        let py = lay.top_bar.y + lay.top_bar.h + 6.0 * s;
-        dl.rect_border(
-            (sw - pw) * 0.5,
+        let px = (sw - pw) * 0.5;
+        let py = (lay.top_bar.y + lay.top_bar.h + 10.0 * s).max(lay.vf.y + 12.0 * s);
+        dl.shadow(px, py, pw, ph, 15.0 * s, 8.0 * s, SHADOW_COL);
+        dl.glass_rect(
+            px,
             py,
             pw,
             ph,
             15.0 * s,
-            [0.0, 0.0, 0.0, 0.72],
-            1.2 * s,
-            CRIMSON,
+            [0.10, 0.03, 0.03, 0.78],
+            1.0 * s,
+            [CRIMSON[0], CRIMSON[1], CRIMSON[2], 0.75],
         );
-        dl.text_centered(
+        dl.circle(px + 18.0 * s, py + ph * 0.5, 4.0 * s, CRIMSON);
+        dl.text_mono_centered(
             &mut gfx.atlas,
             &rec_txt,
-            sw * 0.5,
+            px + pw * 0.5 + 7.0 * s,
             py + ph * 0.5,
-            14.0 * s,
-            CRIMSON,
+            13.5 * s,
+            WHITE,
         );
     } else if ui.show_debug_hud {
-        let hy = lay.top_bar.y + lay.top_bar.h + 6.0 * s;
-        let hh = 52.0 * s;
-        dl.rect_border(
-            12.0 * s,
+        let hy = lay.top_bar.y + lay.top_bar.h + 10.0 * s;
+        let hh = 54.0 * s;
+        let hx_card = 16.0 * s;
+        let hw_card = sw - 32.0 * s;
+        dl.shadow(hx_card, hy, hw_card, hh, 14.0 * s, 10.0 * s, SHADOW_COL);
+        dl.glass_rect(
+            hx_card,
             hy,
-            sw - 24.0 * s,
+            hw_card,
             hh,
-            12.0 * s,
-            [0.05, 0.05, 0.07, 0.78],
-            1.0 * s,
-            GLASS_BORDER,
+            14.0 * s,
+            GLASS_BG_SOLID,
+            0.9 * s,
+            GLASS_RIM,
         );
-        dl.text(
+        dl.text_mono(
             &mut gfx.atlas,
             hud_str,
-            22.0 * s,
-            hy + 21.0 * s,
-            11.5 * s,
+            hx_card + 14.0 * s,
+            hy + 22.0 * s,
+            11.0 * s,
             WHITE,
         );
         let status_line = format!(
-            "Vulkan Native 120Hz UI  |  VF {:.1}fps  |  OIS {} ({:.0}Hz)  |  AF {}",
+            "120Hz VK  ·  VF {:.1}fps  ·  OIS {} ({:.0}Hz)  ·  AF {}",
             measured_fps,
             if ois_locked { "LOCK" } else { "OFF" },
             ois_hz,
             focus_pos.map_or_else(|| "FF".into(), |p| p.to_string()),
         );
-        dl.text(
+        dl.text_mono(
             &mut gfx.atlas,
             &status_line,
-            22.0 * s,
-            hy + 41.0 * s,
-            11.0 * s,
+            hx_card + 14.0 * s,
+            hy + 42.0 * s,
+            10.5 * s,
             AMBER,
         );
 
-        // Live compact 64-bin luminance histogram
-        let hist_w = 136.0 * s;
-        let hist_h = 44.0 * s;
+        // Sleek 64-bin luminance histogram card
+        let hist_w = 140.0 * s;
+        let hist_h = 46.0 * s;
         let hx = sw - hist_w - 16.0 * s;
-        let hy2 = hy + hh + 6.0 * s;
-        dl.rect_border(
+        let hy2 = hy + hh + 8.0 * s;
+        dl.shadow(hx, hy2, hist_w, hist_h, 10.0 * s, 8.0 * s, SHADOW_COL);
+        dl.glass_rect(
             hx,
             hy2,
             hist_w,
             hist_h,
-            8.0 * s,
-            [0.05, 0.05, 0.07, 0.70],
-            1.0 * s,
-            GLASS_BORDER,
+            10.0 * s,
+            GLASS_BG_SOLID,
+            0.9 * s,
+            GLASS_RIM,
         );
+        for g in [0.333, 0.667] {
+            dl.rect(
+                hx + hist_w * g,
+                hy2 + 4.0 * s,
+                1.0,
+                hist_h - 8.0 * s,
+                0.0,
+                [1.0, 1.0, 1.0, 0.08],
+            );
+        }
         let mut bins = [0u32; 64];
         let mut max_b = 1u32;
         for (i, &c) in histogram.iter().enumerate() {
@@ -1486,93 +1692,133 @@ fn draw_camera_ui(
                 max_b = bins[i >> 2];
             }
         }
-        let bw = (hist_w - 8.0 * s) / 64.0;
+        let bw = (hist_w - 10.0 * s) / 64.0;
         for (i, &v) in bins.iter().enumerate() {
-            let bh = (v as f32 / max_b as f32).sqrt() * (hist_h - 8.0 * s);
+            let bh = (v as f32 / max_b as f32).sqrt() * (hist_h - 10.0 * s);
             dl.rect(
-                hx + 4.0 * s + i as f32 * bw,
-                hy2 + hist_h - 4.0 * s - bh,
+                hx + 5.0 * s + i as f32 * bw,
+                hy2 + hist_h - 5.0 * s - bh,
                 (bw - 0.5).max(1.0),
                 bh,
                 0.0,
-                [1.0, 1.0, 1.0, 0.72],
+                [1.0, 1.0, 1.0, 0.78],
             );
         }
     } else {
-        // Always-visible sleek commercial exposure telemetry pill inside viewfinder top-left:
-        // live shutter speed, ISO, EV bias, and OIS/Microscope torch status.
+        // Whisper-quiet frosted glass exposure telemetry pill inside viewfinder top-left:
+        // tabular monospace shutter / ISO / EV / OIS — refined Leica/Halide subtlety.
         let mut parts: Vec<String> = vec![format_shutter_speed(exp_us), format!("ISO {iso}")];
         if ui.pro.ev_bias.abs() >= 0.05 {
             parts.push(format!("EV {:+.1}", ui.pro.ev_bias));
         }
         if ui.mode == CameraMode::Microscope && ui.flash == FlashMode::Torch {
-            parts.push("环灯常亮".into());
+            parts.push("环灯".into());
         } else if ois_locked {
             parts.push("OIS".into());
         }
-        let pill_txt = parts.join(" · ");
-        let pill_w = gfx.atlas.measure_width(&pill_txt, 11.5 * s) + 20.0 * s;
+        let pill_txt = parts.join("  ·  ");
+        let txt_w = gfx.atlas.measure_width_mono(&pill_txt, 10.8 * s);
+        let pill_w = txt_w + 28.0 * s;
         let pill_h = 24.0 * s;
-        let pill_x = lay.vf.x + 12.0 * s;
-        let pill_y = (lay.top_bar.y + lay.top_bar.h + 8.0 * s).max(lay.vf.y + 10.0 * s);
+        let pill_x = lay.vf.x + 14.0 * s;
+        let pill_y = (lay.top_bar.y + lay.top_bar.h + 12.0 * s).max(lay.vf.y + 12.0 * s);
         let ev_active = ui.pro.ev_bias.abs() >= 0.05
             || (ui.mode == CameraMode::Microscope && ui.flash == FlashMode::Torch);
-        dl.rect_border(
+        dl.glass_rect(
             pill_x,
             pill_y,
             pill_w,
             pill_h,
-            12.0 * s,
-            [0.05, 0.05, 0.07, 0.62],
-            1.0 * s,
-            if ev_active { AMBER } else { GLASS_BORDER },
+            pill_h * 0.5,
+            [0.045, 0.048, 0.062, 0.52],
+            0.85 * s,
+            if ev_active {
+                [AMBER[0], AMBER[1], AMBER[2], 0.44]
+            } else {
+                [1.0, 1.0, 1.0, 0.13]
+            },
         );
-        dl.text_centered(
+        dl.circle(
+            pill_x + 10.5 * s,
+            pill_y + pill_h * 0.5,
+            2.4 * s,
+            if ev_active || ois_locked {
+                AMBER
+            } else {
+                WHITE_DIM
+            },
+        );
+        dl.text_mono_centered(
             &mut gfx.atlas,
             &pill_txt,
-            pill_x + pill_w * 0.5,
+            pill_x + 16.0 * s + txt_w * 0.5,
             pill_y + pill_h * 0.5,
-            11.5 * s,
-            if ev_active { AMBER } else { WHITE },
+            10.8 * s,
+            if ev_active {
+                [1.0, 0.86, 0.42, 0.96]
+            } else {
+                [1.0, 1.0, 1.0, 0.88]
+            },
         );
     }
 
-    // 7. Bottom Dark Gradient Backdrop
-    let bot_bg_top = lay.lens_bar.y - 16.0 * s;
-    dl.gradient_v(
-        0.0,
-        bot_bg_top,
-        sw,
-        sh - bot_bg_top,
-        0.0,
-        [0.0, 0.0, 0.0, 0.0],
-        [0.0, 0.0, 0.0, 0.92],
-    );
+    // 7. Bottom Dark Scrim over full-bleed viewfinders so dock & pills stay effortlessly crisp
+    if full_bleed {
+        let bot_bg_top = lay.lens_bar.y - 24.0 * s;
+        dl.gradient_v(
+            0.0,
+            bot_bg_top,
+            sw,
+            sh - bot_bg_top,
+            0.0,
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.90],
+        );
+    }
 
-    // 8. Floating Focal Lens Pill Bar
+    // 8. 120Hz Spring-Animated Floating Focal Lens Glass Capsule
     let pills = focal_pills_for_mode(ui);
     if !pills.is_empty() && !ui.recording {
-        let pill_w = (pills.len() as f32 * 56.0 * s + 16.0 * s).min(lay.lens_bar.w);
-        let px = (sw - pill_w) * 0.5;
-        let py = lay.lens_bar.y;
-        let ph = lay.lens_bar.h;
-        dl.rect_border(
-            px,
-            py,
-            pill_w,
-            ph,
-            ph * 0.5,
+        let pr = lens_pill_rect(lay, pills.len());
+        let pad = 7.0 * s;
+        let cell_w = (pr.w - pad * 2.0) / pills.len() as f32;
+        dl.shadow(pr.x, pr.y, pr.w, pr.h, pr.h * 0.5, 10.0 * s, SHADOW_COL);
+        dl.glass_rect(
+            pr.x,
+            pr.y,
+            pr.w,
+            pr.h,
+            pr.h * 0.5,
             GLASS_BG,
-            1.0 * s,
-            GLASS_BORDER,
+            0.9 * s,
+            GLASS_RIM,
         );
-        let cell_w = (pill_w - 12.0 * s) / pills.len() as f32;
+
+        // Smoothly sliding jewel-like active lens indicator ring
+        let ind_cx = pr.x + pad + (lens_indicator_pos + 0.5) * cell_w;
+        let ind_cy = pr.cy();
+        let ind_r = pr.h * 0.40;
+        dl.shadow(
+            ind_cx - ind_r,
+            ind_cy - ind_r,
+            ind_r * 2.0,
+            ind_r * 2.0,
+            ind_r,
+            8.0 * s,
+            [AMBER[0], AMBER[1], AMBER[2], 0.18],
+        );
+        dl.glass_circle(
+            ind_cx,
+            ind_cy,
+            ind_r,
+            [0.14, 0.12, 0.065, 0.92],
+            1.2 * s,
+            [AMBER[0], AMBER[1], AMBER[2], 0.82],
+        );
+
         for (i, &fp) in pills.iter().enumerate() {
-            let cx = px + 6.0 * s + (i as f32 + 0.5) * cell_w;
+            let cx = pr.x + pad + (i as f32 + 0.5) * cell_w;
             let active = fp == ui.focal;
-            if active {
-                dl.circle(cx, py + ph * 0.5, ph * 0.40, [1.0, 0.72, 0.0, 0.22]);
-            }
             let base_zoom = if fp == FocalPreset::Ultrawide06x {
                 0.6
             } else {
@@ -1583,78 +1829,95 @@ fn draw_camera_ui(
             } else {
                 fp.label().to_string()
             };
-            dl.text_centered(
+            dl.text_mono_centered(
                 &mut gfx.atlas,
                 &lbl,
                 cx,
-                py + ph * 0.5,
-                if active { 13.5 * s } else { 12.5 * s },
-                if active { AMBER } else { WHITE_DIM },
+                ind_cy,
+                if active { 12.5 * s } else { 11.8 * s },
+                if active { AMBER } else { WHITE_MED },
             );
         }
     }
 
-    // Zoom pill popup during pinch
+    // Pinch-to-zoom frosted popup pill
     if show_zoom_badge {
         let ztxt = format!("{:.1}x", ui.display_zoom_factor());
-        let zw = 68.0 * s;
+        let zw = 70.0 * s;
         let zh = 30.0 * s;
+        let zx = (sw - zw) * 0.5;
         let zy = lay.lens_bar.y - zh - 10.0 * s;
-        dl.rect_border(
-            (sw - zw) * 0.5,
-            zy,
-            zw,
-            zh,
-            15.0 * s,
-            GLASS_BG,
-            1.0 * s,
-            AMBER,
-        );
-        dl.text_centered(
+        dl.shadow(zx, zy, zw, zh, 15.0 * s, 8.0 * s, SHADOW_COL);
+        dl.glass_rect(zx, zy, zw, zh, 15.0 * s, GLASS_BG_SOLID, 0.95 * s, AMBER_RIM);
+        dl.text_mono_centered(
             &mut gfx.atlas,
             &ztxt,
             sw * 0.5,
             zy + zh * 0.5,
-            14.0 * s,
+            13.5 * s,
             AMBER,
         );
     }
 
-    // 9. Pro Mode Parameter Strip + 120fps Precision Ruler Dial
+    // 9. Pro Mode Precision Ruler Dial + 6-Slot Frosted Parameter Strip
     if ui.mode == CameraMode::Pro {
-        // Dial background & tick marks
-        dl.rect_border(
+        dl.shadow(
             lay.pro_dial.x,
             lay.pro_dial.y,
             lay.pro_dial.w,
             lay.pro_dial.h,
-            14.0 * s,
+            16.0 * s,
+            10.0 * s,
+            SHADOW_COL,
+        );
+        dl.glass_rect(
+            lay.pro_dial.x,
+            lay.pro_dial.y,
+            lay.pro_dial.w,
+            lay.pro_dial.h,
+            16.0 * s,
             GLASS_BG,
-            1.0 * s,
-            GLASS_BORDER,
+            0.9 * s,
+            GLASS_RIM,
         );
         let d_cx = lay.pro_dial.cx();
-        let d_cy = lay.pro_dial.cy();
-        for t in -14..=14 {
-            let tx = d_cx + t as f32 * 12.0 * s;
-            if tx < lay.pro_dial.x + 12.0 * s || tx > lay.pro_dial.x + lay.pro_dial.w - 12.0 * s {
+        let tick_y = lay.pro_dial.y + 37.0 * s;
+        let half_span = (lay.pro_dial.w * 0.5 - 16.0 * s).max(1.0);
+        for t in -15..=15 {
+            let dx = t as f32 * 11.5 * s;
+            if dx.abs() > half_span {
                 continue;
             }
+            let edge_fade = (1.0 - (dx.abs() / half_span).powf(2.2)).clamp(0.0, 1.0);
             let major = t % 5 == 0;
-            let th = if major { 18.0 * s } else { 10.0 * s };
+            let th = if t == 0 {
+                20.0 * s
+            } else if major {
+                15.0 * s
+            } else {
+                8.5 * s
+            };
+            let tw = if t == 0 {
+                2.2 * s
+            } else if major {
+                1.6 * s
+            } else {
+                1.1 * s
+            };
+            let col = if t == 0 {
+                AMBER
+            } else if major {
+                [1.0, 1.0, 1.0, 0.85 * edge_fade]
+            } else {
+                [1.0, 1.0, 1.0, 0.36 * edge_fade]
+            };
             dl.rect(
-                tx - 1.0 * s,
-                d_cy + 4.0 * s - th * 0.5,
-                2.0 * s,
+                d_cx + dx - tw * 0.5,
+                tick_y - th * 0.5,
+                tw,
                 th,
-                1.0 * s,
-                if t == 0 {
-                    AMBER
-                } else if major {
-                    WHITE
-                } else {
-                    WHITE_DIM
-                },
+                tw * 0.5,
+                col,
             );
         }
         let dial_val = match active_pro {
@@ -1676,25 +1939,25 @@ fn draw_camera_ui(
                 .map_or_else(|| "WB AUTO".into(), |v| format!("WB {v}K")),
             ProParam::Ev => format!("EV {:+.2}", ui.pro.ev_bias),
         };
-        dl.text_centered(
+        dl.text_mono_centered(
             &mut gfx.atlas,
             &dial_val,
             d_cx,
-            lay.pro_dial.y + 13.0 * s,
-            12.0 * s,
+            lay.pro_dial.y + 13.5 * s,
+            11.8 * s,
             AMBER,
         );
 
-        // 6 Pro parameter pills
-        dl.rect_border(
+        // 6-slot Pro parameter frosted glass strip
+        dl.glass_rect(
             lay.pro_bar.x,
             lay.pro_bar.y,
             lay.pro_bar.w,
             lay.pro_bar.h,
-            14.0 * s,
+            15.0 * s,
             GLASS_BG,
-            1.0 * s,
-            GLASS_BORDER,
+            0.9 * s,
+            GLASS_RIM,
         );
         let cw = lay.pro_bar.w / 6.0;
         let items = [
@@ -1743,59 +2006,113 @@ fn draw_camera_ui(
             ),
         ];
         for (i, (title, val, sel)) in items.iter().enumerate() {
-            let cx = lay.pro_bar.x + (i as f32 + 0.5) * cw;
+            let cell_x = lay.pro_bar.x + i as f32 * cw;
+            let cx = cell_x + cw * 0.5;
+            if *sel {
+                dl.glass_rect(
+                    cell_x + 3.0 * s,
+                    lay.pro_bar.y + 3.0 * s,
+                    cw - 6.0 * s,
+                    lay.pro_bar.h - 6.0 * s,
+                    12.0 * s,
+                    AMBER_SOFT,
+                    0.8 * s,
+                    AMBER_RIM,
+                );
+            }
             dl.text_centered(
                 &mut gfx.atlas,
                 title,
                 cx,
-                lay.pro_bar.y + 13.0 * s,
-                10.5 * s,
-                WHITE_DIM,
+                lay.pro_bar.y + 14.0 * s,
+                10.0 * s,
+                if *sel {
+                    [AMBER[0], AMBER[1], AMBER[2], 0.85]
+                } else {
+                    WHITE_DIM
+                },
             );
-            dl.text_centered(
+            dl.text_mono_centered(
                 &mut gfx.atlas,
                 val,
                 cx,
-                lay.pro_bar.y + 31.0 * s,
-                12.0 * s,
+                lay.pro_bar.y + 33.0 * s,
+                11.5 * s,
                 if *sel { AMBER } else { WHITE },
             );
         }
     }
 
-    // 10. Horizontal Spring Mode Carousel
+    // 10. Tactile Edge-Faded Mode Carousel
     if !ui.recording {
         let my = lay.mode_strip.cy();
+        let spacing = 84.0 * s;
         for (i, &m) in MODES.iter().enumerate() {
-            let dx = (i as f32 - mode_scroll) * 84.0 * s;
-            let cx = sw * 0.5 + dx;
-            if cx < -40.0 * s || cx > sw + 40.0 * s {
+            let dist = i as f32 - mode_scroll;
+            let abs_d = dist.abs();
+            if abs_d > 2.8 {
                 continue;
             }
-            let dist = (i as f32 - mode_scroll).abs();
-            let alpha = (1.0 - dist * 0.28).clamp(0.20, 1.0);
-            let active = m == ui.mode;
+            let cx = sw * 0.5 + dist * spacing;
+            let active = abs_d < 0.35;
+            let fade = (1.0 - (abs_d / 2.65).powf(1.6)).clamp(0.0, 1.0);
             let col = if active {
                 AMBER
             } else {
-                [1.0, 1.0, 1.0, alpha * 0.82]
+                [1.0, 1.0, 1.0, fade * 0.72]
             };
             dl.text_centered(
                 &mut gfx.atlas,
                 m.label(),
                 cx,
-                my - 3.0 * s,
-                if active { 15.0 * s } else { 14.0 * s },
+                my - 4.0 * s,
+                if active { 15.5 * s } else { 14.5 * s },
                 col,
             );
         }
-        dl.circle(sw * 0.5, my + 14.0 * s, 2.5 * s, AMBER);
+        // Smooth horizontal edge-fade scrims (zero hard mid-character clipping!)
+        let fade_w = 58.0 * s;
+        let edge_a = if full_bleed { 0.85 } else { 1.0 };
+        dl.gradient_h(
+            0.0,
+            lay.mode_strip.y,
+            fade_w,
+            lay.mode_strip.h,
+            0.0,
+            [0.0, 0.0, 0.0, edge_a],
+            [0.0, 0.0, 0.0, 0.0],
+        );
+        dl.gradient_h(
+            sw - fade_w,
+            lay.mode_strip.y,
+            fade_w,
+            lay.mode_strip.h,
+            0.0,
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, edge_a],
+        );
+        // Signature Hasselblad Amber micro-bar indicator with warm glow
+        let bar_w = 18.0 * s;
+        let bar_h = 2.8 * s;
+        let bar_x = sw * 0.5 - bar_w * 0.5;
+        let bar_y = my + 12.5 * s;
+        dl.shadow(
+            bar_x,
+            bar_y,
+            bar_w,
+            bar_h,
+            1.4 * s,
+            5.0 * s,
+            [AMBER[0], AMBER[1], AMBER[2], 0.45],
+        );
+        dl.rect(bar_x, bar_y, bar_w, bar_h, 1.4 * s, AMBER);
     }
 
-    // 11. Bottom Shutter Row: Gallery Thumb | Dual-Ring Shutter | Camera Flip
-    // Left: Rounded-square GPU Gallery Thumbnail
+    // 11. Flagship Bottom Shutter Dock: Gallery Thumb | Dual-Ring Shutter | Glass Flip
+    // Left: Rounded-square GPU Gallery Preview Thumbnail
     if !ui.recording {
         let tb = lay.thumb_btn;
+        dl.shadow(tb.x, tb.y, tb.w, tb.h, 16.0 * s, 10.0 * s, SHADOW_COL);
         if has_thumb {
             dl.image(
                 TEX_THUMB,
@@ -1804,39 +2121,58 @@ fn draw_camera_ui(
                 tb.w,
                 tb.h,
                 [0.0, 0.0, 1.0, 1.0],
-                14.0 * s,
+                16.0 * s,
                 [1.0; 4],
-                1.6 * s,
-                [1.0, 1.0, 1.0, 0.45],
+                1.2 * s,
+                [1.0, 1.0, 1.0, 0.34],
             );
         } else {
-            dl.rect_border(
+            dl.glass_rect(
                 tb.x,
                 tb.y,
                 tb.w,
                 tb.h,
-                14.0 * s,
+                16.0 * s,
                 GLASS_BG,
-                1.5 * s,
-                GLASS_BORDER,
+                1.0 * s,
+                GLASS_RIM,
             );
+            dl.icon(tb.cx(), tb.cy(), 24.0 * s, 13, WHITE_DIM);
         }
     }
 
-    // Center: Commercial Dual-Ring Shutter / Record Button
+    // Center: Precision Dual-Ring Flagship Shutter / Record Button
     let scx = lay.shutter_btn.cx();
     let scy = lay.shutter_btn.cy();
-    let outer_r = 39.0 * s;
-    dl.circle_border(scx, scy, outer_r, [0.0, 0.0, 0.0, 0.25], 3.5 * s, WHITE);
+    let outer_r = 40.0 * s;
+    dl.shadow(
+        scx - outer_r,
+        scy - outer_r,
+        outer_r * 2.0,
+        outer_r * 2.0,
+        outer_r,
+        12.0 * s,
+        [0.0, 0.0, 0.0, 0.52],
+    );
+    dl.circle_border(
+        scx,
+        scy,
+        outer_r,
+        [0.05, 0.05, 0.07, 0.44],
+        3.2 * s,
+        [1.0, 1.0, 1.0, 0.96],
+    );
 
     let is_vid = ui.is_video_shutter();
     let inner_col = if is_vid || rec_morph > 0.05 {
         CRIMSON
+    } else if ui.mode == CameraMode::Pro {
+        AMBER
     } else {
-        WHITE
+        [0.98, 0.98, 0.99, 1.0]
     };
-    let base_r = 31.0 * s * shutter_scale;
-    let half_sz = base_r * (1.0 - 0.42 * rec_morph);
+    let base_r = 32.0 * s * shutter_scale;
+    let half_sz = base_r * (1.0 - 0.43 * rec_morph);
     let corner_r = half_sz * (1.0 - 0.68 * rec_morph);
     dl.rect(
         scx - half_sz,
@@ -1847,30 +2183,34 @@ fn draw_camera_ui(
         inner_col,
     );
 
-    // Right: Flip Camera (or Video Snapshot while recording)
+    // Right: Jewel-Like Frosted Glass Camera Flip (or Video Snapshot while recording)
     let fb = lay.flip_btn;
-    dl.circle_border(
+    let fr = fb.w * 0.5;
+    dl.shadow(fb.x, fb.y, fb.w, fb.h, fr, 10.0 * s, SHADOW_COL);
+    dl.glass_circle(
         fb.cx(),
         fb.cy(),
-        fb.w * 0.5,
-        GLASS_BG,
-        1.2 * s,
-        GLASS_BORDER,
+        fr,
+        [0.11, 0.115, 0.135, 0.76],
+        1.0 * s,
+        [1.0, 1.0, 1.0, 0.22],
     );
     if ui.recording {
-        dl.circle(fb.cx(), fb.cy(), 14.0 * s, WHITE);
+        dl.circle_border(fb.cx(), fb.cy(), 15.0 * s, [0.0; 4], 1.8 * s, WHITE);
+        dl.circle(fb.cx(), fb.cy(), 11.0 * s, WHITE);
     } else {
-        dl.icon(fb.cx(), fb.cy(), 28.0 * s, 2, WHITE);
+        dl.icon(fb.cx(), fb.cy(), 24.0 * s, 2, WHITE);
     }
 
-    // 12. Countdown Overlay, Shutter Flash & Toast
+    // 12. Countdown Overlay, Shutter Flash & Non-Colliding Frosted Toast
     if let Some(n) = countdown {
-        dl.text_centered(
+        dl.circle(lay.vf.cx(), lay.vf.cy(), 58.0 * s, [0.0, 0.0, 0.0, 0.42]);
+        dl.text_mono_centered(
             &mut gfx.atlas,
             &n.to_string(),
             lay.vf.cx(),
             lay.vf.cy(),
-            84.0 * s,
+            80.0 * s,
             WHITE,
         );
     }
@@ -1885,37 +2225,38 @@ fn draw_camera_ui(
         );
     }
     if let Some(msg) = toast {
-        let tw = gfx.atlas.measure_width(msg, 13.5 * s) + 30.0 * s;
+        let tw = gfx.atlas.measure_width(msg, 13.0 * s) + 30.0 * s;
         let th = 34.0 * s;
-        let ty = lay.top_bar.y
-            + lay.top_bar.h
-            + if ui.show_debug_hud {
-                66.0 * s
-            } else {
-                10.0 * s
-            };
-        dl.rect_border(
-            (sw - tw) * 0.5,
+        let tx = (sw - tw) * 0.5;
+        // Sit safely below top bar / expanded HUD / viewfinder telemetry pill without colliding
+        let ty = if ui.show_debug_hud {
+            lay.top_bar.y + lay.top_bar.h + 74.0 * s
+        } else {
+            (lay.vf.y + 44.0 * s).max(lay.top_bar.y + lay.top_bar.h + 44.0 * s)
+        };
+        dl.shadow(tx, ty, tw, th, 17.0 * s, 10.0 * s, SHADOW_COL);
+        dl.glass_rect(
+            tx,
             ty,
             tw,
             th,
             17.0 * s,
-            [0.08, 0.08, 0.10, 0.86],
-            1.0 * s,
-            GLASS_BORDER,
+            GLASS_BG_SOLID,
+            0.9 * s,
+            GLASS_RIM,
         );
         dl.text_centered(
             &mut gfx.atlas,
             msg,
             sw * 0.5,
             ty + th * 0.5,
-            13.5 * s,
+            13.0 * s,
             WHITE,
         );
     }
 }
 
-fn draw_top_pill(
+fn draw_top_badge(
     dl: &mut DrawList,
     gfx: &mut VulkanUiRenderer,
     cx: f32,
@@ -1924,29 +2265,27 @@ fn draw_top_pill(
     active: bool,
     s: f32,
 ) {
-    let tw = gfx.atlas.measure_width(label, 12.0 * s) + 18.0 * s;
-    let pw = tw.max(44.0 * s);
-    let ph = 26.0 * s;
-    dl.rect_border(
-        cx - pw * 0.5,
-        cy - ph * 0.5,
-        pw,
-        ph,
-        13.0 * s,
-        if active {
-            [1.0, 0.72, 0.0, 0.20]
-        } else {
-            [0.12, 0.12, 0.14, 0.65]
-        },
-        1.0 * s,
-        if active { AMBER } else { GLASS_BORDER },
-    );
-    dl.text_centered(
+    let tw = gfx.atlas.measure_width_mono(label, 11.5 * s);
+    if active {
+        let pw = (tw + 18.0 * s).max(44.0 * s);
+        let ph = 26.0 * s;
+        dl.glass_rect(
+            cx - pw * 0.5,
+            cy - ph * 0.5,
+            pw,
+            ph,
+            ph * 0.5,
+            AMBER_SOFT,
+            0.85 * s,
+            AMBER_RIM,
+        );
+    }
+    dl.text_mono_centered(
         &mut gfx.atlas,
         label,
         cx,
         cy,
-        12.0 * s,
-        if active { AMBER } else { WHITE },
+        11.5 * s,
+        if active { AMBER } else { WHITE_MED },
     );
 }

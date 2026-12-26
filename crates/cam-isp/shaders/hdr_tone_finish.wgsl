@@ -268,11 +268,11 @@ fn main(
                 let e_full = sqrt(clamp(max(y_lin, 0.0) / (1.0 + 0.18 * max(y_lin, 0.0)), 0.0, 1.0));
                 let f_l0 = sample_pyr_mid(uv.x, uv.y);
                 let e_base_l0 = max(sample_pyr_coarse(uv.x, uv.y), 0.004);
-                let detail_ratio = clamp(e_full / e_base_l0, 0.35, 2.25);
-                let e_target = clamp(f_l0 * mix(1.0, detail_ratio, 0.92), 0.0, 0.992);
+                let detail_ratio = clamp(e_full / e_base_l0, 0.40, 2.15);
+                let e_target = clamp(f_l0 * mix(1.0, detail_ratio, 0.94), 0.0, 0.994);
                 let e2 = e_target * e_target;
                 let y_target = e2 / max(1.0 - 0.18 * e2, 0.08);
-                let gain = clamp(y_target / max(y_lin, 0.0005), 0.12, 8.5);
+                let gain = clamp(y_target / max(y_lin, 0.0005), 0.30, 2.20);
                 rgb = mix(rgb, rgb * gain, hdr);
             }
             tile_g = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
@@ -304,18 +304,29 @@ fn main(
             let l_b = tile_luma[ly_p * 16u + lid.x];
             let avg_n = 0.25 * (l_l + l_r + l_t + l_b);
             let diff = tile_g - avg_n;
-            // Gain-adaptive coring + high-ISO taper: restore crisp optical edges without amplifying grain.
-            let coring = 0.004 + 0.0048 * sqrt(min(eff_gain, 96.0)) * (0.45 + 0.55 * params.tuning_params.y);
-            let iso_taper = 1.0 / (1.0 + 0.04 * max(eff_gain - 6.0, 0.0));
+            // Poisson-scaled coring + FidelityFX-CAS local min/max clamp: restores crisp
+            // flagship optical micro-contrast without amplifying grain or creating edge halos.
+            let coring = (0.0022 + 0.0020 * sqrt(min(eff_gain, 64.0)))
+                * max(sqrt(max(tile_g, 0.0)), 0.16);
+            let iso_taper = 1.0 / (1.0 + 0.025 * max(eff_gain - 4.0, 0.0));
             if (abs(diff) > coring) {
-                let dark_gate = smoothstep(0.02, 0.09, tile_g);
-                let boost = clamp(diff * sharp_str * 1.30 * iso_taper * dark_gate, -0.16, 0.16);
-                let scale = clamp(1.0 + boost / max(tile_g, 0.025), 0.74, 1.34);
+                let dark_gate = smoothstep(0.015, 0.070, tile_g);
+                let local_min = min(tile_g, min(min(l_l, l_r), min(l_t, l_b)));
+                let local_max = max(tile_g, max(max(l_l, l_r), max(l_t, l_b)));
+                let raw_target = tile_g + diff * sharp_str * 1.45 * iso_taper * dark_gate;
+                let clamped_target = clamp(raw_target, local_min * 0.92, local_max * 1.08);
+                let scale = clamp(clamped_target / max(tile_g, 0.020), 0.78, 1.32);
                 rgb = rgb * scale;
             }
         }
 
-        let vib_str = select(0.15, 0.03, is_master);
+        // Subtle optical black-floor anchor removes residual high-ISO veiling haze so
+        // blacks stay rich and three-dimensional without crushing shadow gradation.
+        let floor_t = clamp((log2(eff_gain) - 1.0) / 5.0, 0.0, 1.0);
+        let black_floor = mix(0.0004, 0.0014, floor_t);
+        rgb = max(rgb - vec3<f32>(black_floor), vec3<f32>(0.0)) * (1.0 / (1.0 - black_floor));
+
+        let vib_str = select(0.14, 0.03, is_master);
         let toned = apply_oplus_vibrance(apply_tone_lut(rgb), vib_str);
         var out_rgb = apply_color_filter(toned, du_orig, dv_orig) * fisheye_mask;
 
@@ -323,10 +334,10 @@ fn main(
         let chroma_nr = clamp(params.tuning_params.z, 0.0, 1.0);
         if (eff_gain > 4.0 && in_bounds) {
             let out_luma = dot(out_rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-            if (out_luma < 0.18) {
+            if (out_luma < 0.16) {
                 let gain_t = clamp((log2(eff_gain) - 2.0) / 4.0, 0.0, 1.0);
-                let floor_sat = 1.0 - 0.58 * chroma_nr * gain_t;
-                let damp = mix(floor_sat, 1.0, out_luma / 0.18);
+                let floor_sat = 1.0 - 0.50 * chroma_nr * gain_t;
+                let damp = mix(floor_sat, 1.0, out_luma / 0.16);
                 out_rgb = mix(vec3<f32>(out_luma), out_rgb, damp);
             }
         }

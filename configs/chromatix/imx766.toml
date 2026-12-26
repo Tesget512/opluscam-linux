@@ -8,13 +8,13 @@
 source = "odm_a/com.qti.tuned.imx766_qtech_main.bin"
 chromatix_version = "3.5.1"
 black_level_rggb = [64.0, 64.0, 64.0, 64.0]
-luma_nr_strength = 0.60
-chroma_nr_strength = 0.78
-sharpen_photo = 0.34
+luma_nr_strength = 0.42
+chroma_nr_strength = 0.80
+sharpen_photo = 0.38
 sharpen_video = 0.20
-saturation_photo = 1.12
+saturation_photo = 1.08
 saturation_video = 1.06
-saturation_lowlight = 0.96
+saturation_lowlight = 0.94
 hue_shift_deg = 0.00
 
 [eeprom_af]

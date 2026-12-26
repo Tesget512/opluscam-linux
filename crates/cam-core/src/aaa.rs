@@ -152,7 +152,7 @@ impl AwbController {
     pub fn update_with_gain(&mut self, stats: &FrameStats, is_video: bool, effective_gain: f32) {
         const LOCUS_BAND: f32 = 0.08;
         const SHOWN_CT_TARGET: f32 = 5500.0;
-        const KEEP_WARM: f32 = 0.28;
+        const KEEP_WARM: f32 = 0.22;
 
         // Adaptive noise floor: reject dark ISO-6400 shadow zones so sensor read/shot
         // noise never biases backlit daylight rooms warm (causing cyan-green window tint).
@@ -341,8 +341,8 @@ impl AeState {
             min_exposure_us: 100,
             max_exposure_us: 30_000,
             max_analogue_gain: max_analogue_gain.max(1.0),
-            max_digital_gain: MAX_DIGITAL_GAIN,
-            target_luma: 0.22,
+            max_digital_gain: 3.0,
+            target_luma: 0.175,
             video_mode: false,
             antibanding: AntiBandingMode::Hz50,
             settle_countdown: 0,
@@ -392,13 +392,16 @@ impl AeState {
                 33_000
             };
             self.max_exposure_us = self.antibanding.snap_ceiling_us(raw_max);
-            self.target_luma = 0.21;
-            self.max_digital_gain = 6.0;
+            self.target_luma = 0.175;
+            self.max_digital_gain = 3.0;
         } else {
             // Allow up to 1/12.5s (80 ms = 8x 50Hz cycles) handheld OIS exposure in dim rooms.
+            // Target 18% middle grey (0.175 linear -> ~sRGB 122 on stock gamma15+s_curve_lut)
+            // and cap photo digital gain at 2.5x so dim rooms keep natural mood, highlight
+            // headroom, and instant negative-EV ISO reduction instead of noisy digital over-lift.
             self.max_exposure_us = self.antibanding.snap_ceiling_us(80_000);
-            self.target_luma = 0.26;
-            self.max_digital_gain = MAX_DIGITAL_GAIN;
+            self.target_luma = 0.175;
+            self.max_digital_gain = 2.5;
         }
         let (exp, gain, dig) = self.split_total(self.total_exposure());
         self.exposure_us = exp;
@@ -412,8 +415,8 @@ impl AeState {
     pub fn configure_night_mode(&mut self) {
         self.video_mode = false;
         self.max_exposure_us = self.antibanding.snap_ceiling_us(180_000);
-        self.target_luma = 0.30;
-        self.max_digital_gain = 12.0;
+        self.target_luma = 0.21;
+        self.max_digital_gain = 4.5;
         self.fast_converge_frames = 6;
         self.settle_countdown = 0;
     }
@@ -485,11 +488,25 @@ impl AeState {
             return (self.exposure_us, self.analogue_gain);
         }
 
-        let desired_target = (self.target_luma * 2.0_f32.powf(ev_bias)).clamp(0.03, 0.85);
+        // Gentle dim-room natural exposure rolloff (flagship scene intelligence):
+        // when on-sensor exposure is already high (e.g. 80ms @ ISO 1600-6400), ease target
+        // by up to -0.35 EV so dim bedrooms retain authentic contrast & highlight headroom
+        // instead of cranking digital gain and blowing out screens/lamps.
+        let dim_taper = if !self.video_mode && ev_bias <= 0.05 {
+            let sens = self.on_sensor_exposure();
+            let t = ((sens / 640_000.0).max(1.0).log2() / 3.0).clamp(0.0, 1.0) as f32;
+            1.0 - 0.22 * t
+        } else {
+            1.0
+        };
+        let desired_target =
+            (self.target_luma * dim_taper * 2.0_f32.powf(ev_bias)).clamp(0.025, 0.85);
 
-        // Perceptual highlight-capped zone metering: prevents a bright laptop screen or
-        // lamp occupying 10-15% of the frame from hijacking linear mean metering and
-        // crushing an entire dim indoor room to pitch black.
+        // Flagship center-weighted zone metering that accounts for clipped pixels:
+        // `stats.zone_rgb` omits sensor-clipped pixels so AWB stays uncorrupted, so we
+        // fold `stats.clipped_fraction` back in at 1.0 linear radiance to eliminate the
+        // overexposure feedback loop where clipped skies/walls hid from AE metering.
+        let clip_frac = stats.clipped_fraction.clamp(0.0, 0.95);
         let measured = if !stats.zone_rgb.is_empty()
             && stats.zone_rgb.len() == stats.zone_counts.len()
             && stats.mean_g > 1e-5
@@ -508,9 +525,9 @@ impl AeState {
                 let raw_y = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
                 let z_luma = (raw_y * lift_scale) as f64;
                 let cap = if self.video_mode {
-                    (0.72 * 2.0_f32.powf(ev_bias.max(0.0) * 0.45)).clamp(0.72, 0.98) as f64
+                    (0.88 * 2.0_f32.powf(ev_bias.max(0.0) * 0.20)).clamp(0.88, 0.98) as f64
                 } else {
-                    (0.55 * 2.0_f32.powf(ev_bias.max(0.0) * 0.50)).clamp(0.55, 0.96) as f64
+                    (0.85 * 2.0_f32.powf(ev_bias.max(0.0) * 0.25)).clamp(0.85, 0.98) as f64
                 };
                 let z_cap = z_luma.min(cap);
                 capped_sum += z_cap * center_w;
@@ -518,12 +535,14 @@ impl AeState {
                 w_sum += center_w;
             }
             if w_sum > 0.0 {
-                let capped_mean = (capped_sum / w_sum) as f32;
-                let log_mean = (log_sum / w_sum).exp() as f32;
+                let unclipped_mean = (capped_sum / w_sum) as f32;
+                let unclipped_log = (log_sum / w_sum).exp() as f32;
+                let eff_arith = unclipped_mean * (1.0 - clip_frac) + clip_frac;
+                let eff_log = unclipped_log * (1.0 - clip_frac) + 0.85 * clip_frac;
                 let blend = if self.video_mode {
-                    0.35 * log_mean + 0.65 * capped_mean
+                    0.22 * eff_log + 0.78 * eff_arith
                 } else {
-                    0.55 * log_mean + 0.45 * capped_mean
+                    0.25 * eff_log + 0.75 * eff_arith
                 };
                 blend.max(0.002)
             } else {
@@ -534,34 +553,35 @@ impl AeState {
         };
         let by_mean = desired_target / measured;
 
-        // Highlight guard: in Photo/Night HDR we capture a -2 EV short bracket to rescue
-        // specular screens/lamps, so only pull back when a broad bright region (>22-32%) clips.
+        // Flagship highlight-weighted protection: keep raw sensor highlight clipping tight
+        // (3.5% soft / 8.5% hard in Photo, 2.5% / 6% in Video) so bright skies, white walls,
+        // and backlit subjects preserve clean texture before HDR fusion & filmic rolloff.
         let p96 = if stats.p96_luma > 0.0 {
             stats.p96_luma
         } else {
             (measured * 2.2).min(1.0)
         };
-        let highlight_cap = if ev_bias > 0.2 {
-            0.99
-        } else if ev_bias > 0.1 {
-            0.97
+        let highlight_cap = if ev_bias > 0.25 {
+            0.98
+        } else if ev_bias > 0.08 {
+            0.94
         } else {
-            0.92
+            0.88
         };
         let ev_clip_relax = if ev_bias > 0.2 {
-            (ev_bias * 0.12).clamp(0.0, 0.24)
+            (ev_bias * 0.10).clamp(0.0, 0.22)
         } else {
             0.0
         };
         let (soft_clip, hard_clip) = if self.video_mode {
-            (0.12_f32 + ev_clip_relax, 0.24_f32 + ev_clip_relax)
+            (0.025_f32 + ev_clip_relax, 0.060_f32 + ev_clip_relax)
         } else {
-            (0.22_f32 + ev_clip_relax, 0.34_f32 + ev_clip_relax)
+            (0.035_f32 + ev_clip_relax, 0.085_f32 + ev_clip_relax)
         };
-        let by_highlights = if stats.clipped_fraction > hard_clip {
-            (highlight_cap / p96.max(0.05)).min(0.85)
-        } else if stats.clipped_fraction > soft_clip && by_mean > 1.0 {
-            (highlight_cap / p96.max(0.05)).max(1.0)
+        let by_highlights = if clip_frac > hard_clip {
+            (highlight_cap / p96.max(0.05)).min(0.86)
+        } else if clip_frac > soft_clip && by_mean > 1.0 {
+            (highlight_cap / p96.max(0.05)).clamp(0.90, 1.0)
         } else {
             8.0
         };
@@ -1512,6 +1532,28 @@ mod tests {
         assert_eq!(ae.exposure_us, ae.max_exposure_us);
         assert!(ae.analogue_gain >= 15.9);
         assert!(ae.digital_gain > 1.5, "low-light digital lift must engage");
+    }
+
+    #[test]
+    fn ae_highlight_guard_pulls_down_overexposed_scenes() {
+        let mut ae = AeState::new(64.0);
+        ae.configure_pipeline(false, 30);
+        let initial_total = ae.total_exposure();
+        let clipped_scene = FrameStats {
+            mean_luma: 0.16,
+            p96_luma: 0.99,
+            clipped_fraction: 0.12,
+            ..Default::default()
+        };
+        for _ in 0..10 {
+            ae.update(&clipped_scene, 0.0);
+        }
+        assert!(
+            ae.total_exposure() < initial_total * 0.75,
+            "12% clipped scene must pull exposure down, got {:.0} vs {:.0}",
+            ae.total_exposure(),
+            initial_total
+        );
     }
 
     #[test]

@@ -62,7 +62,7 @@ fn read_hdr_bayer(ix: i32, iy: i32) -> f32 {
     return c;
 }
 
-fn sample_lsc(u: f32, v: f32) -> vec3<f32> {
+fn sample_lsc(u: f32, v: f32, digital: f32) -> vec3<f32> {
     let gx = clamp(u * 16.0, 0.0, 16.0);
     let gy = clamp(v * 12.0, 0.0, 12.0);
     let x0 = u32(floor(gx));
@@ -77,7 +77,28 @@ fn sample_lsc(u: f32, v: f32) -> vec3<f32> {
     let c01 = lsc_grid[y1 * 17u + x0].rgb;
     let c11 = lsc_grid[y1 * 17u + x1].rgb;
     let raw_gain = mix(mix(c00, c10, fx), mix(c01, c11, fx), fy);
-    return mix(vec3<f32>(1.0), raw_gain, params.lsc_attenuation);
+
+    // Separate luminance vignetting from chromatic CRA shading (`R/G`, `B/G`):
+    // gently roll off corner luminance boost at high ISO (eliminating over-bright
+    // corners and 4x corner noise explosion) while preserving 100% of chromatic
+    // color-shading correction so high-ISO/digital-gain edges never turn cyan/green.
+    let g_lsc = max(raw_gain.g, 1.0);
+    var chroma_lsc = clamp(
+        vec3<f32>(raw_gain.r / g_lsc, 1.0, raw_gain.b / g_lsc),
+        vec3<f32>(0.55),
+        vec3<f32>(1.85)
+    );
+    if (digital > 1.02) {
+        let dim = clamp(log(digital) / log(8.0), 0.0, 1.0);
+        let cal_s = max(1.0 - 0.55 * dim, 0.35);
+        chroma_lsc = pow(chroma_lsc, vec3<f32>(1.0 / cal_s));
+    }
+    let iso_gain = clamp(f32(params._pad0) * (1.0 / 256.0), 1.0, 128.0);
+    let iso_t = clamp(log2(iso_gain) / 6.0, 0.0, 1.0);
+    let lum_exp = mix(0.86, 0.62, iso_t) * params.lsc_attenuation;
+    let g_eff = pow(g_lsc, lum_exp);
+    let chroma_eff = mix(vec3<f32>(1.0), chroma_lsc, params.lsc_attenuation);
+    return vec3<f32>(g_eff) * chroma_eff;
 }
 
 fn demosaic_hdr_malvar(sx: u32, sy: u32) -> vec3<f32> {
@@ -171,17 +192,28 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let v = (f32(gid.y) + 0.5) / f32(params.src_height);
 
     let raw_rgb = demosaic_hdr_malvar(gid.x, gid.y);
-    let lsc = sample_lsc(u, v);
     let digital = max(params.dist_k2_af_roi.w, 1.0);
+    let lsc = sample_lsc(u, v, digital);
     var rgb = lift_hdr_rgb(raw_rgb * lsc * params.wb_gains.rgb, digital);
 
-    // Gentle desaturation only on unrescued hard-clipped highlights (weight < 0.25 & radiance > 0.94).
+    // Check minimum temporal weight across the full 2x2 Bayer cell so single-channel
+    // clipping (typically Green) cleanly desaturates unrescued highlights without magenta rims.
     let conf = accum[idx].y;
+    let bx = gid.x & 0xfffffffeu;
+    let by = gid.y & 0xfffffffeu;
+    let bx1 = min(bx + 1u, params.src_width - 1u);
+    let by1 = min(by + 1u, params.src_height - 1u);
+    let w00 = accum[by * params.src_width + bx].y;
+    let w10 = accum[by * params.src_width + bx1].y;
+    let w01 = accum[by1 * params.src_width + bx].y;
+    let w11 = accum[by1 * params.src_width + bx1].y;
+    let cell_min_conf = min(min(w00, w10), min(w01, w11));
+
     let peak = max(max(rgb.r, rgb.g), rgb.b);
-    if (conf < 0.35 && peak > 0.92) {
-        let clip_t = clamp((peak - 0.92) / 0.14, 0.0, 1.0);
+    if (cell_min_conf < 0.35 && peak > 0.88) {
+        let clip_t = clamp((peak - 0.88) / 0.16, 0.0, 1.0);
         let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-        rgb = mix(rgb, vec3<f32>(max(luma, peak)), clip_t * 0.65);
+        rgb = mix(rgb, vec3<f32>(max(luma, peak * 0.94)), clip_t * 0.78);
     }
 
     // 3x3 Chromatix CCM -> linear sRGB/HDR space `[0.0 .. 4.0]`.

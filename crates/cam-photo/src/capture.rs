@@ -730,12 +730,12 @@ fn apply_local_tone_map(
     // Step 3: Asymmetric black-anchored local tone + micro-contrast clarity (multi-threaded).
     let s = strength.clamp(0.0, 1.0);
     let max_shadow_ev = if is_night {
-        0.72 * s
+        0.58 * s
     } else {
-        0.38 * s * hdr_dr_scale
+        0.34 * s * hdr_dr_scale
     };
     let shadow_knee_log2 = mean_log2 - 0.55;
-    let hi_knee_log2 = -0.47_f32; // log2(0.72) -> only pull back true highlights > 0.72 linear
+    let hi_knee_log2 = -0.55_f32; // log2(0.68) -> smoothly protect highlights > 0.68 linear
     let clarity = 0.10 * s;
     let workers = std::thread::available_parallelism()
         .map_or(2, |n| n.get())
@@ -780,10 +780,10 @@ fn apply_local_tone_map(
                         let i = row + x;
                         let luma = (0.2126 * rc[i] + 0.7152 * gc[i] + 0.0722 * bc[i]).max(1e-4);
 
-                        // Anchor deep blacks (< 0.012 linear) so shadows stay rich OLED black.
-                        let dark_gate = ((luma - 0.012) / 0.055).clamp(0.0, 1.0);
+                        // Anchor deep blacks (< 0.015 linear) so shadows stay rich OLED black.
+                        let dark_gate = ((luma - 0.015) / 0.055).clamp(0.0, 1.0);
                         let env_ev = if local_log2 < shadow_knee_log2 {
-                            let lift = (shadow_knee_log2 - local_log2) * 0.30 * s * hdr_dr_scale;
+                            let lift = (shadow_knee_log2 - local_log2) * 0.28 * s * hdr_dr_scale;
                             lift.min(max_shadow_ev) * dark_gate
                         } else if local_log2 > hi_knee_log2 {
                             -((local_log2 - hi_knee_log2) * 0.35 * s).min(0.65)
@@ -793,7 +793,7 @@ fn apply_local_tone_map(
 
                         let detail = (fast_log2(luma) - local_log2).clamp(-1.0, 1.0);
                         let raw_gain = fast_exp2(env_ev + detail * clarity * dark_gate);
-                        let gain = raw_gain.clamp(0.55, 1.85);
+                        let gain = raw_gain.clamp(0.45, 1.65);
 
                         rc[i] *= gain;
                         gc[i] *= gain;
@@ -1004,8 +1004,8 @@ fn chroma_denoise_and_sharpen(
 
     // Step 2: Separable 1D-H + 1D-V edge-preserving chroma bilateral denoise on half-res planes.
     let rad = chroma_radius.clamp(1, 2) as isize;
-    let luma_sigma = ((equiv_iso - 220.0) / 140.0).clamp(0.0, 26.0);
-    let luma_blend = ((equiv_iso - 260.0) / 1100.0).clamp(0.0, 0.80);
+    let luma_sigma = ((equiv_iso - 280.0) / 200.0).clamp(0.0, 16.0);
+    let luma_blend = ((equiv_iso - 320.0) / 1600.0).clamp(0.0, 0.62);
     let inv_chroma_var = 1.0 / (280.0 + luma_sigma * luma_sigma * 1.4);
 
     let mut cb_tmp = vec![0.0_f32; hn];

@@ -433,7 +433,7 @@ impl VkGallery {
         self.last_move_ts = Instant::now();
         self.moved_beyond_tap = false;
 
-        let strip_y = sh - 108.0 * scale;
+        let strip_y = sh - 118.0 * scale;
         if self.chrome_visible && y >= strip_y - 44.0 * scale && y <= strip_y + 44.0 * scale {
             self.gesture = GestureKind::FilmstripScrub;
             self.scrub_filmstrip(x, sw, scale);
@@ -564,17 +564,17 @@ impl VkGallery {
     }
 
     fn handle_tap(&mut self, x: f32, y: f32, sw: f32, sh: f32, scale: f32) {
-        let top_bar_h = 84.0 * scale;
-        let bot_bar_y = sh - 68.0 * scale;
+        let top_bar_h = 96.0 * scale;
+        let bot_bar_y = sh - 74.0 * scale;
 
         if self.chrome_visible && y <= top_bar_h {
             // Top-left Back button
-            if x <= 88.0 * scale {
+            if x <= 96.0 * scale {
                 self.close();
                 return;
             }
             // Top-right Info button
-            if x >= sw - 88.0 * scale {
+            if x >= sw - 96.0 * scale {
                 self.show_info = !self.show_info;
                 return;
             }
@@ -583,7 +583,7 @@ impl VkGallery {
 
         if self.chrome_visible && y >= bot_bar_y {
             // Bottom-right Delete (safe 2-tap confirm)
-            if x >= sw * 0.65 {
+            if x >= sw * 0.56 {
                 if self.delete_armed_until.is_some() {
                     self.delete_current();
                 } else {
@@ -596,7 +596,7 @@ impl VkGallery {
                 return;
             }
             // Bottom-left Info toggle
-            if x <= sw * 0.35 {
+            if x <= sw * 0.44 {
                 self.show_info = !self.show_info;
                 return;
             }
@@ -772,18 +772,28 @@ impl VkGallery {
             }
 
             if rel == 0 && item.is_video {
-                dl.circle_border(
+                let pr = 34.0 * scale;
+                dl.shadow(
+                    base_cx - pr,
+                    base_cy - pr,
+                    pr * 2.0,
+                    pr * 2.0,
+                    pr,
+                    12.0 * scale,
+                    [0.0, 0.0, 0.0, 0.48],
+                );
+                dl.glass_circle(
                     base_cx,
                     base_cy,
-                    34.0 * scale,
-                    [0.0, 0.0, 0.0, 0.55],
-                    2.0 * scale,
-                    [1.0, 1.0, 1.0, 0.90],
+                    pr,
+                    [0.06, 0.06, 0.08, 0.64],
+                    1.4 * scale,
+                    [1.0, 1.0, 1.0, 0.34],
                 );
                 dl.icon(
                     base_cx + 2.0 * scale,
                     base_cy,
-                    30.0 * scale,
+                    28.0 * scale,
                     5,
                     [1.0, 1.0, 1.0, 0.96],
                 );
@@ -794,68 +804,101 @@ impl VkGallery {
             return;
         }
 
-        // Top floating gradient + glass header
-        let top_h = 84.0 * scale;
+        // Top floating darkroom scrim + frosted glass header (clears top punch-hole safely)
+        let top_h = 98.0 * scale;
         dl.gradient_v(
             0.0,
             0.0,
             sw,
-            top_h + 24.0 * scale,
+            top_h + 28.0 * scale,
             0.0,
-            [0.0, 0.0, 0.0, 0.78],
+            [0.0, 0.0, 0.0, 0.82],
             [0.0, 0.0, 0.0, 0.0],
         );
-        let btn_y = 46.0 * scale;
-        dl.circle_border(
-            36.0 * scale,
-            btn_y,
-            20.0 * scale,
-            [0.12, 0.12, 0.14, 0.72],
-            1.0 * scale,
-            [1.0, 1.0, 1.0, 0.14],
+        let btn_y = 60.0 * scale;
+        let btn_r = 21.0 * scale;
+        let back_x = 38.0 * scale;
+        dl.shadow(
+            back_x - btn_r,
+            btn_y - btn_r,
+            btn_r * 2.0,
+            btn_r * 2.0,
+            btn_r,
+            8.0 * scale,
+            [0.0, 0.0, 0.0, 0.42],
         );
-        dl.icon(36.0 * scale, btn_y, 22.0 * scale, 1, [1.0, 1.0, 1.0, 0.96]);
+        dl.glass_circle(
+            back_x,
+            btn_y,
+            btn_r,
+            [0.09, 0.095, 0.115, 0.72],
+            1.0 * scale,
+            [1.0, 1.0, 1.0, 0.18],
+        );
+        dl.icon(back_x, btn_y, 20.0 * scale, 1, [1.0, 1.0, 1.0, 0.96]);
 
         let counter = format!("{} / {}", self.index + 1, self.items.len());
-        dl.text_centered(
+        let cnt_w = gfx.atlas.measure_width_mono(&counter, 14.0 * scale) + 26.0 * scale;
+        let cnt_h = 30.0 * scale;
+        dl.glass_rect(
+            (sw - cnt_w) * 0.5,
+            btn_y - cnt_h * 0.5,
+            cnt_w,
+            cnt_h,
+            cnt_h * 0.5,
+            [0.08, 0.085, 0.10, 0.62],
+            0.9 * scale,
+            [1.0, 1.0, 1.0, 0.14],
+        );
+        dl.text_mono_centered(
             &mut gfx.atlas,
             &counter,
             sw * 0.5,
             btn_y,
-            16.0 * scale,
+            14.0 * scale,
             [1.0, 1.0, 1.0, 0.96],
         );
 
-        dl.circle_border(
-            sw - 36.0 * scale,
+        let info_x = sw - 38.0 * scale;
+        dl.shadow(
+            info_x - btn_r,
+            btn_y - btn_r,
+            btn_r * 2.0,
+            btn_r * 2.0,
+            btn_r,
+            8.0 * scale,
+            [0.0, 0.0, 0.0, 0.42],
+        );
+        dl.glass_circle(
+            info_x,
             btn_y,
-            20.0 * scale,
+            btn_r,
             if self.show_info {
-                [1.0, 0.72, 0.0, 0.25]
+                [1.0, 0.745, 0.04, 0.22]
             } else {
-                [0.12, 0.12, 0.14, 0.72]
+                [0.09, 0.095, 0.115, 0.72]
             },
             1.0 * scale,
             if self.show_info {
-                [1.0, 0.72, 0.0, 0.85]
+                [1.0, 0.745, 0.04, 0.75]
             } else {
-                [1.0, 1.0, 1.0, 0.14]
+                [1.0, 1.0, 1.0, 0.18]
             },
         );
         dl.icon(
-            sw - 36.0 * scale,
+            info_x,
             btn_y,
-            22.0 * scale,
+            20.0 * scale,
             7,
             if self.show_info {
-                [1.0, 0.72, 0.0, 1.0]
+                [1.0, 0.745, 0.04, 1.0]
             } else {
                 [1.0, 1.0, 1.0, 0.94]
             },
         );
 
-        // Bottom gradient + 120fps GPU filmstrip scrubber + action bar
-        let bot_h = 166.0 * scale;
+        // Bottom gradient + 120fps GPU filmstrip scrubber + frosted action dock
+        let bot_h = 186.0 * scale;
         dl.gradient_v(
             0.0,
             sh - bot_h,
@@ -863,10 +906,10 @@ impl VkGallery {
             bot_h,
             0.0,
             [0.0, 0.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0, 0.86],
+            [0.0, 0.0, 0.0, 0.92],
         );
 
-        let strip_cy = sh - 108.0 * scale;
+        let strip_cy = sh - 118.0 * scale;
         let cell = 56.0 * scale;
         let thumb_s = 46.0 * scale;
         for rel in -5isize..=5isize {
@@ -876,8 +919,19 @@ impl VkGallery {
             }
             let cx = sw * 0.5 + (rel as f32) * cell;
             let active = rel == 0;
-            let sz = if active { thumb_s * 1.15 } else { thumb_s };
+            let sz = if active { thumb_s * 1.18 } else { thumb_s };
             let item = &self.items[idx_i as usize];
+            if active {
+                dl.shadow(
+                    cx - sz * 0.5,
+                    strip_cy - sz * 0.5,
+                    sz,
+                    sz,
+                    10.0 * scale,
+                    8.0 * scale,
+                    [0.0, 0.0, 0.0, 0.52],
+                );
+            }
             if let Some(tc) = self.thumb_cache.get(&item.path) {
                 dl.image(
                     tc.slot,
@@ -886,34 +940,81 @@ impl VkGallery {
                     sz,
                     sz,
                     [0.0, 0.0, 1.0, 1.0],
-                    8.0 * scale,
-                    [1.0, 1.0, 1.0, if active { 1.0 } else { 0.72 }],
-                    if active { 2.2 * scale } else { 1.0 * scale },
+                    10.0 * scale,
+                    [1.0, 1.0, 1.0, if active { 1.0 } else { 0.68 }],
+                    if active { 2.0 * scale } else { 0.9 * scale },
                     if active {
-                        [1.0, 0.72, 0.0, 1.0]
+                        [1.0, 0.745, 0.04, 0.95]
                     } else {
                         [1.0, 1.0, 1.0, 0.16]
                     },
                 );
             } else {
-                dl.rect_border(
+                dl.glass_rect(
                     cx - sz * 0.5,
                     strip_cy - sz * 0.5,
                     sz,
                     sz,
-                    8.0 * scale,
-                    [0.14, 0.14, 0.16, 0.85],
-                    1.0 * scale,
-                    [1.0, 1.0, 1.0, 0.15],
+                    10.0 * scale,
+                    [0.12, 0.12, 0.14, 0.80],
+                    0.9 * scale,
+                    [1.0, 1.0, 1.0, 0.14],
                 );
             }
             if item.is_video {
-                dl.icon(cx, strip_cy, 16.0 * scale, 5, [1.0, 1.0, 1.0, 0.90]);
+                dl.icon(cx, strip_cy, 16.0 * scale, 5, [1.0, 1.0, 1.0, 0.92]);
             }
         }
+        // Subtle edge fade scrims over filmstrip edges
+        let fade_w = 48.0 * scale;
+        dl.gradient_h(
+            0.0,
+            strip_cy - 34.0 * scale,
+            fade_w,
+            68.0 * scale,
+            0.0,
+            [0.0, 0.0, 0.0, 0.92],
+            [0.0, 0.0, 0.0, 0.0],
+        );
+        dl.gradient_h(
+            sw - fade_w,
+            strip_cy - 34.0 * scale,
+            fade_w,
+            68.0 * scale,
+            0.0,
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.92],
+        );
 
-        // Bottom toolbar: Info & Delete
-        let act_y = sh - 38.0 * scale;
+        // Bottom frosted glass action pills: Photo Info & Safe 2-Tap Delete
+        let act_y = sh - 46.0 * scale;
+        let pill_h = 38.0 * scale;
+        let info_w = 118.0 * scale;
+        let info_cx = sw * 0.25;
+        dl.glass_rect(
+            info_cx - info_w * 0.5,
+            act_y - pill_h * 0.5,
+            info_w,
+            pill_h,
+            pill_h * 0.5,
+            if self.show_info {
+                [1.0, 0.745, 0.04, 0.18]
+            } else {
+                [0.10, 0.105, 0.125, 0.72]
+            },
+            0.9 * scale,
+            if self.show_info {
+                [1.0, 0.745, 0.04, 0.65]
+            } else {
+                [1.0, 1.0, 1.0, 0.16]
+            },
+        );
+        let info_col = if self.show_info {
+            [1.0, 0.745, 0.04, 1.0]
+        } else {
+            [0.95, 0.95, 0.98, 0.94]
+        };
+        dl.icon(info_cx - 32.0 * scale, act_y, 17.0 * scale, 7, info_col);
         dl.text_centered(
             &mut gfx.atlas,
             if self.show_info {
@@ -921,29 +1022,55 @@ impl VkGallery {
             } else {
                 "照片详情"
             },
-            sw * 0.22,
+            info_cx + 12.0 * scale,
             act_y,
-            14.0 * scale,
-            [0.92, 0.92, 0.95, 0.92],
+            13.5 * scale,
+            info_col,
         );
 
         let armed = self.delete_armed_until.is_some();
+        let del_w = if armed { 122.0 * scale } else { 104.0 * scale };
+        let del_cx = sw * 0.75;
         let del_col = if armed {
-            [1.0, 0.24, 0.20, 1.0]
+            [1.0, 0.28, 0.24, 1.0]
         } else {
-            [0.92, 0.92, 0.95, 0.90]
+            [0.95, 0.95, 0.98, 0.92]
         };
-        dl.icon(sw * 0.76 - 26.0 * scale, act_y, 20.0 * scale, 6, del_col);
+        dl.glass_rect(
+            del_cx - del_w * 0.5,
+            act_y - pill_h * 0.5,
+            del_w,
+            pill_h,
+            pill_h * 0.5,
+            if armed {
+                [0.98, 0.22, 0.19, 0.22]
+            } else {
+                [0.10, 0.105, 0.125, 0.72]
+            },
+            0.9 * scale,
+            if armed {
+                [1.0, 0.30, 0.25, 0.72]
+            } else {
+                [1.0, 1.0, 1.0, 0.16]
+            },
+        );
+        dl.icon(
+            del_cx - if armed { 34.0 } else { 20.0 } * scale,
+            act_y,
+            18.0 * scale,
+            6,
+            del_col,
+        );
         dl.text_centered(
             &mut gfx.atlas,
             if armed { "确认删除" } else { "删除" },
-            sw * 0.76 + 14.0 * scale,
+            del_cx + if armed { 12.0 } else { 14.0 } * scale,
             act_y,
-            14.0 * scale,
+            13.5 * scale,
             del_col,
         );
 
-        // Floating EXIF / Metadata Glass Card
+        // Floating Darkroom Frosted Glass EXIF / Metadata Card
         if self.show_info {
             if let Some(cur) = self.items.get(self.index) {
                 let (meta_line, exif_line) = self
@@ -961,58 +1088,87 @@ impl VkGallery {
                         )
                     });
                 let card_w = sw - 32.0 * scale;
-                let card_h = 84.0 * scale;
+                let card_h = 88.0 * scale;
                 let card_x = 16.0 * scale;
-                let card_y = strip_cy - 34.0 * scale - card_h - 14.0 * scale;
-                dl.rect_border(
+                let card_y = strip_cy - 36.0 * scale - card_h - 14.0 * scale;
+                dl.shadow(
                     card_x,
                     card_y,
                     card_w,
                     card_h,
-                    16.0 * scale,
-                    [0.08, 0.08, 0.10, 0.88],
+                    18.0 * scale,
+                    12.0 * scale,
+                    [0.0, 0.0, 0.0, 0.50],
+                );
+                dl.glass_rect(
+                    card_x,
+                    card_y,
+                    card_w,
+                    card_h,
+                    18.0 * scale,
+                    [0.075, 0.08, 0.095, 0.88],
                     1.0 * scale,
-                    [1.0, 1.0, 1.0, 0.14],
+                    [1.0, 1.0, 1.0, 0.16],
                 );
                 dl.text(
                     &mut gfx.atlas,
                     &meta_line,
-                    card_x + 16.0 * scale,
+                    card_x + 18.0 * scale,
                     card_y + 34.0 * scale,
-                    14.0 * scale,
-                    [1.0, 1.0, 1.0, 0.95],
+                    13.5 * scale,
+                    [1.0, 1.0, 1.0, 0.96],
                 );
-                dl.text(
+                // Delicate hairline divider between filename and EXIF readout
+                dl.rect(
+                    card_x + 18.0 * scale,
+                    card_y + 45.0 * scale,
+                    card_w - 36.0 * scale,
+                    (0.8 * scale).max(1.0),
+                    0.0,
+                    [1.0, 1.0, 1.0, 0.10],
+                );
+                dl.text_mono(
                     &mut gfx.atlas,
                     &exif_line,
-                    card_x + 16.0 * scale,
-                    card_y + 62.0 * scale,
-                    13.0 * scale,
-                    [1.0, 0.75, 0.15, 0.92],
+                    card_x + 18.0 * scale,
+                    card_y + 68.0 * scale,
+                    12.5 * scale,
+                    [1.0, 0.745, 0.04, 0.96],
                 );
             }
         }
 
-        // Gallery Toast pill
+        // Gallery Frosted Toast Pill
         if let Some((msg, _)) = &self.toast {
-            let tw = gfx.atlas.measure_width(msg, 14.0 * scale) + 32.0 * scale;
+            let tw = gfx.atlas.measure_width(msg, 13.5 * scale) + 32.0 * scale;
             let th = 36.0 * scale;
-            dl.rect_border(
-                (sw - tw) * 0.5,
-                top_h + 10.0 * scale,
+            let tx = (sw - tw) * 0.5;
+            let ty = top_h + 6.0 * scale;
+            dl.shadow(
+                tx,
+                ty,
                 tw,
                 th,
                 18.0 * scale,
-                [0.10, 0.10, 0.12, 0.88],
-                1.0 * scale,
-                [1.0, 1.0, 1.0, 0.14],
+                10.0 * scale,
+                [0.0, 0.0, 0.0, 0.44],
+            );
+            dl.glass_rect(
+                tx,
+                ty,
+                tw,
+                th,
+                18.0 * scale,
+                [0.08, 0.085, 0.10, 0.86],
+                0.9 * scale,
+                [1.0, 1.0, 1.0, 0.16],
             );
             dl.text_centered(
                 &mut gfx.atlas,
                 msg,
                 sw * 0.5,
-                top_h + 10.0 * scale + th * 0.5,
-                14.0 * scale,
+                ty + th * 0.5,
+                13.5 * scale,
                 [1.0, 1.0, 1.0, 0.96],
             );
         }

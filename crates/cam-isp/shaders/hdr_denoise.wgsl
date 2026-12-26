@@ -66,43 +66,45 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let center4 = read_hdr(ix, iy);
     let conf = max(center4.w, 1.0);
 
-    // Daylight low-ISO fast bypass: keep 100% razor-sharp native sensor texture at ISO 100-200.
+    // Daylight low-ISO fast bypass: keep 100% razor-sharp native sensor texture at ISO 100-220.
     let eff_gain = max(params.eff_gain, 1.0);
-    if (eff_gain < 1.8 && params.step_px > 1u) {
+    if (eff_gain < 2.2 && params.step_px > 1u) {
         dst_hdr[idx] = src_hdr[idx];
         return;
     }
 
     let c_yc = rgb_to_sqrt_ycocg(center4.rgb);
 
-    // Physical Anscombe-domain noise std calibrated to IMX766 quad-binned readout & burst depth.
-    // Smooths ISO 800-6400 luminance grain & color blotches cleanly while keeping edges crisp.
+    // Physical Anscombe-domain noise std calibrated to IMX766 quad-binned FWC & temporal stack `conf`.
+    // Luma uses true 1/sqrt(conf) variance reduction so fine optical texture (wood grain, fabric,
+    // hair, wall cracks) stays crisp instead of turning into watercolor; Chroma retains wide
+    // multi-scale edge-preserving smoothing to eliminate high-ISO purple/green shadow blotches.
     let eff_capped = min(eff_gain, 128.0);
-    let noise_std = 0.0155 * sqrt(eff_capped / sqrt(conf));
-    let ghost_boost = select(1.0, 1.45, conf < 2.0);
+    let luma_std = 0.0068 * sqrt(eff_capped / conf);
+    let chroma_std = 0.0125 * sqrt(eff_capped / sqrt(conf));
+    let ghost_boost = select(1.0, 1.45, conf < 1.6);
 
-    // Stronger dark boost wipes purple/green shadow blotches and noisy flat walls.
-    let dark_t = 1.0 - smoothstep(0.06, 0.34, c_yc.x);
-    let dark_boost_y = 1.0 + 0.55 * dark_t;
-    let dark_boost_c = 1.0 + 1.15 * dark_t;
+    let dark_t = 1.0 - smoothstep(0.05, 0.30, c_yc.x);
+    let dark_boost_y = 1.0 + 0.30 * dark_t;
+    let dark_boost_c = 1.0 + 1.05 * dark_t;
 
     let luma_nr = clamp(params.luma_nr, 0.0, 1.0);
     let chroma_nr = clamp(params.chroma_nr, 0.0, 1.0);
 
     let sig_y = max(
-        noise_std * (0.55 + 1.10 * luma_nr) * params.luma_pass_scale * ghost_boost * dark_boost_y,
-        0.006
+        luma_std * (0.45 + 0.85 * luma_nr) * params.luma_pass_scale * ghost_boost * dark_boost_y,
+        0.0035
     );
     let inv_sig_y2 = 0.5 / (sig_y * sig_y);
 
     // Wider edge-stopping chroma sigma wipes out coarse high-ISO color blotches without bleeding across edges.
-    let sig_c = max(noise_std * (2.10 + 3.60 * chroma_nr) * params.chroma_pass_scale * dark_boost_c, 0.024);
+    let sig_c = max(chroma_std * (1.85 + 3.20 * chroma_nr) * params.chroma_pass_scale * dark_boost_c, 0.020);
     let inv_sig_c2 = 0.5 / (sig_c * sig_c);
     // Chroma similarity term stops color bleeding across hue boundaries of similar luminance.
-    let sig_cc = max(sig_c * 1.45, 0.042);
+    let sig_cc = max(sig_c * 1.45, 0.036);
     let inv_sig_cc2 = 0.5 / (sig_cc * sig_cc);
 
-    let do_luma = luma_nr > 0.03 && params.luma_pass_scale > 0.01 && (eff_gain > 1.8 || conf < 2.5);
+    let do_luma = luma_nr > 0.03 && params.luma_pass_scale > 0.01 && (eff_gain > 2.2 || conf < 1.8);
     let step_i = i32(max(params.step_px, 1u));
 
     var sum_y = c_yc.x;
@@ -140,8 +142,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
+    let y_out = mix(c_yc.x, sum_y / w_y, 0.82);
     let out_rgb = clamp(
-        sqrt_ycocg_to_rgb(vec3<f32>(sum_y / w_y, sum_co / w_c, sum_cg / w_c)),
+        sqrt_ycocg_to_rgb(vec3<f32>(y_out, sum_co / w_c, sum_cg / w_c)),
         vec3<f32>(0.0),
         vec3<f32>(4.5)
     );

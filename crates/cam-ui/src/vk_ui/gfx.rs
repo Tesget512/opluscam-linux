@@ -5,8 +5,8 @@
 //! - Imports live camera DMA-BUF frames (`VK_KHR_external_memory_fd` +
 //!   `VK_EXT_external_memory_dma_buf`) cached by kernel `dma_buf` inode into GPU `OPTIMAL`
 //!   textures via `<0.15ms` device-to-device `vkCmdCopyBufferToImage` (**0 CPU bytes copied**).
-//! - Dynamic `1024×1024` `R8_UNORM` `ab_glyph` atlas loading `SourceHanSansCN` + `AdwaitaSans`
-//!   for razor-sharp CJK & Latin UI text at 526 PPI.
+//! - Dynamic `2048×2048` `R8_UNORM` `ab_glyph` atlas loading `SourceHanSansCN-Medium` +
+//!   `AdwaitaMono` for razor-sharp CJK, Latin & tabular telemetry text at 526 PPI.
 //! - Multi-texture descriptor pool (`MAX_TEXTURES = 72`) powering simultaneous zero-copy
 //!   viewfinder, live shutter thumbnail, and 120fps LRU-cached gallery photos & filmstrip thumbs.
 
@@ -25,7 +25,8 @@ pub const TEX_VIEWFINDER: u32 = 0;
 pub const TEX_THUMB: u32 = 1;
 const MAX_TEXTURES: usize = 72;
 const MAX_INSTANCES: usize = 8192;
-const ATLAS_SIZE: u32 = 1024;
+const ATLAS_SIZE: u32 = 2048;
+const STAGING_BUFFER_BYTES: u64 = 24 * 1024 * 1024;
 const FRAMES_IN_FLIGHT: usize = 2;
 
 #[repr(C)]
@@ -150,6 +151,98 @@ impl DrawList {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn gradient_h(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        left_color: [f32; 4],
+        right_color: [f32; 4],
+    ) {
+        self.push(
+            TEX_VIEWFINDER,
+            QuadInstance {
+                rect: [x, y, w, h],
+                uv: [0.0, 0.0, 1.0, 1.0],
+                color: left_color,
+                border_color: right_color,
+                params: [radius, -2.0, 0.0, 0.0],
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn shadow(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        blur: f32,
+        color: [f32; 4],
+    ) {
+        let pad = blur.max(1.0) * 1.5;
+        self.push(
+            TEX_VIEWFINDER,
+            QuadInstance {
+                rect: [x - pad, y - pad, w + pad * 2.0, h + pad * 2.0],
+                uv: [0.0, 0.0, 1.0, 1.0],
+                color,
+                border_color: [0.0; 4],
+                params: [radius, blur.max(1.0), 4.0, 0.0],
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn glass_rect(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        color: [f32; 4],
+        border_w: f32,
+        border_color: [f32; 4],
+    ) {
+        self.push(
+            TEX_VIEWFINDER,
+            QuadInstance {
+                rect: [x, y, w, h],
+                uv: [0.0, 0.0, 1.0, 1.0],
+                color,
+                border_color,
+                params: [radius, border_w, 5.0, 0.0],
+            },
+        );
+    }
+
+    pub fn glass_circle(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        r: f32,
+        fill: [f32; 4],
+        border_w: f32,
+        border_color: [f32; 4],
+    ) {
+        self.glass_rect(
+            cx - r,
+            cy - r,
+            r * 2.0,
+            r * 2.0,
+            r,
+            fill,
+            border_w,
+            border_color,
+        );
+    }
+
     pub fn circle(&mut self, cx: f32, cy: f32, r: f32, color: [f32; 4]) {
         self.rect(cx - r, cy - r, r * 2.0, r * 2.0, r, color);
     }
@@ -225,9 +318,35 @@ impl DrawList {
         px_size: f32,
         color: [f32; 4],
     ) {
+        self.text_styled(atlas, text, x, baseline_y, px_size, color, false);
+    }
+
+    pub fn text_mono(
+        &mut self,
+        atlas: &mut GlyphAtlas,
+        text: &str,
+        x: f32,
+        baseline_y: f32,
+        px_size: f32,
+        color: [f32; 4],
+    ) {
+        self.text_styled(atlas, text, x, baseline_y, px_size, color, true);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn text_styled(
+        &mut self,
+        atlas: &mut GlyphAtlas,
+        text: &str,
+        x: f32,
+        baseline_y: f32,
+        px_size: f32,
+        color: [f32; 4],
+        mono: bool,
+    ) {
         let mut pen_x = x;
         for ch in text.chars() {
-            if let Some(g) = atlas.rasterize(ch, px_size) {
+            if let Some(g) = atlas.rasterize_styled(ch, px_size, mono) {
                 if g.w > 0.0 && g.h > 0.0 {
                     self.push(
                         TEX_VIEWFINDER,
@@ -255,14 +374,22 @@ impl DrawList {
         color: [f32; 4],
     ) {
         let w = atlas.measure_width(text, px_size);
-        self.text(
-            atlas,
-            text,
-            cx - w * 0.5,
-            cy + px_size * 0.34,
-            px_size,
-            color,
-        );
+        let dy = atlas.cap_center_offset(px_size, false);
+        self.text(atlas, text, cx - w * 0.5, cy + dy, px_size, color);
+    }
+
+    pub fn text_mono_centered(
+        &mut self,
+        atlas: &mut GlyphAtlas,
+        text: &str,
+        cx: f32,
+        cy: f32,
+        px_size: f32,
+        color: [f32; 4],
+    ) {
+        let w = atlas.measure_width_mono(text, px_size);
+        let dy = atlas.cap_center_offset(px_size, true);
+        self.text_mono(atlas, text, cx - w * 0.5, cy + dy, px_size, color);
     }
 }
 
@@ -288,7 +415,8 @@ pub struct GlyphInfo {
 
 pub struct GlyphAtlas {
     fonts_data: Vec<Vec<u8>>,
-    cache: HashMap<(char, u16), GlyphInfo>,
+    mono_font: Option<Vec<u8>>,
+    cache: HashMap<(char, u16, bool), GlyphInfo>,
     pub pixels: Vec<u8>,
     cursor_x: u32,
     cursor_y: u32,
@@ -317,8 +445,23 @@ impl GlyphAtlas {
                 }
             }
         }
+        let mono_candidates = [
+            "/usr/share/fonts/Adwaita/AdwaitaMono-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+        ];
+        let mut mono_font = None;
+        for p in mono_candidates {
+            if let Ok(bytes) = std::fs::read(p) {
+                if FontRef::try_from_slice(&bytes).is_ok() {
+                    mono_font = Some(bytes);
+                    break;
+                }
+            }
+        }
         Self {
             fonts_data,
+            mono_font,
             cache: HashMap::with_capacity(512),
             pixels: vec![0u8; (ATLAS_SIZE * ATLAS_SIZE) as usize],
             cursor_x: 2,
@@ -331,16 +474,39 @@ impl GlyphAtlas {
     pub fn measure_width(&mut self, text: &str, px_size: f32) -> f32 {
         let mut w = 0.0f32;
         for ch in text.chars() {
-            if let Some(g) = self.rasterize(ch, px_size) {
+            if let Some(g) = self.rasterize_styled(ch, px_size, false) {
                 w += g.advance;
             }
         }
         w
     }
 
-    pub fn rasterize(&mut self, ch: char, px_size: f32) -> Option<GlyphInfo> {
-        let key_px = (px_size.round().clamp(10.0, 140.0)) as u16;
-        if let Some(&info) = self.cache.get(&(ch, key_px)) {
+    pub fn measure_width_mono(&mut self, text: &str, px_size: f32) -> f32 {
+        let mut w = 0.0f32;
+        for ch in text.chars() {
+            if let Some(g) = self.rasterize_styled(ch, px_size, true) {
+                w += g.advance;
+            }
+        }
+        w
+    }
+
+    /// Returns the exact optical baseline offset below vertical center for cap/CJK glyphs
+    /// at `px_size` so every pill, lens badge, and button label sits dead-center vertically.
+    pub fn cap_center_offset(&mut self, px_size: f32, mono: bool) -> f32 {
+        if let Some(g) = self
+            .rasterize_styled('H', px_size, mono)
+            .filter(|g| g.h > 0.0)
+        {
+            -(g.off_y + g.h * 0.5)
+        } else {
+            px_size * 0.36
+        }
+    }
+
+    pub fn rasterize_styled(&mut self, ch: char, px_size: f32, mono: bool) -> Option<GlyphInfo> {
+        let key_px = (px_size.round().clamp(10.0, 260.0)) as u16;
+        if let Some(&info) = self.cache.get(&(ch, key_px, mono)) {
             return Some(info);
         }
         if ch == ' ' {
@@ -350,28 +516,40 @@ impl GlyphAtlas {
                 off_y: 0.0,
                 w: 0.0,
                 h: 0.0,
-                advance: key_px as f32 * 0.32,
+                advance: key_px as f32 * if mono { 0.48 } else { 0.32 },
             };
-            self.cache.insert((ch, key_px), info);
+            self.cache.insert((ch, key_px, mono), info);
             return Some(info);
         }
 
-        // Find first loaded font containing glyph `ch`.
-        let mut chosen_font_idx: Option<usize> = None;
-        for (idx, bytes) in self.fonts_data.iter().enumerate() {
-            if let Ok(f) = FontRef::try_from_slice(bytes) {
-                if f.glyph_id(ch).0 != 0 {
-                    chosen_font_idx = Some(idx);
-                    break;
+        // Prefer tabular monospace font when `mono == true` and it contains the glyph
+        // (e.g. digits, ISO/shutter/EV telemetry); fall back to primary CJK/UI font.
+        let use_mono_face = mono
+            && self
+                .mono_font
+                .as_deref()
+                .and_then(|b| FontRef::try_from_slice(b).ok())
+                .is_some_and(|f| f.glyph_id(ch).0 != 0);
+
+        let font = if use_mono_face {
+            FontRef::try_from_slice(self.mono_font.as_deref()?).ok()?
+        } else {
+            let mut chosen_font_idx: Option<usize> = None;
+            for (idx, bytes) in self.fonts_data.iter().enumerate() {
+                if let Ok(f) = FontRef::try_from_slice(bytes) {
+                    if f.glyph_id(ch).0 != 0 {
+                        chosen_font_idx = Some(idx);
+                        break;
+                    }
                 }
             }
-        }
-        let font_idx = chosen_font_idx.or(if self.fonts_data.is_empty() {
-            None
-        } else {
-            Some(0)
-        })?;
-        let font = FontRef::try_from_slice(&self.fonts_data[font_idx]).ok()?;
+            let font_idx = chosen_font_idx.or(if self.fonts_data.is_empty() {
+                None
+            } else {
+                Some(0)
+            })?;
+            FontRef::try_from_slice(&self.fonts_data[font_idx]).ok()?
+        };
         let scaled = font.as_scaled(PxScale::from(key_px as f32));
         let gid = font.glyph_id(ch);
         let advance = scaled.h_advance(gid);
@@ -387,13 +565,13 @@ impl GlyphAtlas {
                 h: 0.0,
                 advance,
             };
-            self.cache.insert((ch, key_px), info);
+            self.cache.insert((ch, key_px, mono), info);
             return Some(info);
         };
 
         let bb = outlined.px_bounds();
-        let gw = (bb.width().ceil() as u32).min(256);
-        let gh = (bb.height().ceil() as u32).min(256);
+        let gw = (bb.width().ceil() as u32).min(320);
+        let gh = (bb.height().ceil() as u32).min(320);
         if gw == 0 || gh == 0 {
             let info = GlyphInfo {
                 uv: [0.0; 4],
@@ -403,11 +581,11 @@ impl GlyphAtlas {
                 h: 0.0,
                 advance,
             };
-            self.cache.insert((ch, key_px), info);
+            self.cache.insert((ch, key_px, mono), info);
             return Some(info);
         }
 
-        // Shelf packing into 1024x1024 atlas (auto-resets if full).
+        // Shelf packing into 2048x2048 atlas (auto-resets if full).
         if self.cursor_x + gw + 2 >= ATLAS_SIZE {
             self.cursor_x = 2;
             self.cursor_y += self.row_h + 2;
@@ -449,7 +627,7 @@ impl GlyphAtlas {
             h: gh as f32,
             advance,
         };
-        self.cache.insert((ch, key_px), info);
+        self.cache.insert((ch, key_px, mono), info);
         Some(info)
     }
 }
@@ -676,11 +854,12 @@ impl VulkanUiRenderer {
         let upload_fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
             .map_err(|e| format!("create_fence: {e}"))?;
 
-        // 16 MiB reusable staging buffer for gallery images & glyph atlas uploads.
+        // 24 MiB reusable staging buffer for high-res 1440x2560 viewfinder, 2048px gallery
+        // photos, and 2048x2048 R8 glyph atlas uploads.
         let staging_buf = Self::create_host_buffer(
             &device,
             &mem_props,
-            16 * 1024 * 1024,
+            STAGING_BUFFER_BYTES,
             vk::BufferUsageFlags::TRANSFER_SRC,
         )?;
 

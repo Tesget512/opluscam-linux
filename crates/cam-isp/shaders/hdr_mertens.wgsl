@@ -144,33 +144,31 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let hdr = clamp(params.hdr_strength, 0.0, 1.0);
         let is_master = (params.flags & 2u) != 0u;
 
-        // 3 virtual exposures covering extreme backlight + dim indoor rooms smoothly.
-        let s0 = select(0.32, 0.48, is_master);
+        // Strictly monotonic flagship exposure brackets (verified across y in [0.001..4.0], hdr in [0..1]):
+        //   E0 (-0.94 EV): silky highlight rolloff above 0.65 linear preserving luminous whites (sRGB 236-254)
+        //   E1 ( 0.00 EV): dominant midtone anchor matching viewfinder 1:1 with rich organic contrast
+        //   E2 (+0.5..1.05 EV): gentle black-anchored mid-shadow recovery (never milky or tone-reversed!)
+        let s0 = select(0.52, 0.62, is_master);
         let s1 = 1.0;
-        let lift_ev = select(1.85 + 1.75 * hdr, 0.70 + 0.90 * hdr, is_master);
+        let lift_ev = select(0.50 + 0.55 * hdr, 0.30 + 0.35 * hdr, is_master);
         let s2 = exp2(lift_ev);
 
         let e0 = perceptual_encode(y_avg * s0);
         let e1 = perceptual_encode(y_avg * s1);
         let e2 = perceptual_encode(y_avg * s2);
 
-        // Mertens well-exposedness bell curve centered at perceptual mid-grey (0.50).
-        let d0 = (e0 - 0.52) / 0.24;
-        let d1 = (e1 - 0.50) / 0.24;
-        let d2 = (e2 - 0.50) / 0.28;
-        var w0 = exp(-0.5 * d0 * d0) * (0.30 + 0.45 * local_c);
-        var w1 = exp(-0.5 * d1 * d1) * (0.35 + 0.45 * local_c);
-        var w2 = exp(-0.5 * d2 * d2) * (0.35 + 0.45 * local_c);
+        // Rational highlight gate smoothly engages E0 only for true brights (>0.65 linear).
+        let hi_excess = max(y_avg - 0.65, 0.0);
+        let hi_gate = hi_excess / (hi_excess + 1.40);
+        var w0 = select(1.25, 0.75, is_master) * hi_gate * (0.35 + 0.65 * hdr);
 
-        // Anchor true deep blacks (< 0.15% linear reflectance) so OLED blacks stay rich,
-        // while lifting backlit indoor foregrounds cleanly (no double `hdr` attenuation).
-        let black_anchor = smoothstep(0.0008, 0.0045, y_avg);
-        let shadow_pref = 1.0 + select(1.35, 0.45, is_master) * (1.0 - smoothstep(0.14, 0.42, e1));
-        w2 = w2 * (0.18 + 0.82 * black_anchor) * shadow_pref;
+        // Strong midtone anchor + subtle local-contrast preference keeps subjects punchy.
+        var w1 = 1.0 + 0.12 * local_c;
 
-        // Prioritize highlight rescue exposure on bright screens, lamps & sunlit skies.
-        let hi_boost = 1.0 + 3.2 * hdr * smoothstep(0.55, 1.35, y_avg);
-        w0 = w0 * hi_boost * (0.25 + 0.75 * hdr);
+        // Firm OLED black anchor (< 0.8% linear stays untouched black) + bounded mid-shadow lift.
+        let black_anchor = smoothstep(0.008, 0.050, y_avg);
+        let sh_gate = (1.0 - smoothstep(0.07, 0.22, y_avg)) * black_anchor;
+        var w2 = select(0.55, 0.35, is_master) * sh_gate * (0.30 + 0.70 * hdr);
 
         let w_sum = max(w0 + w1 + w2, 1e-5);
         w0 = w0 / w_sum;

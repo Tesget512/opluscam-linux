@@ -1246,28 +1246,29 @@ impl GpuBurstHdrEngine {
             );
 
             // 3-pass À-Trous edge-preserving Anscombe YCoCg wavelet denoise (step = 1, 2, 4).
-            // Pass 3 (step = 4) is chroma-only (`luma_ps = 0.0`) so wide blotches disappear
-            // without smearing fine optical luma detail into a watercolor look.
-            let pass3_luma = if eff_gain >= 6.0 { 0.28f32 } else { 0.00f32 };
+            // Pass 1 cleans fine 1px shot grain; Pass 2 gently tapers medium grain only at high ISO;
+            // Pass 3 (step = 4, 17x17 receptive field) is strictly chroma-only (`luma_ps = 0.0`)
+            // so wide purple/green shadow blotches disappear with zero watercolor luma smear.
+            let pass2_luma = if eff_gain >= 12.0 { 0.40f32 } else { 0.15f32 };
             let dn_passes = [
                 (
                     1u32,
-                    0.95f32,
-                    1.15f32,
+                    0.85f32,
+                    1.05f32,
                     hdr_rgb_buf.buffer,
                     hdr_tmp_buf.buffer,
                 ),
                 (
                     2u32,
-                    0.60f32,
-                    1.45f32,
+                    pass2_luma,
+                    1.35f32,
                     hdr_tmp_buf.buffer,
                     hdr_rgb_buf.buffer,
                 ),
                 (
                     4u32,
-                    pass3_luma,
-                    1.85f32,
+                    0.00f32,
+                    1.75f32,
                     hdr_rgb_buf.buffer,
                     hdr_tmp_buf.buffer,
                 ),

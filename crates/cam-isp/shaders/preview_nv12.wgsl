@@ -1,12 +1,13 @@
-// High-FPS 2x2-Quad-Deduplicated RAW10 -> BT.709 NV12 GPU-ISP compute shader
+// High-FPS Anti-Aliased RAW10 -> BT.709 NV12 GPU-ISP compute shader
 // targeting Qualcomm Iris VPU20 (720p60 / 1080p60 / 4K30 / 4K60 / 21:9).
 //
-// Processes each 4x2 output tile as TWO 2x2 blocks (4x fewer RAW10 storage
-// loads and 4x fewer CCM/LUT evaluations than per-pixel evaluation), while
-// preserving crisp per-pixel 4K/1080p luma detail via zipper-free diagonal
-// Green-pair micro-detail + temporal-friendly `sharpen_video` + BT.709
-// Movie-HDR shadow/highlight dynamic range compression + edge-preserving
-// low-light chroma stabilization.
+// Adaptive dual-regime anti-aliasing (0 B LDS, 0 barriers -> full Adreno 730 occupancy):
+//   - At <= 1080p / 21:9 (`dst_width < 2560`): samples true per-pixel 2x2 bilinearly
+//     pre-filtered Bayer quads for all 8 luma pixels in each 4x2 tile and averages
+//     them cleanly for 4:2:0 UV chroma — zero stair-stepping, zero moire shimmer.
+//   - At 4K30/4K60 (`dst_width >= 2560`): samples ONE 2x2 bilinear Bayer neighborhood
+//     per 2x2 block (2.5 u32 loads/px -> locked 4K60!) and reconstructs crisp,
+//     checkerboard-free 2D per-pixel Y from the exact 4-corner green surface!
 //
 // Also gathers lightweight 3A/AWB/CAF stats on binding 4 when `(flags & 16) == 0`
 // so Qualcomm IPE-style single-ISP dual-tap recording needs only ONE RAW10 pass!
@@ -52,12 +53,23 @@ struct PreviewStats {
     sharpness_luma: atomic<u32>,
 }
 
+struct BayerSample {
+    quad: vec4<f32>,
+    raw_brightest: f32,
+}
+
+struct BayerBlockSample {
+    quad: vec4<f32>,
+    raw_brightest: f32,
+    g_corners: vec4<f32>, // (g00, g10, g01, g11) normalized linear green
+    t_frac: vec2<f32>,    // (tx, ty) in [0, 1]
+}
+
 struct BlockEval {
     rgb: vec3<f32>,
     linear_rgb: vec3<f32>,
     q0: vec4<f32>,
-    brightest: f32,
-    dg_detail: f32,
+    raw_brightest: f32,
     sx: u32,
     sy: u32,
     in_bounds: bool,
@@ -95,8 +107,6 @@ fn read_raw10_dn(x: u32, y: u32) -> f32 {
     return f32((msb << 2u) | lsb);
 }
 
-// Reads an even-aligned pair of adjacent MIPI RAW10 pixels `(bx_even, bx_even+1)`
-// from the same 5-byte group using only 2 u32 storage loads instead of 4.
 fn read_raw10_pair_dn(bx_even: u32, y: u32) -> vec2<f32> {
     let cx = min(bx_even, max(params.src_width, 2u) - 2u);
     let cy = min(y, params.src_height - 1u);
@@ -116,6 +126,57 @@ fn read_raw10_pair_dn(bx_even: u32, y: u32) -> vec2<f32> {
     let l0 = (lsb_byte >> (lane * 2u)) & 3u;
     let l1 = (lsb_byte >> ((lane + 1u) * 2u)) & 3u;
     return vec2<f32>(f32((m0 << 2u) | l0), f32((m1 << 2u) | l1));
+}
+
+fn reorder_bayer_quad(p00: f32, p10: f32, p01: f32, p11: f32) -> vec4<f32> {
+    if (params.bayer_order == 0u) {
+        return vec4<f32>(p00, p10, p01, p11);
+    } else if (params.bayer_order == 1u) {
+        return vec4<f32>(p10, p00, p11, p01);
+    } else if (params.bayer_order == 2u) {
+        return vec4<f32>(p01, p00, p11, p10);
+    } else {
+        return vec4<f32>(p11, p10, p01, p00);
+    }
+}
+
+fn read_raw10_two_pairs_dn(bx0: u32, bx1: u32, y: u32) -> vec4<f32> {
+    let max_even = max(params.src_width, 2u) - 2u;
+    let c0 = min(bx0, max_even);
+    let c1 = min(bx1, max_even);
+    if (c1 == c0) {
+        let p = read_raw10_pair_dn(c0, y);
+        return vec4<f32>(p.x, p.y, p.x, p.y);
+    }
+    if ((c0 & 2u) == 0u && c1 == c0 + 2u) {
+        let cy = min(y, params.src_height - 1u);
+        let base = cy * params.src_stride + (c0 >> 2u) * 5u;
+        let widx = base >> 2u;
+        let off = base & 3u;
+        let w0 = raw_bytes[widx];
+        let w1 = raw_bytes[widx + 1u];
+        let sh = off * 8u;
+        let hi_sh = (32u - sh) & 31u;
+        let msbs = select((w0 >> sh) | (w1 << hi_sh), w0, off == 0u);
+        let lsb_byte = (w1 >> sh) & 0xffu;
+        let m0 = msbs & 0xffu;
+        let m1 = (msbs >> 8u) & 0xffu;
+        let m2 = (msbs >> 16u) & 0xffu;
+        let m3 = (msbs >> 24u) & 0xffu;
+        let l0 = lsb_byte & 3u;
+        let l1 = (lsb_byte >> 2u) & 3u;
+        let l2 = (lsb_byte >> 4u) & 3u;
+        let l3 = (lsb_byte >> 6u) & 3u;
+        return vec4<f32>(
+            f32((m0 << 2u) | l0),
+            f32((m1 << 2u) | l1),
+            f32((m2 << 2u) | l2),
+            f32((m3 << 2u) | l3)
+        );
+    }
+    let a = read_raw10_pair_dn(c0, y);
+    let b = read_raw10_pair_dn(c1, y);
+    return vec4<f32>(a.x, a.y, b.x, b.y);
 }
 
 fn sample_lsc(u: f32, v: f32) -> vec3<f32> {
@@ -144,39 +205,184 @@ fn sample_bayer_quad_dn(x: u32, y: u32) -> vec4<f32> {
         let p10 = 0.5 * (read_raw10_dn(qx + 2u, qy) + read_raw10_dn(qx + 3u, qy + 1u));
         let p01 = 0.5 * (read_raw10_dn(qx, qy + 2u) + read_raw10_dn(qx + 1u, qy + 3u));
         let p11 = 0.5 * (read_raw10_dn(qx + 2u, qy + 2u) + read_raw10_dn(qx + 3u, qy + 3u));
-        if (params.bayer_order == 0u) {
-            return vec4<f32>(p00, p10, p01, p11);
-        } else if (params.bayer_order == 1u) {
-            return vec4<f32>(p10, p00, p11, p01);
-        } else if (params.bayer_order == 2u) {
-            return vec4<f32>(p01, p00, p11, p10);
-        } else {
-            return vec4<f32>(p11, p10, p01, p00);
-        }
+        return reorder_bayer_quad(p00, p10, p01, p11);
     }
     let bx = min(x & 0xfffffffeu, max(params.src_width, 2u) - 2u);
     let by = min(y & 0xfffffffeu, max(params.src_height, 2u) - 2u);
     let row0 = read_raw10_pair_dn(bx, by);
     let row1 = read_raw10_pair_dn(bx, by + 1u);
-    let p00 = row0.x;
-    let p10 = row0.y;
-    let p01 = row1.x;
-    let p11 = row1.y;
+    return reorder_bayer_quad(row0.x, row0.y, row1.x, row1.y);
+}
 
-    if (params.bayer_order == 0u) {
-        return vec4<f32>(p00, p10, p01, p11); // R, G1(top-right), G2(bot-left), B
-    } else if (params.bayer_order == 1u) {
-        return vec4<f32>(p10, p00, p11, p01); // R, G1(top-left), G2(bot-right), B
-    } else if (params.bayer_order == 2u) {
-        return vec4<f32>(p01, p00, p11, p10); // R, G1(top-left), G2(bot-right), B
-    } else {
-        return vec4<f32>(p11, p10, p01, p00); // R, G1(top-right), G2(bot-left), B
+fn sample_bayer_bilinear_dn(uvc: vec2<f32>) -> BayerSample {
+    if ((params.flags & 8u) != 0u) {
+        let qw = max(params.src_width >> 2u, 1u);
+        let qh = max(params.src_height >> 2u, 1u);
+        let qfx = clamp(uvc.x * f32(qw) - 0.5, 0.0, f32(qw - 1u));
+        let qfy = clamp(uvc.y * f32(qh) - 0.5, 0.0, f32(qh - 1u));
+        let qx0 = u32(floor(qfx));
+        let qy0 = u32(floor(qfy));
+        let qx1 = min(qx0 + 1u, qw - 1u);
+        let qy1 = min(qy0 + 1u, qh - 1u);
+        let tx = qfx - f32(qx0);
+        let ty = qfy - f32(qy0);
+        let q00 = sample_bayer_quad_dn(qx0 << 2u, qy0 << 2u);
+        let q10 = sample_bayer_quad_dn(qx1 << 2u, qy0 << 2u);
+        let q01 = sample_bayer_quad_dn(qx0 << 2u, qy1 << 2u);
+        let q11 = sample_bayer_quad_dn(qx1 << 2u, qy1 << 2u);
+        let q_mix = mix(mix(q00, q10, tx), mix(q01, q11, tx), ty);
+        let q_near = select(
+            select(q00, q10, tx >= 0.5),
+            select(q01, q11, tx >= 0.5),
+            ty >= 0.5
+        );
+        let raw_peak = max(max(q_near.x, q_near.y), max(q_near.z, q_near.w));
+        return BayerSample(q_mix, raw_peak);
     }
+
+    let qw = max(params.src_width >> 1u, 1u);
+    let qh = max(params.src_height >> 1u, 1u);
+    let qfx = clamp(uvc.x * f32(qw) - 0.5, 0.0, f32(qw - 1u));
+    let qfy = clamp(uvc.y * f32(qh) - 0.5, 0.0, f32(qh - 1u));
+    let qx0 = u32(floor(qfx));
+    let qy0 = u32(floor(qfy));
+    let qx1 = min(qx0 + 1u, qw - 1u);
+    let qy1 = min(qy0 + 1u, qh - 1u);
+    let tx = qfx - f32(qx0);
+    let ty = qfy - f32(qy0);
+
+    let bx0 = qx0 << 1u;
+    let bx1 = qx1 << 1u;
+    let by0 = qy0 << 1u;
+    let by1 = qy1 << 1u;
+
+    let r0 = read_raw10_two_pairs_dn(bx0, bx1, by0);
+    let r1 = read_raw10_two_pairs_dn(bx0, bx1, by0 + 1u);
+    let top0 = mix(r0.xy, r0.zw, tx);
+    let top1 = mix(r1.xy, r1.zw, tx);
+
+    var row0_b = top0;
+    var row1_b = top1;
+    let nt0 = select(r0.xy, r0.zw, tx >= 0.5);
+    let nt1 = select(r1.xy, r1.zw, tx >= 0.5);
+    var raw_peak = max(max(nt0.x, nt0.y), max(nt1.x, nt1.y));
+
+    if (by1 != by0) {
+        let r2 = read_raw10_two_pairs_dn(bx0, bx1, by1);
+        let r3 = read_raw10_two_pairs_dn(bx0, bx1, by1 + 1u);
+        let bot0 = mix(r2.xy, r2.zw, tx);
+        let bot1 = mix(r3.xy, r3.zw, tx);
+        row0_b = mix(top0, bot0, ty);
+        row1_b = mix(top1, bot1, ty);
+        if (ty >= 0.5) {
+            let np0 = select(r2.xy, r2.zw, tx >= 0.5);
+            let np1 = select(r3.xy, r3.zw, tx >= 0.5);
+            raw_peak = max(max(np0.x, np0.y), max(np1.x, np1.y));
+        }
+    }
+
+    let q_mix = reorder_bayer_quad(row0_b.x, row0_b.y, row1_b.x, row1_b.y);
+    return BayerSample(q_mix, raw_peak);
+}
+
+// Samples a 2x2 bilinear Bayer neighborhood AND returns the 4 corner green values
+// `(g00, g10, g01, g11)` so 4K60 mode reconstructs true 2D per-pixel Y with zero extra loads.
+fn sample_bayer_bilinear_block_dn(uvc: vec2<f32>) -> BayerBlockSample {
+    if ((params.flags & 8u) != 0u) {
+        let qw = max(params.src_width >> 2u, 1u);
+        let qh = max(params.src_height >> 2u, 1u);
+        let qfx = clamp(uvc.x * f32(qw) - 0.5, 0.0, f32(qw - 1u));
+        let qfy = clamp(uvc.y * f32(qh) - 0.5, 0.0, f32(qh - 1u));
+        let qx0 = u32(floor(qfx));
+        let qy0 = u32(floor(qfy));
+        let qx1 = min(qx0 + 1u, qw - 1u);
+        let qy1 = min(qy0 + 1u, qh - 1u);
+        let tx = qfx - f32(qx0);
+        let ty = qfy - f32(qy0);
+        let q00 = sample_bayer_quad_dn(qx0 << 2u, qy0 << 2u);
+        let q10 = sample_bayer_quad_dn(qx1 << 2u, qy0 << 2u);
+        let q01 = sample_bayer_quad_dn(qx0 << 2u, qy1 << 2u);
+        let q11 = sample_bayer_quad_dn(qx1 << 2u, qy1 << 2u);
+        let q_mix = mix(mix(q00, q10, tx), mix(q01, q11, tx), ty);
+        let q_near = select(
+            select(q00, q10, tx >= 0.5),
+            select(q01, q11, tx >= 0.5),
+            ty >= 0.5
+        );
+        let raw_peak = max(max(q_near.x, q_near.y), max(q_near.z, q_near.w));
+        let g00 = max(0.5 * (q00.y + q00.z) - params.black_level, 0.0) * params.inv_white_span;
+        let g10 = max(0.5 * (q10.y + q10.z) - params.black_level, 0.0) * params.inv_white_span;
+        let g01 = max(0.5 * (q01.y + q01.z) - params.black_level, 0.0) * params.inv_white_span;
+        let g11 = max(0.5 * (q11.y + q11.z) - params.black_level, 0.0) * params.inv_white_span;
+        return BayerBlockSample(q_mix, raw_peak, vec4<f32>(g00, g10, g01, g11), vec2<f32>(tx, ty));
+    }
+
+    let qw = max(params.src_width >> 1u, 1u);
+    let qh = max(params.src_height >> 1u, 1u);
+    let qfx = clamp(uvc.x * f32(qw) - 0.5, 0.0, f32(qw - 1u));
+    let qfy = clamp(uvc.y * f32(qh) - 0.5, 0.0, f32(qh - 1u));
+    let qx0 = u32(floor(qfx));
+    let qy0 = u32(floor(qfy));
+    let qx1 = min(qx0 + 1u, qw - 1u);
+    let qy1 = min(qy0 + 1u, qh - 1u);
+    let tx = qfx - f32(qx0);
+    let ty = qfy - f32(qy0);
+
+    let bx0 = qx0 << 1u;
+    let bx1 = qx1 << 1u;
+    let by0 = qy0 << 1u;
+    let by1 = qy1 << 1u;
+
+    let r0 = read_raw10_two_pairs_dn(bx0, bx1, by0);
+    let r1 = read_raw10_two_pairs_dn(bx0, bx1, by0 + 1u);
+    let is_rggb_bggr = params.bayer_order == 0u || params.bayer_order == 3u;
+    let g00_dn = select(0.5 * (r0.x + r1.y), 0.5 * (r0.y + r1.x), is_rggb_bggr);
+    let g10_dn = select(0.5 * (r0.z + r1.w), 0.5 * (r0.w + r1.z), is_rggb_bggr);
+
+    let top0 = mix(r0.xy, r0.zw, tx);
+    let top1 = mix(r1.xy, r1.zw, tx);
+    var row0_b = top0;
+    var row1_b = top1;
+    var g01_dn = g00_dn;
+    var g11_dn = g10_dn;
+    let nt0 = select(r0.xy, r0.zw, tx >= 0.5);
+    let nt1 = select(r1.xy, r1.zw, tx >= 0.5);
+    var raw_peak = max(max(nt0.x, nt0.y), max(nt1.x, nt1.y));
+
+    if (by1 != by0) {
+        let r2 = read_raw10_two_pairs_dn(bx0, bx1, by1);
+        let r3 = read_raw10_two_pairs_dn(bx0, bx1, by1 + 1u);
+        g01_dn = select(0.5 * (r2.x + r3.y), 0.5 * (r2.y + r3.x), is_rggb_bggr);
+        g11_dn = select(0.5 * (r2.z + r3.w), 0.5 * (r2.w + r3.z), is_rggb_bggr);
+        let bot0 = mix(r2.xy, r2.zw, tx);
+        let bot1 = mix(r3.xy, r3.zw, tx);
+        row0_b = mix(top0, bot0, ty);
+        row1_b = mix(top1, bot1, ty);
+        if (ty >= 0.5) {
+            let np0 = select(r2.xy, r2.zw, tx >= 0.5);
+            let np1 = select(r3.xy, r3.zw, tx >= 0.5);
+            raw_peak = max(max(np0.x, np0.y), max(np1.x, np1.y));
+        }
+    }
+
+    let q_mix = reorder_bayer_quad(row0_b.x, row0_b.y, row1_b.x, row1_b.y);
+    let g_c = max(
+        vec4<f32>(g00_dn, g10_dn, g01_dn, g11_dn) - vec4<f32>(params.black_level),
+        vec4<f32>(0.0)
+    ) * params.inv_white_span;
+    return BayerBlockSample(q_mix, raw_peak, g_c, vec2<f32>(tx, ty));
 }
 
 fn lift_rgb(v: vec3<f32>, digital: f32) -> vec3<f32> {
     let p = max(v, vec3<f32>(0.0));
     return (p * digital) / (vec3<f32>(1.0) + (digital - 1.0) * p);
+}
+
+fn movie_hdr_factor(lin_y: f32) -> f32 {
+    let dark_anchor = smoothstep(0.015, 0.075, lin_y);
+    let movie_lift = 1.0 + 0.08 * dark_anchor / (1.0 + lin_y * (6.0 + 14.0 * lin_y));
+    let movie_knee = 1.0 / (1.0 + 0.16 * max(lin_y - 0.72, 0.0));
+    return movie_lift * movie_knee;
 }
 
 fn tone_lookup_f(v: f32) -> f32 {
@@ -309,10 +515,75 @@ fn map_sensor_uv(px_f: f32, py_f: f32, crop_x: f32, crop_y: f32) -> vec3<f32> {
     return vec3<f32>(uv.x, uv.y, fisheye_mask);
 }
 
-// Evaluates ONE 2x2 output block from a pre-fetched Bayer quad `q0` -> LSC -> AWB ->
-// fast rational Movie-HDR -> highlight rolloff -> CCM -> SRAM Tone LUT -> filter.
+fn anscombe_5tap_denoise(
+    center_lin: vec3<f32>,
+    nb0: vec3<f32>,
+    nb1: vec3<f32>,
+    nb2: vec3<f32>,
+    nb3: vec3<f32>,
+    eff_gain: f32,
+) -> vec3<f32> {
+    let wb = params.wb_gains.rgb;
+    let cs = sqrt(max(center_lin * wb, vec3<f32>(0.0)));
+    let cy = 0.25 * cs.r + 0.50 * cs.g + 0.25 * cs.b;
+    let cco = 0.50 * (cs.r - cs.b);
+    let ccg = 0.50 * cs.g - 0.25 * (cs.r + cs.b);
+
+    let n_std = 0.012 * sqrt(min(eff_gain, 96.0));
+    let luma_nr = clamp(params.tuning_params.y, 0.0, 1.0);
+    let chroma_nr = clamp(params.tuning_params.z, 0.0, 1.0);
+    let sig_y = max(n_std * (0.65 + 1.10 * luma_nr), 0.010);
+    let sig_c = max(n_std * (2.20 + 3.20 * chroma_nr), 0.030);
+    let inv_sy2 = 0.5 / (sig_y * sig_y);
+    let inv_sc2 = 0.5 / (sig_c * sig_c);
+
+    // Unrolled 4-neighbor Anscombe bilateral accumulation (zero local array indexing on Turnip).
+    let s0 = sqrt(max(nb0 * wb, vec3<f32>(0.0)));
+    let y0 = 0.25 * s0.r + 0.50 * s0.g + 0.25 * s0.b;
+    let d0 = (y0 - cy) * (y0 - cy);
+    let wy0 = 0.85 * exp(-d0 * inv_sy2);
+    let wc0 = 0.95 * exp(-d0 * inv_sc2);
+
+    let s1 = sqrt(max(nb1 * wb, vec3<f32>(0.0)));
+    let y1 = 0.25 * s1.r + 0.50 * s1.g + 0.25 * s1.b;
+    let d1 = (y1 - cy) * (y1 - cy);
+    let wy1 = 0.85 * exp(-d1 * inv_sy2);
+    let wc1 = 0.95 * exp(-d1 * inv_sc2);
+
+    let s2 = sqrt(max(nb2 * wb, vec3<f32>(0.0)));
+    let y2 = 0.25 * s2.r + 0.50 * s2.g + 0.25 * s2.b;
+    let d2 = (y2 - cy) * (y2 - cy);
+    let wy2 = 0.85 * exp(-d2 * inv_sy2);
+    let wc2 = 0.95 * exp(-d2 * inv_sc2);
+
+    let s3 = sqrt(max(nb3 * wb, vec3<f32>(0.0)));
+    let y3 = 0.25 * s3.r + 0.50 * s3.g + 0.25 * s3.b;
+    let d3 = (y3 - cy) * (y3 - cy);
+    let wy3 = 0.85 * exp(-d3 * inv_sy2);
+    let wc3 = 0.95 * exp(-d3 * inv_sc2);
+
+    let wy_tot = 1.0 + wy0 + wy1 + wy2 + wy3;
+    let wc_tot = 1.0 + wc0 + wc1 + wc2 + wc3;
+    let fy = (cy + y0 * wy0 + y1 * wy1 + y2 * wy2 + y3 * wy3) / wy_tot;
+    let fco = (cco
+        + 0.50 * (s0.r - s0.b) * wc0
+        + 0.50 * (s1.r - s1.b) * wc1
+        + 0.50 * (s2.r - s2.b) * wc2
+        + 0.50 * (s3.r - s3.b) * wc3) / wc_tot;
+    let fcg = (ccg
+        + (0.50 * s0.g - 0.25 * (s0.r + s0.b)) * wc0
+        + (0.50 * s1.g - 0.25 * (s1.r + s1.b)) * wc1
+        + (0.50 * s2.g - 0.25 * (s2.r + s2.b)) * wc2
+        + (0.50 * s3.g - 0.25 * (s3.r + s3.b)) * wc3) / wc_tot;
+    let fs = max(vec3<f32>(fy + fco - fcg, fy + fcg, fy - fco - fcg), vec3<f32>(0.0));
+    return (fs * fs) / max(wb, vec3<f32>(0.01));
+}
+
+// Evaluates ONE 2x2 output block from a bilinearly pre-filtered Bayer quad `q0` -> LSC ->
+// AWB -> fast rational Movie-HDR -> highlight rolloff -> CCM -> SRAM Tone LUT -> filter.
 fn eval_block_from_quad(
     q0: vec4<f32>,
+    raw_brightest: f32,
     sx: u32,
     sy: u32,
     in_bounds: bool,
@@ -324,12 +595,6 @@ fn eval_block_from_quad(
     let brightest = max(max(q0.x, q0.y), max(q0.z, q0.w));
     let white_lvl = max(params.ccm_row2.w, 950.0);
     let knee = white_lvl - CLIP_RAMP;
-
-    let g1 = max(q0.y - params.black_level, 0.0);
-    let g2 = max(q0.z - params.black_level, 0.0);
-    // Pure diagonal Green-pair spatial detail (zero chroma crosstalk -> zero Bayer zipper!).
-    let dg_raw = (g1 - g2) / max(g1 + g2 + 28.0, 28.0);
-    let dg_detail = clamp(sign(dg_raw) * max(abs(dg_raw) - 0.01, 0.0), -0.14, 0.14);
 
     var linear_rgb = max(
         vec3<f32>(q0.x, 0.5 * (q0.y + q0.z), q0.w) - vec3<f32>(params.black_level),
@@ -358,47 +623,7 @@ fn eval_block_from_quad(
         let nb1 = max(vec3<f32>(0.0), (vec3<f32>(q_r.x, 0.5 * (q_r.y + q_r.z), q_r.w) - vec3<f32>(params.black_level)) * params.inv_white_span * lsc);
         let nb2 = max(vec3<f32>(0.0), (vec3<f32>(q_t.x, 0.5 * (q_t.y + q_t.z), q_t.w) - vec3<f32>(params.black_level)) * params.inv_white_span * lsc);
         let nb3 = max(vec3<f32>(0.0), (vec3<f32>(q_b.x, 0.5 * (q_b.y + q_b.z), q_b.w) - vec3<f32>(params.black_level)) * params.inv_white_span * lsc);
-
-        let cs = sqrt(max(linear_rgb * params.wb_gains.rgb, vec3<f32>(0.0)));
-        let cy = 0.25 * cs.r + 0.50 * cs.g + 0.25 * cs.b;
-        let cco = 0.50 * (cs.r - cs.b);
-        let ccg = 0.50 * cs.g - 0.25 * (cs.r + cs.b);
-
-        let n_std = 0.014 * sqrt(min(eff_gain, 96.0));
-        let luma_nr = clamp(params.tuning_params.y, 0.0, 1.0);
-        let chroma_nr = clamp(params.tuning_params.z, 0.0, 1.0);
-        let sig_y = max(n_std * (0.65 + 1.15 * luma_nr), 0.010);
-        let sig_c = max(n_std * (2.20 + 3.20 * chroma_nr), 0.030);
-        let inv_sy2 = 0.5 / (sig_y * sig_y);
-        let inv_sc2 = 0.5 / (sig_c * sig_c);
-
-        var sy_acc = cy;
-        var wy_acc = 1.0;
-        var sco_acc = cco;
-        var scg_acc = ccg;
-        var wc_acc = 1.0;
-
-        let nbs = array<vec3<f32>, 4>(nb0, nb1, nb2, nb3);
-        for (var ni: u32 = 0u; ni < 4u; ni = ni + 1u) {
-            let ns = sqrt(max(nbs[ni] * params.wb_gains.rgb, vec3<f32>(0.0)));
-            let ny = 0.25 * ns.r + 0.50 * ns.g + 0.25 * ns.b;
-            let nco = 0.50 * (ns.r - ns.b);
-            let ncg = 0.50 * ns.g - 0.25 * (ns.r + ns.b);
-            let dy = ny - cy;
-            let dy2 = dy * dy;
-            let wy = 0.85 * exp(-dy2 * inv_sy2);
-            let wc = 0.95 * exp(-dy2 * inv_sc2);
-            sy_acc = sy_acc + ny * wy;
-            wy_acc = wy_acc + wy;
-            sco_acc = sco_acc + nco * wc;
-            scg_acc = scg_acc + ncg * wc;
-            wc_acc = wc_acc + wc;
-        }
-        let fy = sy_acc / wy_acc;
-        let fco = sco_acc / wc_acc;
-        let fcg = scg_acc / wc_acc;
-        let fs = max(vec3<f32>(fy + fco - fcg, fy + fcg, fy - fco - fcg), vec3<f32>(0.0));
-        clean_linear = (fs * fs) / max(params.wb_gains.rgb, vec3<f32>(0.01));
+        clean_linear = anscombe_5tap_denoise(linear_rgb, nb0, nb1, nb2, nb3, eff_gain);
     }
 
     var rgb = lift_rgb(clean_linear * params.wb_gains.rgb, digital);
@@ -422,13 +647,9 @@ fn eval_block_from_quad(
         rgb = rgb + (vec3<f32>(TONE_RANGE) - rgb) * white;
     }
 
-    // Fast rational BT.709 Movie-HDR shadow detail lift & highlight knee (zero SFU exp()).
     if (in_bounds) {
         let lin_y = max(dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-4);
-        let dark_anchor = smoothstep(0.012, 0.065, lin_y);
-        let movie_lift = 1.0 + 0.08 * dark_anchor / (1.0 + lin_y * (5.5 + 12.5 * lin_y));
-        let movie_knee = 1.0 / (1.0 + 0.12 * max(lin_y - 0.78, 0.0));
-        rgb = rgb * (movie_lift * movie_knee);
+        rgb = rgb * movie_hdr_factor(lin_y);
     }
 
     rgb = vec3<f32>(
@@ -454,7 +675,28 @@ fn eval_block_from_quad(
         }
     }
 
-    return BlockEval(out_rgb, linear_rgb, q0, brightest, dg_detail, sx, sy, in_bounds);
+    return BlockEval(out_rgb, linear_rgb, q0, raw_brightest, sx, sy, in_bounds);
+}
+
+fn eval_subpixel_y(
+    q: vec4<f32>,
+    in_b: bool,
+    mask: f32,
+    lsc: vec3<f32>,
+    ccm_y: vec3<f32>,
+    digital: f32,
+) -> f32 {
+    if (!in_b) {
+        return 0.0;
+    }
+    let lin = max(
+        vec3<f32>(q.x, 0.5 * (q.y + q.z), q.w) - vec3<f32>(params.black_level),
+        vec3<f32>(0.0)
+    ) * params.inv_white_span * lsc;
+    let p = lift_rgb(lin * params.wb_gains.rgb, digital);
+    let ly0 = max(dot(p, vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-4);
+    let ccm_luma = max(dot(p, ccm_y) * movie_hdr_factor(ly0), 0.0);
+    return tone_lookup_f(ccm_luma) * mask;
 }
 
 fn luma_to_y_u32(y_norm: f32) -> u32 {
@@ -504,66 +746,84 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let du_orig_r = (f32(x0) + 3.0) * inv_dw;
     let dv_orig = (f32(y0) + 1.0) * inv_dh;
 
+    var uv_base = vec2<f32>(0.0);
+    var duv_x = vec2<f32>(0.0);
+    var duv_y = vec2<f32>(0.0);
     var uv_l = vec2<f32>(0.0);
     var uv_r = vec2<f32>(0.0);
     var mask_l = 1.0;
     var mask_r = 1.0;
 
     if (params.undistort_mode == 0u) {
-        // Hoisted affine UV mapping: compute ONCE per 4x2 tile (zero redundant trig/divs!).
         let mirror_s = select(1.0, -1.0, params.mirror_x != 0u);
-        var du_l = 0.5 + (du_orig_l - 0.5) * crop_x;
-        let dv_c = 0.5 + (dv_orig - 0.5) * crop_y;
+        let du_p0 = (f32(x0) + 0.5) * inv_dw;
+        let dv_p0 = (f32(y0) + 0.5) * inv_dh;
+        var du0 = 0.5 + (du_p0 - 0.5) * crop_x;
+        let dv0 = 0.5 + (dv_p0 - 0.5) * crop_y;
         if (params.mirror_x != 0u) {
-            du_l = 1.0 - du_l;
+            du0 = 1.0 - du0;
         }
-        let ddu = 2.0 * inv_dw * crop_x * mirror_s;
+        let du_step = inv_dw * crop_x * mirror_s;
+        let dv_step = inv_dh * crop_y;
 
-        var su_l = du_l;
-        var sv_l = dv_c;
-        var dsu = ddu;
-        var dsv = 0.0;
+        var su0 = du0;
+        var sv0 = dv0;
+        var dsu_x = du_step;
+        var dsv_x = 0.0;
+        var dsu_y = 0.0;
+        var dsv_y = dv_step;
         if (params.rotation_cw == 90u) {
-            su_l = dv_c;
-            sv_l = 1.0 - du_l;
-            dsu = 0.0;
-            dsv = -ddu;
+            su0 = dv0;
+            sv0 = 1.0 - du0;
+            dsu_x = 0.0;
+            dsv_x = -du_step;
+            dsu_y = dv_step;
+            dsv_y = 0.0;
         } else if (params.rotation_cw == 180u) {
-            su_l = 1.0 - du_l;
-            sv_l = 1.0 - dv_c;
-            dsu = -ddu;
-            dsv = 0.0;
+            su0 = 1.0 - du0;
+            sv0 = 1.0 - dv0;
+            dsu_x = -du_step;
+            dsv_x = 0.0;
+            dsu_y = 0.0;
+            dsv_y = -dv_step;
         } else if (params.rotation_cw == 270u) {
-            su_l = 1.0 - dv_c;
-            sv_l = du_l;
-            dsu = 0.0;
-            dsv = ddu;
+            su0 = 1.0 - dv0;
+            sv0 = du0;
+            dsu_x = 0.0;
+            dsv_x = du_step;
+            dsu_y = -dv_step;
+            dsv_y = 0.0;
         }
 
         let roll = params.tuning_params.w;
-        var su_r_l = su_l;
-        var sv_r_l = sv_l;
-        var dsu_r = dsu;
-        var dsv_r = dsv;
+        var su_r = su0;
+        var sv_r = sv0;
+        var dsu_rx = dsu_x;
+        var dsv_rx = dsv_x;
+        var dsu_ry = dsu_y;
+        var dsv_ry = dsv_y;
         if (abs(roll) > 1e-4) {
             let aspect_s = f32(params.src_width) / max(f32(params.src_height), 1.0);
             let inv_aspect_s = 1.0 / aspect_s;
             let cr = cos(roll);
             let sr = sin(roll);
-            let dx_s = (su_l - 0.5) * aspect_s;
-            let dy_s = sv_l - 0.5;
-            su_r_l = (dx_s * cr - dy_s * sr) * inv_aspect_s + 0.5;
-            sv_r_l = dx_s * sr + dy_s * cr + 0.5;
-            let ddx_s = dsu * aspect_s;
-            let ddy_s = dsv;
-            dsu_r = (ddx_s * cr - ddy_s * sr) * inv_aspect_s;
-            dsv_r = ddx_s * sr + ddy_s * cr;
+            let dx_s = (su0 - 0.5) * aspect_s;
+            let dy_s = sv0 - 0.5;
+            su_r = (dx_s * cr - dy_s * sr) * inv_aspect_s + 0.5;
+            sv_r = dx_s * sr + dy_s * cr + 0.5;
+            dsu_rx = (dsu_x * aspect_s * cr - dsv_x * sr) * inv_aspect_s;
+            dsv_rx = dsu_x * aspect_s * sr + dsv_x * cr;
+            dsu_ry = (dsu_y * aspect_s * cr - dsv_y * sr) * inv_aspect_s;
+            dsv_ry = dsu_y * aspect_s * sr + dsv_y * cr;
         }
 
         let inv_zoom = 1.0 / max(params.digital_zoom, 1.0);
         let eis_off = vec2<f32>(params.ccm_row0.w, params.ccm_row1.w);
-        uv_l = vec2<f32>((su_r_l - 0.5) * inv_zoom + 0.5, (sv_r_l - 0.5) * inv_zoom + 0.5) + eis_off;
-        uv_r = uv_l + vec2<f32>(dsu_r * inv_zoom, dsv_r * inv_zoom);
+        uv_base = vec2<f32>((su_r - 0.5) * inv_zoom + 0.5, (sv_r - 0.5) * inv_zoom + 0.5) + eis_off;
+        duv_x = vec2<f32>(dsu_rx * inv_zoom, dsv_rx * inv_zoom);
+        duv_y = vec2<f32>(dsu_ry * inv_zoom, dsv_ry * inv_zoom);
+        uv_l = uv_base + 0.5 * duv_x + 0.5 * duv_y;
+        uv_r = uv_l + 2.0 * duv_x;
     } else {
         let ml = map_sensor_uv(f32(x0) + 1.0, f32(y0) + 1.0, crop_x, crop_y);
         let mr = map_sensor_uv(f32(x0) + 3.0, f32(y0) + 1.0, crop_x, crop_y);
@@ -588,11 +848,180 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let sx_r = u32(uvc_r.x * max_sx);
     let sy_r = u32(uvc_r.y * max_sy);
 
-    let q_l = sample_bayer_quad_dn(sx_l, sy_l);
-    let q_r = sample_bayer_quad_dn(sx_r, sy_r);
+    let sharp_v = clamp(params.wb_gains.w, 0.0, 0.8);
+    let iso_gain_nv = max(f32(params._pad0) * (1.0 / 256.0), 1.0);
+    let digital_nv = max(params.dist_k2_af_roi.w, 1.0);
+    let eff_gain_nv = iso_gain_nv * digital_nv;
+    let iso_detail_gate = 1.0 / (1.0 + 0.28 * max(eff_gain_nv - 2.0, 0.0));
 
-    let bl = eval_block_from_quad(q_l, sx_l, sy_l, in_l, mask_l, du_orig_l, dv_orig, tile_lsc);
-    let br = eval_block_from_quad(q_r, sx_r, sy_r, in_r, mask_r, du_orig_r, dv_orig, tile_lsc);
+    var bl: BlockEval;
+    var br: BlockEval;
+    var y00_f = 0.0;
+    var y10_f = 0.0;
+    var y01_f = 0.0;
+    var y11_f = 0.0;
+    var y20_f = 0.0;
+    var y30_f = 0.0;
+    var y21_f = 0.0;
+    var y31_f = 0.0;
+
+    if (params.dst_width >= 2560u) {
+        // 4K30/4K60 fast anti-aliased path (1 2x2-bilinear quad neighborhood per 2x2 block):
+        // reconstructs true 2D per-pixel Y from the exact 4-corner green surface (zero checkerboard!).
+        let bsl = sample_bayer_bilinear_block_dn(uvc_l);
+        let bsr = sample_bayer_bilinear_block_dn(uvc_r);
+        bl = eval_block_from_quad(bsl.quad, bsl.raw_brightest, sx_l, sy_l, in_l, mask_l, du_orig_l, dv_orig, tile_lsc);
+        br = eval_block_from_quad(bsr.quad, bsr.raw_brightest, sx_r, sy_r, in_r, mask_r, du_orig_r, dv_orig, tile_lsc);
+
+        let yl = dot(bl.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let yr = dot(br.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let dh_raw = yr - yl;
+        let dh_sharp = clamp(
+            sign(dh_raw) * max(abs(dh_raw) - 0.012, 0.0) * sharp_v * 0.35 * iso_detail_gate,
+            -0.10,
+            0.10
+        );
+        let yl_s = clamp(yl - dh_sharp, 0.0, 1.0);
+        let yr_s = clamp(yr + dh_sharp, 0.0, 1.0);
+        let mod_k = (0.75 + 0.35 * sharp_v) * iso_detail_gate;
+        let mirror_s = select(1.0, -1.0, params.mirror_x != 0u);
+
+        let ltx = bsl.t_frac.x;
+        let lty = bsl.t_frac.y;
+        let lxm = clamp(ltx - 0.25 * mirror_s, 0.0, 1.0);
+        let lxp = clamp(ltx + 0.25 * mirror_s, 0.0, 1.0);
+        let lym = clamp(lty - 0.25, 0.0, 1.0);
+        let lyp = clamp(lty + 0.25, 0.0, 1.0);
+        let lgc = mix(mix(bsl.g_corners.x, bsl.g_corners.y, ltx), mix(bsl.g_corners.z, bsl.g_corners.w, ltx), lty);
+        let lsc_g = max(sqrt(max(lgc, 0.001)), 0.05);
+        let l00 = mix(mix(bsl.g_corners.x, bsl.g_corners.y, lxm), mix(bsl.g_corners.z, bsl.g_corners.w, lxm), lym);
+        let l10 = mix(mix(bsl.g_corners.x, bsl.g_corners.y, lxp), mix(bsl.g_corners.z, bsl.g_corners.w, lxp), lym);
+        let l01 = mix(mix(bsl.g_corners.x, bsl.g_corners.y, lxm), mix(bsl.g_corners.z, bsl.g_corners.w, lxm), lyp);
+        let l11 = mix(mix(bsl.g_corners.x, bsl.g_corners.y, lxp), mix(bsl.g_corners.z, bsl.g_corners.w, lxp), lyp);
+        y00_f = yl_s + clamp((sqrt(max(l00, 0.0)) - sqrt(max(lgc, 0.0))) / lsc_g, -0.35, 0.35) * mod_k * yl_s;
+        y10_f = yl_s + clamp((sqrt(max(l10, 0.0)) - sqrt(max(lgc, 0.0))) / lsc_g, -0.35, 0.35) * mod_k * yl_s;
+        y01_f = yl_s + clamp((sqrt(max(l01, 0.0)) - sqrt(max(lgc, 0.0))) / lsc_g, -0.35, 0.35) * mod_k * yl_s;
+        y11_f = yl_s + clamp((sqrt(max(l11, 0.0)) - sqrt(max(lgc, 0.0))) / lsc_g, -0.35, 0.35) * mod_k * yl_s;
+
+        let rtx = bsr.t_frac.x;
+        let rty = bsr.t_frac.y;
+        let rxm = clamp(rtx - 0.25 * mirror_s, 0.0, 1.0);
+        let rxp = clamp(rtx + 0.25 * mirror_s, 0.0, 1.0);
+        let rym = clamp(rty - 0.25, 0.0, 1.0);
+        let ryp = clamp(rty + 0.25, 0.0, 1.0);
+        let rgc = mix(mix(bsr.g_corners.x, bsr.g_corners.y, rtx), mix(bsr.g_corners.z, bsr.g_corners.w, rtx), rty);
+        let rsc_g = max(sqrt(max(rgc, 0.001)), 0.05);
+        let r00 = mix(mix(bsr.g_corners.x, bsr.g_corners.y, rxm), mix(bsr.g_corners.z, bsr.g_corners.w, rxm), rym);
+        let r10 = mix(mix(bsr.g_corners.x, bsr.g_corners.y, rxp), mix(bsr.g_corners.z, bsr.g_corners.w, rxp), rym);
+        let r01 = mix(mix(bsr.g_corners.x, bsr.g_corners.y, rxm), mix(bsr.g_corners.z, bsr.g_corners.w, rxm), ryp);
+        let r11 = mix(mix(bsr.g_corners.x, bsr.g_corners.y, rxp), mix(bsr.g_corners.z, bsr.g_corners.w, rxp), ryp);
+        y20_f = yr_s + clamp((sqrt(max(r00, 0.0)) - sqrt(max(rgc, 0.0))) / rsc_g, -0.35, 0.35) * mod_k * yr_s;
+        y30_f = yr_s + clamp((sqrt(max(r10, 0.0)) - sqrt(max(rgc, 0.0))) / rsc_g, -0.35, 0.35) * mod_k * yr_s;
+        y21_f = yr_s + clamp((sqrt(max(r01, 0.0)) - sqrt(max(rgc, 0.0))) / rsc_g, -0.35, 0.35) * mod_k * yr_s;
+        y31_f = yr_s + clamp((sqrt(max(r11, 0.0)) - sqrt(max(rgc, 0.0))) / rsc_g, -0.35, 0.35) * mod_k * yr_s;
+    } else {
+        // <= 1080p / 21:9 true per-pixel 2x2 bilinear anti-aliased path:
+        // eliminates diagonal stair-stepping and moire shimmer completely at 60fps!
+        var uv00 = uv_base;
+        var uv10 = uv_base + duv_x;
+        var uv01 = uv_base + duv_y;
+        var uv11 = uv_base + duv_x + duv_y;
+        var uv20 = uv_base + 2.0 * duv_x;
+        var uv30 = uv_base + 3.0 * duv_x;
+        var uv21 = uv_base + 2.0 * duv_x + duv_y;
+        var uv31 = uv_base + 3.0 * duv_x + duv_y;
+        var m00 = 1.0;
+        var m10 = 1.0;
+        var m01 = 1.0;
+        var m11 = 1.0;
+        var m20 = 1.0;
+        var m30 = 1.0;
+        var m21 = 1.0;
+        var m31 = 1.0;
+        if (params.undistort_mode != 0u) {
+            let p00_m = map_sensor_uv(f32(x0) + 0.5, f32(y0) + 0.5, crop_x, crop_y);
+            let p10_m = map_sensor_uv(f32(x0) + 1.5, f32(y0) + 0.5, crop_x, crop_y);
+            let p01_m = map_sensor_uv(f32(x0) + 0.5, f32(y0) + 1.5, crop_x, crop_y);
+            let p11_m = map_sensor_uv(f32(x0) + 1.5, f32(y0) + 1.5, crop_x, crop_y);
+            let p20_m = map_sensor_uv(f32(x0) + 2.5, f32(y0) + 0.5, crop_x, crop_y);
+            let p30_m = map_sensor_uv(f32(x0) + 3.5, f32(y0) + 0.5, crop_x, crop_y);
+            let p21_m = map_sensor_uv(f32(x0) + 2.5, f32(y0) + 1.5, crop_x, crop_y);
+            let p31_m = map_sensor_uv(f32(x0) + 3.5, f32(y0) + 1.5, crop_x, crop_y);
+            uv00 = p00_m.xy; m00 = p00_m.z;
+            uv10 = p10_m.xy; m10 = p10_m.z;
+            uv01 = p01_m.xy; m01 = p01_m.z;
+            uv11 = p11_m.xy; m11 = p11_m.z;
+            uv20 = p20_m.xy; m20 = p20_m.z;
+            uv30 = p30_m.xy; m30 = p30_m.z;
+            uv21 = p21_m.xy; m21 = p21_m.z;
+            uv31 = p31_m.xy; m31 = p31_m.z;
+        }
+
+        let i00 = uv00.x >= 0.0 && uv00.x <= 1.0 && uv00.y >= 0.0 && uv00.y <= 1.0;
+        let i10 = uv10.x >= 0.0 && uv10.x <= 1.0 && uv10.y >= 0.0 && uv10.y <= 1.0;
+        let i01 = uv01.x >= 0.0 && uv01.x <= 1.0 && uv01.y >= 0.0 && uv01.y <= 1.0;
+        let i11 = uv11.x >= 0.0 && uv11.x <= 1.0 && uv11.y >= 0.0 && uv11.y <= 1.0;
+        let i20 = uv20.x >= 0.0 && uv20.x <= 1.0 && uv20.y >= 0.0 && uv20.y <= 1.0;
+        let i30 = uv30.x >= 0.0 && uv30.x <= 1.0 && uv30.y >= 0.0 && uv30.y <= 1.0;
+        let i21 = uv21.x >= 0.0 && uv21.x <= 1.0 && uv21.y >= 0.0 && uv21.y <= 1.0;
+        let i31 = uv31.x >= 0.0 && uv31.x <= 1.0 && uv31.y >= 0.0 && uv31.y <= 1.0;
+
+        let s00 = sample_bayer_bilinear_dn(clamp(uv00, vec2<f32>(0.0), vec2<f32>(1.0)));
+        let s10 = sample_bayer_bilinear_dn(clamp(uv10, vec2<f32>(0.0), vec2<f32>(1.0)));
+        let s01 = sample_bayer_bilinear_dn(clamp(uv01, vec2<f32>(0.0), vec2<f32>(1.0)));
+        let s11 = sample_bayer_bilinear_dn(clamp(uv11, vec2<f32>(0.0), vec2<f32>(1.0)));
+        let s20 = sample_bayer_bilinear_dn(clamp(uv20, vec2<f32>(0.0), vec2<f32>(1.0)));
+        let s30 = sample_bayer_bilinear_dn(clamp(uv30, vec2<f32>(0.0), vec2<f32>(1.0)));
+        let s21 = sample_bayer_bilinear_dn(clamp(uv21, vec2<f32>(0.0), vec2<f32>(1.0)));
+        let s31 = sample_bayer_bilinear_dn(clamp(uv31, vec2<f32>(0.0), vec2<f32>(1.0)));
+
+        let q_l_avg = 0.25 * (s00.quad + s10.quad + s01.quad + s11.quad);
+        let q_r_avg = 0.25 * (s20.quad + s30.quad + s21.quad + s31.quad);
+        bl = eval_block_from_quad(q_l_avg, s00.raw_brightest, sx_l, sy_l, in_l, mask_l, du_orig_l, dv_orig, tile_lsc);
+        br = eval_block_from_quad(q_r_avg, s20.raw_brightest, sx_r, sy_r, in_r, mask_r, du_orig_r, dv_orig, tile_lsc);
+
+        let lw = vec3<f32>(0.2126, 0.7152, 0.0722);
+        let ccm_y = vec3<f32>(
+            lw.x * params.ccm_row0.x + lw.y * params.ccm_row1.x + lw.z * params.ccm_row2.x,
+            lw.x * params.ccm_row0.y + lw.y * params.ccm_row1.y + lw.z * params.ccm_row2.y,
+            lw.x * params.ccm_row0.z + lw.y * params.ccm_row1.z + lw.z * params.ccm_row2.z
+        );
+        let raw00 = eval_subpixel_y(s00.quad, i00, m00, tile_lsc, ccm_y, digital_nv);
+        let raw10 = eval_subpixel_y(s10.quad, i10, m10, tile_lsc, ccm_y, digital_nv);
+        let raw01 = eval_subpixel_y(s01.quad, i01, m01, tile_lsc, ccm_y, digital_nv);
+        let raw11 = eval_subpixel_y(s11.quad, i11, m11, tile_lsc, ccm_y, digital_nv);
+        let raw20 = eval_subpixel_y(s20.quad, i20, m20, tile_lsc, ccm_y, digital_nv);
+        let raw30 = eval_subpixel_y(s30.quad, i30, m30, tile_lsc, ccm_y, digital_nv);
+        let raw21 = eval_subpixel_y(s21.quad, i21, m21, tile_lsc, ccm_y, digital_nv);
+        let raw31 = eval_subpixel_y(s31.quad, i31, m31, tile_lsc, ccm_y, digital_nv);
+
+        // Anchor each 2x2 block's mean Y to bl.rgb / br.rgb so color filters & highlight rolloff match 1:1.
+        let yl_blk = dot(bl.rgb, lw);
+        let yr_blk = dot(br.rgb, lw);
+        let avg_l = 0.25 * (raw00 + raw10 + raw01 + raw11);
+        let avg_r = 0.25 * (raw20 + raw30 + raw21 + raw31);
+        let scale_l = select(1.0, clamp(yl_blk / max(avg_l, 0.015), 0.35, 1.85), params.color_filter != 0u);
+        let scale_r = select(1.0, clamp(yr_blk / max(avg_r, 0.015), 0.35, 1.85), params.color_filter != 0u);
+        let sharp_k = sharp_v * 0.38 * iso_detail_gate;
+
+        let dl00 = (raw00 - avg_l);
+        let dl10 = (raw10 - avg_l);
+        let dl01 = (raw01 - avg_l);
+        let dl11 = (raw11 - avg_l);
+        y00_f = raw00 * scale_l + clamp(sign(dl00) * max(abs(dl00) - 0.010, 0.0) * sharp_k, -0.09, 0.09);
+        y10_f = raw10 * scale_l + clamp(sign(dl10) * max(abs(dl10) - 0.010, 0.0) * sharp_k, -0.09, 0.09);
+        y01_f = raw01 * scale_l + clamp(sign(dl01) * max(abs(dl01) - 0.010, 0.0) * sharp_k, -0.09, 0.09);
+        y11_f = raw11 * scale_l + clamp(sign(dl11) * max(abs(dl11) - 0.010, 0.0) * sharp_k, -0.09, 0.09);
+
+        let dr20 = (raw20 - avg_r);
+        let dr30 = (raw30 - avg_r);
+        let dr21 = (raw21 - avg_r);
+        let dr31 = (raw31 - avg_r);
+        y20_f = raw20 * scale_r + clamp(sign(dr20) * max(abs(dr20) - 0.010, 0.0) * sharp_k, -0.09, 0.09);
+        y30_f = raw30 * scale_r + clamp(sign(dr30) * max(abs(dr30) - 0.010, 0.0) * sharp_k, -0.09, 0.09);
+        y21_f = raw21 * scale_r + clamp(sign(dr21) * max(abs(dr21) - 0.010, 0.0) * sharp_k, -0.09, 0.09);
+        y31_f = raw31 * scale_r + clamp(sign(dr31) * max(abs(dr31) - 0.010, 0.0) * sharp_k, -0.09, 0.09);
+    }
 
     // Optional lightweight 3A/AWB/CAF stats during single-ISP dual-tap recording
     // (16x16 pixel stride at <=1080p, 64x32 pixel stride at 4K -> ~4,080 samples, zero contention).
@@ -603,15 +1032,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         && (gid.y & y_mask) == 0u
         && bl.in_bounds) {
         let raw_bright_norm = clamp(
-            (bl.brightest - params.black_level) * params.inv_white_span,
+            (bl.raw_brightest - params.black_level) * params.inv_white_span,
             0.0,
             1.0
         );
         let hbin = min(u32(raw_bright_norm * 255.0), 255u);
         atomicAdd(&stats.histogram[hbin], 1u);
 
-        let digital = max(params.dist_k2_af_roi.w, 1.0);
-        let post_rgb = lift_rgb(bl.linear_rgb * params.wb_gains.rgb, digital);
+        let post_rgb = lift_rgb(bl.linear_rgb * params.wb_gains.rgb, digital_nv);
         let post_luma = clamp(dot(post_rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, TONE_RANGE);
         atomicAdd(&stats.sum_luma_post, u32(post_luma * 1024.0));
         atomicAdd(&stats.sum_r, u32(clamp(bl.linear_rgb.r, 0.0, 1.0) * 1024.0));
@@ -620,7 +1048,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         atomicAdd(&stats.sample_count, 1u);
 
         let white_lvl = max(params.ccm_row2.w, 950.0);
-        if (bl.brightest >= white_lvl - 20.0) {
+        if (bl.raw_brightest >= white_lvl - 20.0) {
             atomicAdd(&stats.clipped_count, 1u);
         } else {
             let zx = min(x0 * ZONES_X / max(params.dst_width, 1u), ZONES_X - 1u);
@@ -660,39 +1088,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    // Reconstruct crisp per-pixel 4K/1080p Y detail with temporal-friendly `sharpen_video`
-    // and zero Bayer zipper: horizontal edge ramp + diagonal Green-pair micro-detail.
-    let yl = dot(bl.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-    let yr = dot(br.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-    let sharp_v = clamp(params.wb_gains.w, 0.0, 0.8);
-    let iso_gain_nv = max(f32(params._pad0) * (1.0 / 256.0), 1.0);
-    let eff_gain_nv = iso_gain_nv * max(params.dist_k2_af_roi.w, 1.0);
-    let iso_detail_gate = 1.0 / (1.0 + 0.28 * max(eff_gain_nv - 2.0, 0.0));
-    let dh_raw = yr - yl;
-    let dh_sharp = clamp(
-        sign(dh_raw) * max(abs(dh_raw) - 0.012, 0.0) * sharp_v * 0.45 * iso_detail_gate,
-        -0.12,
-        0.12
-    );
-    let yl_s = clamp(yl - dh_sharp, 0.0, 1.0);
-    let yr_s = clamp(yr + dh_sharp, 0.0, 1.0);
-    let dl = bl.dg_detail * (0.45 + 0.55 * sharp_v) * iso_detail_gate * yl_s;
-    let dr = br.dg_detail * (0.45 + 0.55 * sharp_v) * iso_detail_gate * yr_s;
-
-    // Align diagonal Green-pair sign with sensor Bayer layout (RGGB/BGGR vs GRBG/GBRG).
-    let diag_sign = select(-1.0, 1.0, params.bayer_order == 0u || params.bayer_order == 3u);
-    let s_l = dl * diag_sign;
-    let s_r = dr * diag_sign;
-
-    let y00 = luma_to_y_u32(yl_s - 0.15 * dh_raw - s_l);
-    let y10 = luma_to_y_u32(yl_s + 0.15 * dh_raw + s_l);
-    let y20 = luma_to_y_u32(yr_s - 0.15 * dh_raw - s_r);
-    let y30 = luma_to_y_u32(yr_s + 0.15 * dh_raw + s_r);
-
-    let y01 = luma_to_y_u32(yl_s - 0.15 * dh_raw + s_l);
-    let y11 = luma_to_y_u32(yl_s + 0.15 * dh_raw - s_l);
-    let y21 = luma_to_y_u32(yr_s - 0.15 * dh_raw + s_r);
-    let y31 = luma_to_y_u32(yr_s + 0.15 * dh_raw - s_r);
+    let y00 = luma_to_y_u32(y00_f);
+    let y10 = luma_to_y_u32(y10_f);
+    let y20 = luma_to_y_u32(y20_f);
+    let y30 = luma_to_y_u32(y30_f);
+    let y01 = luma_to_y_u32(y01_f);
+    let y11 = luma_to_y_u32(y11_f);
+    let y21 = luma_to_y_u32(y21_f);
+    let y31 = luma_to_y_u32(y31_f);
 
     let row0_word = y00 | (y10 << 8u) | (y20 << 16u) | (y30 << 24u);
     let row1_word = y01 | (y11 << 8u) | (y21 << 16u) | (y31 << 24u);
@@ -708,8 +1111,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     out_nv12[(y0 + 1u) * stride_words + gid.x] = row1_word;
 
     // Edge-preserving horizontal chroma blend in low light prevents HEVC color shimmer.
+    let dh_blk = dot(br.rgb - bl.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
     let chroma_nr = clamp(params.tuning_params.z, 0.0, 1.0);
-    let flat_w = select(0.0, 0.25 * chroma_nr, abs(dh_raw) < 0.06);
+    let flat_w = select(0.0, 0.25 * chroma_nr, abs(dh_blk) < 0.06);
     let rgb_l_uv = mix(bl.rgb, br.rgb, flat_w);
     let rgb_r_uv = mix(br.rgb, bl.rgb, flat_w);
 

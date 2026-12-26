@@ -436,7 +436,13 @@ impl ActiveRecorder {
     }
 }
 
-fn preview_dims_for_mode(aspect: AspectRatio, is_vulkan: bool) -> (u32, u32) {
+fn preview_dims_for_mode(
+    mode: CameraMode,
+    aspect: AspectRatio,
+    is_vulkan: bool,
+    is_video: bool,
+    video_profile: VideoProfile,
+) -> (u32, u32) {
     if !is_vulkan {
         return match aspect {
             AspectRatio::Ratio4x3 => (720, 960),
@@ -446,12 +452,36 @@ fn preview_dims_for_mode(aspect: AspectRatio, is_vulkan: bool) -> (u32, u32) {
             AspectRatio::Full => (432, 960),
         };
     }
+    if is_video {
+        return match aspect {
+            AspectRatio::Ratio16x9 => {
+                if mode == CameraMode::Microscope || video_profile.height <= 720 {
+                    (720, 1280)
+                } else if mode == CameraMode::Video
+                    && video_profile.height >= 2160
+                    && video_profile.fps <= 30
+                {
+                    // 4K30 has a 33.3ms frame budget -> 1:1 1440p OLED viewfinder.
+                    (1440, 2560)
+                } else {
+                    // 1080p30/60, Timelapse & 4K60 lock 60fps cleanly at 1080x1920.
+                    (1080, 1920)
+                }
+            }
+            AspectRatio::Ratio21x9 => (1080, 2520),
+            AspectRatio::Ratio4x3 => (1080, 1440),
+            AspectRatio::Ratio1x1 => (1080, 1080),
+            AspectRatio::Full => (1080, 2412),
+        };
+    }
+    // Photo modes (30fps sensor -> 33.3ms Adreno 730 budget): near-1:1 OLED density
+    // on Realme GT2 Pro (1440x3216 LTPO OLED), all <= 14.95 MiB RGBA8.
     match aspect {
-        AspectRatio::Ratio4x3 => (1080, 1440),
-        AspectRatio::Ratio1x1 => (1200, 1200),
-        AspectRatio::Ratio16x9 => (1080, 1920),
-        AspectRatio::Ratio21x9 => (1080, 2520),
-        AspectRatio::Full => (1080, 2412),
+        AspectRatio::Ratio4x3 => (1440, 1920),
+        AspectRatio::Ratio1x1 => (1440, 1440),
+        AspectRatio::Ratio16x9 => (1440, 2560),
+        AspectRatio::Ratio21x9 => (1296, 3024),
+        AspectRatio::Full => (1320, 2948),
     }
 }
 
@@ -867,7 +897,7 @@ impl CameraRuntime {
                 mode,
                 CameraMode::Photo | CameraMode::Street | CameraMode::Portrait
             )
-            && (self.last_clipped_fraction > 0.005 || self.last_p96_luma > 0.72);
+            && (self.last_clipped_fraction > 0.002 || self.last_p96_luma > 0.65);
 
         let mut frames = Vec::new();
         let mut ref_index = 0usize;
@@ -1358,15 +1388,13 @@ pub fn spawn_vk_camera_worker(
                     .map_or(90, |c| c.upright_rotation_cw());
                 let aspect = rt.state.effective_aspect();
                 let is_video_pipe = rt.state.is_video_shutter();
-                let (pw, ph) = if is_video_pipe
-                    && rt.state.video_profile.height <= 720
-                    && aspect == AspectRatio::Ratio16x9
-                    && is_vulkan_isp
-                {
-                    (720, 1280)
-                } else {
-                    preview_dims_for_mode(aspect, is_vulkan_isp)
-                };
+                let (pw, ph) = preview_dims_for_mode(
+                    rt.state.mode,
+                    aspect,
+                    is_vulkan_isp,
+                    is_video_pipe,
+                    rt.state.video_profile,
+                );
 
                 // Feed 200Hz SLPI BMI260 gyro directly into Video EIS when RearMain is active,
                 // falling back to IIO gyro on other lenses.
