@@ -550,7 +550,7 @@ pub(crate) fn build_uniforms(
         undistort_mode,
         flags,
         color_filter: cfg.color_filter.shader_index(),
-        _pad0: 0,
+        _pad0: (raw.analogue_gain.clamp(1.0, 256.0) * 256.0).round() as u32,
         black_level: raw.black_level as f32,
         inv_white_span: inv_span,
         digital_zoom: cfg.digital_zoom.max(1.0),

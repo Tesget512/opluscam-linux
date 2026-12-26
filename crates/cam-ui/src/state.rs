@@ -79,7 +79,7 @@ impl CameraUiState {
         let micro_ratio = profile
             .flash
             .as_ref()
-            .map_or(0.15, |f| f.microscope_torch_ratio);
+            .map_or(0.55, |f| f.microscope_torch_ratio);
 
         Self {
             mode: CameraMode::Photo,
@@ -184,7 +184,7 @@ impl CameraUiState {
                     self.focal = FocalPreset::Microscope20x;
                     self.continuous_zoom = 1.0;
                     if self.microscope_torch_ratio <= 0.01 {
-                        self.microscope_torch_ratio = 0.15;
+                        self.microscope_torch_ratio = 0.55;
                     }
                     self.flash = FlashMode::Torch;
                 }

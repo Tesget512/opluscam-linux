@@ -340,7 +340,68 @@ fn eval_block_from_quad(
     }
 
     let digital = max(params.dist_k2_af_roi.w, 1.0);
-    var rgb = lift_rgb(linear_rgb * params.wb_gains.rgb, digital);
+    let iso_gain = max(f32(params._pad0) * (1.0 / 256.0), 1.0);
+    let eff_gain = iso_gain * digital;
+
+    // Real-time 5-tap edge-preserving Anscombe YCoCg bilateral denoise for clean HEVC video.
+    var clean_linear = linear_rgb;
+    if (eff_gain > 2.2 && in_bounds) {
+        let sx_m = select(0u, sx - 2u, sx >= 2u);
+        let sx_p = min(sx + 2u, params.src_width - 1u);
+        let sy_m = select(0u, sy - 2u, sy >= 2u);
+        let sy_p = min(sy + 2u, params.src_height - 1u);
+        let q_l = sample_bayer_quad_dn(sx_m, sy);
+        let q_r = sample_bayer_quad_dn(sx_p, sy);
+        let q_t = sample_bayer_quad_dn(sx, sy_m);
+        let q_b = sample_bayer_quad_dn(sx, sy_p);
+        let nb0 = max(vec3<f32>(0.0), (vec3<f32>(q_l.x, 0.5 * (q_l.y + q_l.z), q_l.w) - vec3<f32>(params.black_level)) * params.inv_white_span * lsc);
+        let nb1 = max(vec3<f32>(0.0), (vec3<f32>(q_r.x, 0.5 * (q_r.y + q_r.z), q_r.w) - vec3<f32>(params.black_level)) * params.inv_white_span * lsc);
+        let nb2 = max(vec3<f32>(0.0), (vec3<f32>(q_t.x, 0.5 * (q_t.y + q_t.z), q_t.w) - vec3<f32>(params.black_level)) * params.inv_white_span * lsc);
+        let nb3 = max(vec3<f32>(0.0), (vec3<f32>(q_b.x, 0.5 * (q_b.y + q_b.z), q_b.w) - vec3<f32>(params.black_level)) * params.inv_white_span * lsc);
+
+        let cs = sqrt(max(linear_rgb * params.wb_gains.rgb, vec3<f32>(0.0)));
+        let cy = 0.25 * cs.r + 0.50 * cs.g + 0.25 * cs.b;
+        let cco = 0.50 * (cs.r - cs.b);
+        let ccg = 0.50 * cs.g - 0.25 * (cs.r + cs.b);
+
+        let n_std = 0.014 * sqrt(min(eff_gain, 96.0));
+        let luma_nr = clamp(params.tuning_params.y, 0.0, 1.0);
+        let chroma_nr = clamp(params.tuning_params.z, 0.0, 1.0);
+        let sig_y = max(n_std * (0.65 + 1.15 * luma_nr), 0.010);
+        let sig_c = max(n_std * (2.20 + 3.20 * chroma_nr), 0.030);
+        let inv_sy2 = 0.5 / (sig_y * sig_y);
+        let inv_sc2 = 0.5 / (sig_c * sig_c);
+
+        var sy_acc = cy;
+        var wy_acc = 1.0;
+        var sco_acc = cco;
+        var scg_acc = ccg;
+        var wc_acc = 1.0;
+
+        let nbs = array<vec3<f32>, 4>(nb0, nb1, nb2, nb3);
+        for (var ni: u32 = 0u; ni < 4u; ni = ni + 1u) {
+            let ns = sqrt(max(nbs[ni] * params.wb_gains.rgb, vec3<f32>(0.0)));
+            let ny = 0.25 * ns.r + 0.50 * ns.g + 0.25 * ns.b;
+            let nco = 0.50 * (ns.r - ns.b);
+            let ncg = 0.50 * ns.g - 0.25 * (ns.r + ns.b);
+            let dy = ny - cy;
+            let dy2 = dy * dy;
+            let wy = 0.85 * exp(-dy2 * inv_sy2);
+            let wc = 0.95 * exp(-dy2 * inv_sc2);
+            sy_acc = sy_acc + ny * wy;
+            wy_acc = wy_acc + wy;
+            sco_acc = sco_acc + nco * wc;
+            scg_acc = scg_acc + ncg * wc;
+            wc_acc = wc_acc + wc;
+        }
+        let fy = sy_acc / wy_acc;
+        let fco = sco_acc / wc_acc;
+        let fcg = scg_acc / wc_acc;
+        let fs = max(vec3<f32>(fy + fco - fcg, fy + fcg, fy - fco - fcg), vec3<f32>(0.0));
+        clean_linear = (fs * fs) / max(params.wb_gains.rgb, vec3<f32>(0.01));
+    }
+
+    var rgb = lift_rgb(clean_linear * params.wb_gains.rgb, digital);
 
     if (brightest > knee && in_bounds) {
         let clipping = clamp((brightest - knee) / CLIP_RAMP, 0.0, 1.0);
@@ -385,9 +446,10 @@ fn eval_block_from_quad(
     let chroma_nr = clamp(params.tuning_params.z, 0.0, 1.0);
     if (in_bounds) {
         let out_luma = dot(out_rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-        if (out_luma < 0.26) {
-            let floor_sat = 1.0 - 0.48 * chroma_nr * clamp((digital - 1.0) * 0.5 + 0.35, 0.25, 1.0);
-            let damp = mix(floor_sat, 1.0, out_luma / 0.26);
+        if (eff_gain > 2.4 && out_luma < 0.28) {
+            let gain_t = clamp((log2(eff_gain) - 1.2) / 4.2, 0.0, 1.0);
+            let floor_sat = 1.0 - 0.62 * chroma_nr * gain_t;
+            let damp = mix(floor_sat, 1.0, out_luma / 0.28);
             out_rgb = mix(vec3<f32>(out_luma), out_rgb, damp);
         }
     }
@@ -603,16 +665,19 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let yl = dot(bl.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
     let yr = dot(br.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
     let sharp_v = clamp(params.wb_gains.w, 0.0, 0.8);
+    let iso_gain_nv = max(f32(params._pad0) * (1.0 / 256.0), 1.0);
+    let eff_gain_nv = iso_gain_nv * max(params.dist_k2_af_roi.w, 1.0);
+    let iso_detail_gate = 1.0 / (1.0 + 0.28 * max(eff_gain_nv - 2.0, 0.0));
     let dh_raw = yr - yl;
     let dh_sharp = clamp(
-        sign(dh_raw) * max(abs(dh_raw) - 0.012, 0.0) * sharp_v * 0.45,
+        sign(dh_raw) * max(abs(dh_raw) - 0.012, 0.0) * sharp_v * 0.45 * iso_detail_gate,
         -0.12,
         0.12
     );
     let yl_s = clamp(yl - dh_sharp, 0.0, 1.0);
     let yr_s = clamp(yr + dh_sharp, 0.0, 1.0);
-    let dl = bl.dg_detail * (0.45 + 0.55 * sharp_v) * yl_s;
-    let dr = br.dg_detail * (0.45 + 0.55 * sharp_v) * yr_s;
+    let dl = bl.dg_detail * (0.45 + 0.55 * sharp_v) * iso_detail_gate * yl_s;
+    let dr = br.dg_detail * (0.45 + 0.55 * sharp_v) * iso_detail_gate * yr_s;
 
     // Align diagonal Green-pair sign with sensor Bayer layout (RGGB/BGGR vs GRBG/GBRG).
     let diag_sign = select(-1.0, 1.0, params.bayer_order == 0u || params.bayer_order == 3u);

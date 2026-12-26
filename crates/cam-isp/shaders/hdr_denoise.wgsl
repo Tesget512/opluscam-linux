@@ -76,33 +76,33 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let c_yc = rgb_to_sqrt_ycocg(center4.rgb);
 
     // Physical Anscombe-domain noise std calibrated to IMX766 quad-binned readout & burst depth.
-    // Keep luma sigma razor-tight (preventing watercolor smear) while chroma sigma cleans blotches.
-    let eff_capped = min(eff_gain, 96.0);
-    let noise_std = 0.0085 * sqrt(eff_capped / sqrt(conf));
-    let ghost_boost = select(1.0, 1.35, conf < 1.8);
+    // Smooths ISO 800-6400 luminance grain & color blotches cleanly while keeping edges crisp.
+    let eff_capped = min(eff_gain, 128.0);
+    let noise_std = 0.0155 * sqrt(eff_capped / sqrt(conf));
+    let ghost_boost = select(1.0, 1.45, conf < 2.0);
 
-    // Stronger dark boost on chroma (wipes purple/green shadow blotches), gentle on luma.
-    let dark_t = 1.0 - smoothstep(0.06, 0.30, c_yc.x);
-    let dark_boost_y = 1.0 + 0.35 * dark_t;
-    let dark_boost_c = 1.0 + 0.90 * dark_t;
+    // Stronger dark boost wipes purple/green shadow blotches and noisy flat walls.
+    let dark_t = 1.0 - smoothstep(0.06, 0.34, c_yc.x);
+    let dark_boost_y = 1.0 + 0.55 * dark_t;
+    let dark_boost_c = 1.0 + 1.15 * dark_t;
 
     let luma_nr = clamp(params.luma_nr, 0.0, 1.0);
     let chroma_nr = clamp(params.chroma_nr, 0.0, 1.0);
 
     let sig_y = max(
-        noise_std * (0.20 + 0.52 * luma_nr) * params.luma_pass_scale * ghost_boost * dark_boost_y,
-        0.004
+        noise_std * (0.55 + 1.10 * luma_nr) * params.luma_pass_scale * ghost_boost * dark_boost_y,
+        0.006
     );
     let inv_sig_y2 = 0.5 / (sig_y * sig_y);
 
     // Wider edge-stopping chroma sigma wipes out coarse high-ISO color blotches without bleeding across edges.
-    let sig_c = max(noise_std * (1.45 + 2.85 * chroma_nr) * params.chroma_pass_scale * dark_boost_c, 0.018);
+    let sig_c = max(noise_std * (2.10 + 3.60 * chroma_nr) * params.chroma_pass_scale * dark_boost_c, 0.024);
     let inv_sig_c2 = 0.5 / (sig_c * sig_c);
     // Chroma similarity term stops color bleeding across hue boundaries of similar luminance.
-    let sig_cc = max(sig_c * 1.35, 0.032);
+    let sig_cc = max(sig_c * 1.45, 0.042);
     let inv_sig_cc2 = 0.5 / (sig_cc * sig_cc);
 
-    let do_luma = luma_nr > 0.03 && params.luma_pass_scale > 0.01 && (eff_gain > 2.2 || conf < 2.0);
+    let do_luma = luma_nr > 0.03 && params.luma_pass_scale > 0.01 && (eff_gain > 1.8 || conf < 2.5);
     let step_i = i32(max(params.step_px, 1u));
 
     var sum_y = c_yc.x;

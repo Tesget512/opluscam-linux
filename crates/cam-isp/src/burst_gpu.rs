@@ -737,8 +737,8 @@ impl GpuBurstHdrEngine {
             let iso_gain = ref_frame.analogue_gain.max(1.0);
 
             // Physical IMX766/S5KJN1 shot + read noise model scaled by sensor gain.
-            let read_sigma = (0.0045 * iso_gain).clamp(0.004, 0.085);
-            let shot_k = (0.0018 * iso_gain).clamp(0.0015, 0.060);
+            let read_sigma = (0.0065 * iso_gain).clamp(0.005, 0.11);
+            let shot_k = (0.0024 * iso_gain).clamp(0.002, 0.080);
 
             // --- Submission 1: Build reference pyramid (L0..L3) + initialize accum from ref ---
             let pyr_ref_u = [
@@ -855,7 +855,7 @@ impl GpuBurstHdrEngine {
                 exp_ratio: 1.0,
                 read_sigma,
                 shot_k,
-                robust_scale: 2.35,
+                robust_scale: 3.10,
                 _pad0: 0.0,
             };
             self.write_uniform_slot(4, &ref_merge_u);
@@ -1120,7 +1120,7 @@ impl GpuBurstHdrEngine {
                     exp_ratio,
                     read_sigma,
                     shot_k,
-                    robust_scale: 2.35,
+                    robust_scale: 3.10,
                     _pad0: 0.0,
                 };
                 self.write_uniform_slot(8, &alt_merge_u);
@@ -1248,25 +1248,26 @@ impl GpuBurstHdrEngine {
             // 3-pass À-Trous edge-preserving Anscombe YCoCg wavelet denoise (step = 1, 2, 4).
             // Pass 3 (step = 4) is chroma-only (`luma_ps = 0.0`) so wide blotches disappear
             // without smearing fine optical luma detail into a watercolor look.
+            let pass3_luma = if eff_gain >= 6.0 { 0.28f32 } else { 0.00f32 };
             let dn_passes = [
                 (
                     1u32,
-                    0.85f32,
-                    1.00f32,
+                    0.95f32,
+                    1.15f32,
                     hdr_rgb_buf.buffer,
                     hdr_tmp_buf.buffer,
                 ),
                 (
                     2u32,
-                    0.32f32,
-                    1.20f32,
+                    0.60f32,
+                    1.45f32,
                     hdr_tmp_buf.buffer,
                     hdr_rgb_buf.buffer,
                 ),
                 (
                     4u32,
-                    0.00f32,
-                    1.40f32,
+                    pass3_luma,
+                    1.85f32,
                     hdr_rgb_buf.buffer,
                     hdr_tmp_buf.buffer,
                 ),

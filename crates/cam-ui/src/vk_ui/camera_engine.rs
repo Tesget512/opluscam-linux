@@ -699,8 +699,9 @@ impl CameraRuntime {
             self.ae.analogue_gain.clamp(1.0, max_g)
         };
         let focus = self.effective_focus_pos();
-        let micro_torch =
-            self.state.mode == CameraMode::Microscope && self.state.microscope_torch_ratio > 0.01;
+        let micro_torch = self.state.mode == CameraMode::Microscope
+            && self.state.flash != FlashMode::Off
+            && self.state.microscope_torch_ratio > 0.01;
         let flash_mode = if micro_torch {
             FlashMode::Torch
         } else {
@@ -1227,6 +1228,7 @@ pub fn spawn_vk_camera_worker(
                                 && (next_role != rt.active_role || new_intent != rt.active_intent);
                             let entered_macro = new_st.mode == CameraMode::Macro
                                 && rt.state.mode != CameraMode::Macro;
+                            let ev_delta = new_st.pro.ev_bias - rt.state.pro.ev_bias;
                             let mode_changed = new_st.is_video_shutter()
                                 != rt.state.is_video_shutter()
                                 || new_st.video_profile.fps != rt.state.video_profile.fps
@@ -1255,6 +1257,12 @@ pub fn spawn_vk_camera_worker(
                                     if let Some(af) = &mut rt.af {
                                         af.set_video_mode(rt.state.is_video_shutter());
                                     }
+                                } else if ev_delta.abs() > 0.005
+                                    && rt.state.pro.iso.is_none()
+                                    && rt.state.pro.exposure_us.is_none()
+                                {
+                                    // Instant optical + digital exposure response on EV drag/dial.
+                                    rt.ae.apply_ev_delta(ev_delta);
                                 }
                                 if entered_macro {
                                     if let Some(af) = &mut rt.af {
@@ -1266,14 +1274,15 @@ pub fn spawn_vk_camera_worker(
                         }
                         WorkerCommand::TapFocus { x, y } => {
                             rt.state.set_tap_focus(x, y);
+                            rt.ae.trigger_fast_converge();
                             if let Some(af) = &mut rt.af {
                                 rt.focus_pos = Some(if rt.state.mode == CameraMode::Macro {
                                     af.trigger_macro()
                                 } else {
                                     af.trigger()
                                 });
-                                rt.apply_controls();
                             }
+                            rt.apply_controls();
                         }
                         WorkerCommand::CaptureStill => {
                             rt.capture_still(&event_tx);
@@ -1394,8 +1403,10 @@ pub fn spawn_vk_camera_worker(
                 }
 
                 let mut cfg = rt.build_isp_config(cam_rot, false);
-                let skip_stats =
-                    is_video_pipe && rt.active_stream_fmt.fps >= 45 && (frame_idx & 1) == 1;
+                let skip_stats = is_video_pipe
+                    && rt.active_stream_fmt.fps >= 45
+                    && !rt.ae.is_fast_converging()
+                    && (frame_idx & 1) == 1;
                 cfg.skip_stats = skip_stats;
                 frame_idx = frame_idx.wrapping_add(1);
 

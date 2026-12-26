@@ -17,7 +17,7 @@ microscope_led_sysfs_path = "/sys/class/leds/white:microscope-torch"
 max_torch_ma = 500
 max_flash_ma = 1500
 max_flash_timeout_ms = 1280
-microscope_torch_ratio = 0.15
+microscope_torch_ratio = 0.55
 
 [video]
 v4l2_encoder_name = "qcom-iris-encoder"

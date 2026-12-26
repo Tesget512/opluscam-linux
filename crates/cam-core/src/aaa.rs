@@ -329,13 +329,14 @@ pub struct AeState {
     pub video_mode: bool,
     pub antibanding: AntiBandingMode,
     settle_countdown: u8,
+    fast_converge_frames: u8,
 }
 
 impl AeState {
     pub fn new(max_analogue_gain: f32) -> Self {
         Self {
-            exposure_us: 10_000,
-            analogue_gain: 2.0,
+            exposure_us: 20_000,
+            analogue_gain: 4.0,
             digital_gain: 1.0,
             min_exposure_us: 100,
             max_exposure_us: 30_000,
@@ -345,7 +346,36 @@ impl AeState {
             video_mode: false,
             antibanding: AntiBandingMode::Hz50,
             settle_countdown: 0,
+            fast_converge_frames: 8,
         }
+    }
+
+    /// Triggers rapid 1-2 frame AE convergence (used on cold start, mode switch,
+    /// tap-to-meter, and user EV slider drag so brightness responds immediately).
+    pub fn trigger_fast_converge(&mut self) {
+        self.fast_converge_frames = 6;
+        self.settle_countdown = 0;
+    }
+
+    /// Returns `true` during initial cold-start / EV-drag fast convergence frames.
+    pub fn is_fast_converging(&self) -> bool {
+        self.fast_converge_frames > 0
+    }
+
+    /// Immediately shifts on-sensor + digital exposure by `delta_ev` stops so dragging
+    /// the viewfinder EV slider or Pro EV dial yields instantaneous visual feedback
+    /// on the very next frame (including while AE/AF is locked).
+    pub fn apply_ev_delta(&mut self, delta_ev: f32) {
+        if delta_ev.abs() < 1e-4 {
+            return;
+        }
+        let scale = 2.0_f64.powf(f64::from(delta_ev) * 0.90);
+        let (exp, gain, dig) = self.split_total(self.total_exposure() * scale);
+        self.exposure_us = exp;
+        self.analogue_gain = gain;
+        self.digital_gain = dig;
+        self.fast_converge_frames = 6;
+        self.settle_countdown = 0;
     }
 
     /// Configures AE pacing and shutter ceiling differently for Photo vs. Video pipelines,
@@ -374,6 +404,8 @@ impl AeState {
         self.exposure_us = exp;
         self.analogue_gain = gain;
         self.digital_gain = dig;
+        self.fast_converge_frames = 6;
+        self.settle_countdown = 0;
     }
 
     /// Configures extended optical exposure ceiling for handheld multi-frame Night mode.
@@ -382,6 +414,8 @@ impl AeState {
         self.max_exposure_us = self.antibanding.snap_ceiling_us(180_000);
         self.target_luma = 0.30;
         self.max_digital_gain = 12.0;
+        self.fast_converge_frames = 6;
+        self.settle_countdown = 0;
     }
 
     /// Returns `true` while AE is waiting for newly written sensor exposure/gain registers
@@ -451,7 +485,7 @@ impl AeState {
             return (self.exposure_us, self.analogue_gain);
         }
 
-        let desired_target = (self.target_luma * 2.0_f32.powf(ev_bias)).clamp(0.05, 0.62);
+        let desired_target = (self.target_luma * 2.0_f32.powf(ev_bias)).clamp(0.03, 0.85);
 
         // Perceptual highlight-capped zone metering: prevents a bright laptop screen or
         // lamp occupying 10-15% of the frame from hijacking linear mean metering and
@@ -473,7 +507,11 @@ impl AeState {
                 let center_w = 1.0 + 0.85 * (-4.5 * (zx * zx + zy * zy)).exp();
                 let raw_y = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
                 let z_luma = (raw_y * lift_scale) as f64;
-                let cap = if self.video_mode { 0.72 } else { 0.55 };
+                let cap = if self.video_mode {
+                    (0.72 * 2.0_f32.powf(ev_bias.max(0.0) * 0.45)).clamp(0.72, 0.98) as f64
+                } else {
+                    (0.55 * 2.0_f32.powf(ev_bias.max(0.0) * 0.50)).clamp(0.55, 0.96) as f64
+                };
                 let z_cap = z_luma.min(cap);
                 capped_sum += z_cap * center_w;
                 log_sum += z_cap.max(0.003).ln() * center_w;
@@ -503,32 +541,62 @@ impl AeState {
         } else {
             (measured * 2.2).min(1.0)
         };
-        let highlight_cap = if ev_bias > 0.1 { 0.97 } else { 0.92 };
-        let (soft_clip, hard_clip) = if self.video_mode {
-            (0.12_f32, 0.24_f32)
+        let highlight_cap = if ev_bias > 0.2 {
+            0.99
+        } else if ev_bias > 0.1 {
+            0.97
         } else {
-            (0.22_f32, 0.34_f32)
+            0.92
+        };
+        let ev_clip_relax = if ev_bias > 0.2 {
+            (ev_bias * 0.12).clamp(0.0, 0.24)
+        } else {
+            0.0
+        };
+        let (soft_clip, hard_clip) = if self.video_mode {
+            (0.12_f32 + ev_clip_relax, 0.24_f32 + ev_clip_relax)
+        } else {
+            (0.22_f32 + ev_clip_relax, 0.34_f32 + ev_clip_relax)
         };
         let by_highlights = if stats.clipped_fraction > hard_clip {
             (highlight_cap / p96.max(0.05)).min(0.85)
         } else if stats.clipped_fraction > soft_clip && by_mean > 1.0 {
             (highlight_cap / p96.max(0.05)).max(1.0)
         } else {
-            4.0
+            8.0
         };
 
         let wanted = by_mean.min(by_highlights);
-        let dead_band = if self.video_mode { 1.12 } else { 1.07 };
+        let fast_mode = self.fast_converge_frames > 0 || !(0.45..=2.2).contains(&wanted);
+        let dead_band = if fast_mode {
+            1.04
+        } else if self.video_mode {
+            1.10
+        } else {
+            1.06
+        };
         if wanted < dead_band && wanted > 1.0 / dead_band {
+            self.fast_converge_frames = 0;
             return (self.exposure_us, self.analogue_gain);
         }
 
-        let max_step = if self.video_mode { 1.20_f32 } else { 1.65_f32 };
-        let damped = if self.video_mode {
-            wanted.powf(0.30)
+        let max_step = if fast_mode {
+            6.0_f32
+        } else if self.video_mode {
+            1.30_f32
         } else {
-            wanted.sqrt()
+            1.75_f32
         };
+        let damped = if fast_mode {
+            wanted.powf(0.82)
+        } else if self.video_mode {
+            wanted.powf(0.42)
+        } else {
+            wanted.powf(0.58)
+        };
+        if self.fast_converge_frames > 0 {
+            self.fast_converge_frames -= 1;
+        }
         let factor = damped.clamp(1.0 / max_step, max_step);
         let prev_sensor = (self.exposure_us, self.analogue_gain);
         let (exp, gain, digital) = self.split_total(self.total_exposure() * (factor as f64));
@@ -536,10 +604,9 @@ impl AeState {
         self.analogue_gain = gain;
         self.digital_gain = digital;
 
-        // Wait 2 settle frames in Video (matching SM8450 sensor + CAMSS ring latency)
-        // or 1 settle frame in Photo whenever sensor registers changed to prevent AE hunting.
+        // Wait 1 settle frame during fast cold-start/EV jumps, or 2 in steady Video.
         if (exp as i64 - prev_sensor.0 as i64).abs() > 80 || (gain - prev_sensor.1).abs() > 0.05 {
-            self.settle_countdown = if self.video_mode { 2 } else { 1 };
+            self.settle_countdown = if self.video_mode && !fast_mode { 2 } else { 1 };
         }
         (self.exposure_us, self.analogue_gain)
     }

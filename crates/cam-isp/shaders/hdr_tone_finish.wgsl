@@ -304,12 +304,13 @@ fn main(
             let l_b = tile_luma[ly_p * 16u + lid.x];
             let avg_n = 0.25 * (l_l + l_r + l_t + l_b);
             let diff = tile_g - avg_n;
-            // Gain-adaptive coring: restore crisp optical edges without amplifying grain.
-            let coring = 0.003 + 0.0022 * sqrt(min(eff_gain, 64.0)) * (0.4 + 0.6 * params.tuning_params.y);
+            // Gain-adaptive coring + high-ISO taper: restore crisp optical edges without amplifying grain.
+            let coring = 0.004 + 0.0048 * sqrt(min(eff_gain, 96.0)) * (0.45 + 0.55 * params.tuning_params.y);
+            let iso_taper = 1.0 / (1.0 + 0.04 * max(eff_gain - 6.0, 0.0));
             if (abs(diff) > coring) {
-                let dark_gate = smoothstep(0.015, 0.075, tile_g);
-                let boost = clamp(diff * sharp_str * 1.35 * dark_gate, -0.18, 0.18);
-                let scale = clamp(1.0 + boost / max(tile_g, 0.025), 0.72, 1.36);
+                let dark_gate = smoothstep(0.02, 0.09, tile_g);
+                let boost = clamp(diff * sharp_str * 1.30 * iso_taper * dark_gate, -0.16, 0.16);
+                let scale = clamp(1.0 + boost / max(tile_g, 0.025), 0.74, 1.34);
                 rgb = rgb * scale;
             }
         }

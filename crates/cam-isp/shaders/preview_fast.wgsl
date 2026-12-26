@@ -67,9 +67,10 @@ const CLIP_RAMP: f32 = 120.0;
 @group(0) @binding(5) var<storage, read> tone_lut: array<u32>;
 
 // Shared tile buffers:
-// - tile_luma: 16x16 linear green luma for zero-extra-RAW-load unsharp masking
+// - tile_rgb: 16x16 linear post-AWB/HDR RGB (.rgb) + green luma (.w) in on-chip LDS
+//   for zero-extra-RAW-load 3x3 Anscombe YCoCg bilateral denoise + cored sharpening
 // - tile_out: 16x17 padded RGBA8 tile for bank-conflict-free coalesced 90/270 transpose
-var<workgroup> tile_luma: array<f32, 256>;
+var<workgroup> tile_rgb: array<vec4<f32>, 256>;
 var<workgroup> tile_out: array<u32, 272>;
 var<workgroup> wg_sum_r: atomic<u32>;
 var<workgroup> wg_sum_g: atomic<u32>;
@@ -471,7 +472,7 @@ fn main(
                 let lap = abs(4.0 * g0 - gl - gr - gt - gb) * 0.5;
                 // Luminance-aware Poisson shot-noise coring: scales with sqrt(g0 * iso)
                 // so real dim-room optical edges survive at ISO 6400 instead of zeroing out.
-                let iso_g = clamp(f32(params.nv12_layout.w) * 0.01, 1.0, 64.0);
+                let iso_g = clamp(max(f32(params._pad0) * (1.0 / 256.0), f32(params.nv12_layout.w) * 0.01), 1.0, 64.0);
                 let noise_floor = 0.0025
                     + 0.0038 * sqrt(max(g0, 0.004) * iso_g)
                     + 0.0008 * sqrt(iso_g);
@@ -513,8 +514,9 @@ fn main(
         }
     }
 
-    // Publish per-pixel linear green luma into on-chip workgroup tile for zero-load sharpening.
-    tile_luma[lid.y * 16u + lid.x] = tile_g;
+    // Publish per-pixel linear post-AWB/HDR RGB + green luma into on-chip LDS
+    // for zero-extra-RAW-load 3x3 Anscombe bilateral denoise & cored sharpening.
+    tile_rgb[lid.y * 16u + lid.x] = vec4<f32>(max(rgb, vec3<f32>(0.0)), tile_g);
     workgroupBarrier();
 
     // Flush reduced workgroup 3A stats once per 16x16 tile (16x fewer global atomics!).
@@ -543,27 +545,93 @@ fn main(
     if (valid) {
         let is_video = (params.flags & 4u) != 0u;
         let digital = max(params.dist_k2_af_roi.w, 1.0);
+        let iso_gain = max(f32(params._pad0) * (1.0 / 256.0), 1.0);
+        let eff_gain = iso_gain * digital;
+        let dim_x = select(params.dst_width, params.dst_height, is_rot90);
+        let dim_y = select(params.dst_height, params.dst_width, is_rot90);
+        let max_lx = min(15u, dim_x - 1u - wg_id.x * 16u);
+        let max_ly = min(15u, dim_y - 1u - wg_id.y * 16u);
+        let lx_m = select(0u, lid.x - 1u, lid.x > 0u);
+        let lx_p = min(lid.x + 1u, max_lx);
+        let ly_m = select(0u, lid.y - 1u, lid.y > 0u);
+        let ly_p = min(lid.y + 1u, max_ly);
+
+        // On-chip 3x3 Anscombe-domain YCoCg bilateral denoiser (ZERO extra global loads!).
+        // Eliminates raw Bayer salt-and-pepper grain & color blotches in real-time viewfinder.
+        let luma_nr = clamp(params.tuning_params.y, 0.0, 1.0);
+        let chroma_nr = clamp(params.tuning_params.z, 0.0, 1.0);
+        if (eff_gain > 1.6 && (luma_nr > 0.03 || chroma_nr > 0.03) && in_bounds) {
+            let cs = sqrt(max(rgb, vec3<f32>(0.0)));
+            let cy = 0.25 * cs.r + 0.50 * cs.g + 0.25 * cs.b;
+            let cco = 0.50 * (cs.r - cs.b);
+            let ccg = 0.50 * cs.g - 0.25 * (cs.r + cs.b);
+
+            let dark_t = 1.0 - smoothstep(0.06, 0.34, cy);
+            let n_std = 0.0155 * sqrt(min(eff_gain, 128.0));
+            let sig_y = max(n_std * (0.58 + 1.10 * luma_nr) * (1.0 + 0.45 * dark_t), 0.008);
+            let sig_c = max(n_std * (2.15 + 3.40 * chroma_nr) * (1.0 + 0.95 * dark_t), 0.026);
+            let sig_cc = max(sig_c * 1.40, 0.040);
+            let inv_sy2 = 0.5 / (sig_y * sig_y);
+            let inv_sc2 = 0.5 / (sig_c * sig_c);
+            let inv_scc2 = 0.5 / (sig_cc * sig_cc);
+
+            var sy_acc = cy;
+            var wy_acc = 1.0;
+            var sco_acc = cco;
+            var scg_acc = ccg;
+            var wc_acc = 1.0;
+
+            let xs = array<u32, 3>(lx_m, lid.x, lx_p);
+            let ys = array<u32, 3>(ly_m, lid.y, ly_p);
+            for (var oy: u32 = 0u; oy < 3u; oy = oy + 1u) {
+                let row_off = ys[oy] * 16u;
+                for (var ox: u32 = 0u; ox < 3u; ox = ox + 1u) {
+                    if (ox == 1u && oy == 1u) {
+                        continue;
+                    }
+                    let spatial_w = select(0.55, 0.85, ox == 1u || oy == 1u);
+                    let nr = tile_rgb[row_off + xs[ox]].rgb;
+                    let ns = sqrt(max(nr, vec3<f32>(0.0)));
+                    let ny = 0.25 * ns.r + 0.50 * ns.g + 0.25 * ns.b;
+                    let nco = 0.50 * (ns.r - ns.b);
+                    let ncg = 0.50 * ns.g - 0.25 * (ns.r + ns.b);
+                    let dy = ny - cy;
+                    let dy2 = dy * dy;
+                    let dco = nco - cco;
+                    let dcg = ncg - ccg;
+                    let dc2 = dco * dco + dcg * dcg;
+                    let wy = spatial_w * exp(-dy2 * inv_sy2);
+                    let wc = spatial_w * exp(-dy2 * inv_sc2 - dc2 * inv_scc2);
+                    sy_acc = sy_acc + ny * wy;
+                    wy_acc = wy_acc + wy;
+                    sco_acc = sco_acc + nco * wc;
+                    scg_acc = scg_acc + ncg * wc;
+                    wc_acc = wc_acc + wc;
+                }
+            }
+            let fy = sy_acc / wy_acc;
+            let fco = sco_acc / wc_acc;
+            let fcg = scg_acc / wc_acc;
+            let fs = max(vec3<f32>(fy + fco - fcg, fy + fcg, fy - fco - fcg), vec3<f32>(0.0));
+            rgb = fs * fs;
+        }
+
+        // Gain-adaptive cored unsharp masking (crisp optical edges in daylight, zero grain boost at high ISO).
         let sharp_k = params.wb_gains.w;
         if (sharp_k > 0.01 && in_bounds) {
-            // Single-pass workgroup-shared 4-neighbor unsharp masking (ZERO extra RAW10 loads!).
-            let dim_x = select(params.dst_width, params.dst_height, is_rot90);
-            let dim_y = select(params.dst_height, params.dst_width, is_rot90);
-            let max_lx = min(15u, dim_x - 1u - wg_id.x * 16u);
-            let max_ly = min(15u, dim_y - 1u - wg_id.y * 16u);
-            let l_l = tile_luma[lid.y * 16u + select(0u, lid.x - 1u, lid.x > 0u)];
-            let l_r = tile_luma[lid.y * 16u + min(lid.x + 1u, max_lx)];
-            let l_t = tile_luma[select(0u, lid.y - 1u, lid.y > 0u) * 16u + lid.x];
-            let l_b = tile_luma[min(lid.y + 1u, max_ly) * 16u + lid.x];
+            let l_l = tile_rgb[lid.y * 16u + lx_m].w;
+            let l_r = tile_rgb[lid.y * 16u + lx_p].w;
+            let l_t = tile_rgb[ly_m * 16u + lid.x].w;
+            let l_b = tile_rgb[ly_p * 16u + lid.x].w;
             let l_avg = 0.25 * (l_l + l_r + l_t + l_b);
             let raw_d = (tile_g - l_avg) / max(tile_g + 0.025, 0.025);
-            if (!is_video) {
-                let boost = clamp(raw_d * sharp_k, -0.22, 0.28);
-                rgb = max(rgb * (1.0 + boost), vec3<f32>(0.0));
-            } else {
-                let cored = sign(raw_d) * max(abs(raw_d) - 0.012, 0.0);
-                let boost = clamp(cored * sharp_k * 0.9, -0.14, 0.18);
-                rgb = max(rgb * (1.0 + boost), vec3<f32>(0.0));
-            }
+            let coring = 0.008 + 0.014 * sqrt(min(eff_gain, 96.0));
+            let cored = sign(raw_d) * max(abs(raw_d) - coring, 0.0);
+            let iso_taper = 1.0 / (1.0 + 0.16 * max(eff_gain - 2.5, 0.0));
+            let dark_gate = smoothstep(0.018, 0.08, tile_g);
+            let scale_k = select(1.0, 0.85, is_video) * iso_taper * dark_gate;
+            let boost = clamp(cored * sharp_k * scale_k, -0.16, 0.22);
+            rgb = max(rgb * (1.0 + boost), vec3<f32>(0.0));
         }
 
         // Sensor CCT-interpolated 3x3 CCM * Color Look matrix -> 14-point Filmic Tone LUT.
@@ -572,20 +640,16 @@ fn main(
             dot(rgb, params.ccm_row1.rgb),
             dot(rgb, params.ccm_row2.rgb)
         );
-        let toned = apply_oplus_vibrance(apply_tone_lut(rgb), select(0.14, 0.09, is_video));
+        let toned = apply_oplus_vibrance(apply_tone_lut(rgb), select(0.16, 0.10, is_video));
         var out_rgb = apply_color_filter(toned, du_orig, dv_orig) * fisheye_mask;
 
-        // Low-light shadow chroma stabilization.
-        let chroma_nr = clamp(params.tuning_params.z, 0.0, 1.0);
-        if ((digital > 1.25 || is_video) && in_bounds) {
+        // Low-light shadow chroma stabilization keyed to actual sensor eff_gain (not just digital_gain!).
+        if ((eff_gain > 2.2 || is_video) && in_bounds) {
             let out_luma = dot(out_rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-            let thresh = select(0.22, 0.26, is_video);
+            let thresh = select(0.26, 0.28, is_video);
             if (out_luma < thresh) {
-                let floor_sat = select(
-                    1.0 - 0.38 * chroma_nr,
-                    1.0 - 0.48 * chroma_nr * clamp((digital - 1.0) * 0.5 + 0.35, 0.25, 1.0),
-                    is_video
-                );
+                let gain_t = clamp((log2(max(eff_gain, 1.0)) - 1.0) / 4.2, 0.0, 1.0);
+                let floor_sat = 1.0 - 0.62 * chroma_nr * max(gain_t, select(0.0, 0.22, is_video));
                 let damp = mix(floor_sat, 1.0, out_luma / thresh);
                 out_rgb = mix(vec3<f32>(out_luma), out_rgb, damp);
             }
@@ -593,12 +657,8 @@ fn main(
 
         // Pro-mode Focus Peaking (Realme Yellow #FFC800 highlight on high local RAW gradient).
         if ((params.flags & 1u) != 0u && in_bounds) {
-            let dim_x = select(params.dst_width, params.dst_height, is_rot90);
-            let dim_y = select(params.dst_height, params.dst_width, is_rot90);
-            let max_lx = min(15u, dim_x - 1u - wg_id.x * 16u);
-            let max_ly = min(15u, dim_y - 1u - wg_id.y * 16u);
-            let l_r = tile_luma[lid.y * 16u + min(lid.x + 1u, max_lx)];
-            let l_b = tile_luma[min(lid.y + 1u, max_ly) * 16u + lid.x];
+            let l_r = tile_rgb[lid.y * 16u + lx_p].w;
+            let l_b = tile_rgb[ly_p * 16u + lid.x].w;
             let edge = abs(l_r - tile_g) + abs(l_b - tile_g);
             if (edge > 0.075) {
                 out_rgb = mix(out_rgb, vec3<f32>(1.0, 0.78, 0.0), 0.78);

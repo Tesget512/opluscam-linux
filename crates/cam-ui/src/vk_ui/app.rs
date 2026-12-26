@@ -303,6 +303,7 @@ pub fn run_vk_application(profile: DeviceProfile) -> Result<(), String> {
     let mut active_pro = ProParam::Iso;
     let mut toast: Option<(String, Instant)> = None;
     let mut focus_reticle: Option<(f32, f32, Instant)> = None;
+    let mut ev_overlay_until: Option<Instant> = None;
     let mut zoom_badge_until: Option<Instant> = None;
     let mut countdown: Option<(u32, Instant)> = None;
 
@@ -480,13 +481,19 @@ pub fn run_vk_application(profile: DeviceProfile) -> Result<(), String> {
 
                     match gesture {
                         CamGesture::VfSwipeOrEv => {
-                            if tot_dy.abs() > 20.0 * scale && tot_dy.abs() > tot_dx.abs() * 1.4 {
+                            if tot_dy.abs() > 16.0 * scale && tot_dy.abs() > tot_dx.abs() * 1.3 {
                                 gesture = CamGesture::VfEvDrag;
+                                ev_overlay_until =
+                                    Some(Instant::now() + Duration::from_millis(1800));
                             }
                         }
                         CamGesture::VfEvDrag => {
-                            let delta_ev = -(y - touch_start.1) / (135.0 * scale);
-                            ui.pro.ev_bias = (ev_start_bias + delta_ev).clamp(-2.0, 2.0);
+                            let delta_ev = -(y - touch_start.1) / (110.0 * scale);
+                            ui.pro.ev_bias = (ev_start_bias + delta_ev).clamp(-3.0, 3.0);
+                            ev_overlay_until = Some(Instant::now() + Duration::from_millis(1800));
+                            if let Some((fx, fy, _)) = focus_reticle {
+                                focus_reticle = Some((fx, fy, Instant::now()));
+                            }
                             sync_state(&ui, &cmd_tx);
                         }
                         CamGesture::ModeDrag => {
@@ -500,6 +507,10 @@ pub fn run_vk_application(profile: DeviceProfile) -> Result<(), String> {
                                 let dir = if pro_dial_accum > 0.0 { 1i32 } else { -1i32 };
                                 pro_dial_accum -= (dir as f32) * step_px;
                                 step_pro_param(&mut ui, active_pro, dir);
+                                if active_pro == ProParam::Ev {
+                                    ev_overlay_until =
+                                        Some(Instant::now() + Duration::from_millis(1500));
+                                }
                                 sync_state(&ui, &cmd_tx);
                             }
                         }
@@ -534,6 +545,7 @@ pub fn run_vk_application(profile: DeviceProfile) -> Result<(), String> {
                                 (mode_scroll.round() as usize).min(MODES.len() - 1)
                             };
                             if !ui.recording && MODES[target_idx] != ui.mode {
+                                ui.pro.ev_bias = 0.0;
                                 ui.set_mode(MODES[target_idx]);
                                 sync_state(&ui, &cmd_tx);
                             }
@@ -545,6 +557,7 @@ pub fn run_vk_application(profile: DeviceProfile) -> Result<(), String> {
                                     .clamp(0, (MODES.len() - 1) as isize)
                                     as usize;
                                 if MODES[next] != ui.mode {
+                                    ui.pro.ev_bias = 0.0;
                                     ui.set_mode(MODES[next]);
                                     sync_state(&ui, &cmd_tx);
                                 }
@@ -678,6 +691,11 @@ pub fn run_vk_application(profile: DeviceProfile) -> Result<(), String> {
                 focus_reticle = None;
             }
         }
+        if let Some(dl_ts) = ev_overlay_until {
+            if now >= dl_ts && gesture != CamGesture::VfEvDrag {
+                ev_overlay_until = None;
+            }
+        }
         if let Some(dl_ts) = zoom_badge_until {
             if now >= dl_ts {
                 zoom_badge_until = None;
@@ -706,6 +724,7 @@ pub fn run_vk_application(profile: DeviceProfile) -> Result<(), String> {
                 mode_scroll,
                 active_pro,
                 focus_reticle,
+                ev_overlay_until.is_some() || gesture == CamGesture::VfEvDrag,
                 zoom_badge_until.is_some(),
                 countdown.map(|(n, _)| n),
                 toast.as_ref().map(|(s, _)| s.as_str()),
@@ -819,7 +838,7 @@ fn step_pro_param(ui: &mut CameraUiState, p: ProParam, dir: i32) {
             }
         }
         ProParam::Ev => {
-            ui.pro.ev_bias = (ui.pro.ev_bias + (dir as f32) * 0.25).clamp(-2.0, 2.0);
+            ui.pro.ev_bias = (ui.pro.ev_bias + (dir as f32) * 0.25).clamp(-3.0, 3.0);
         }
     }
 }
@@ -920,12 +939,28 @@ fn handle_camera_tap(
         let idx = ((x / lay.sw.max(1.0)) * 6.0).floor() as usize;
         match idx {
             0 => {
-                ui.flash = match ui.flash {
-                    FlashMode::Off => FlashMode::Auto,
-                    FlashMode::Auto => FlashMode::On,
-                    FlashMode::On => FlashMode::Torch,
-                    FlashMode::Torch => FlashMode::Off,
-                };
+                if ui.mode == CameraMode::Microscope {
+                    ui.flash = if ui.flash == FlashMode::Torch {
+                        FlashMode::Off
+                    } else {
+                        FlashMode::Torch
+                    };
+                    *toast = Some((
+                        if ui.flash == FlashMode::Torch {
+                            "显微镜环灯 常亮已开启".into()
+                        } else {
+                            "显微镜环灯 已关闭".into()
+                        },
+                        Instant::now() + Duration::from_millis(1400),
+                    ));
+                } else {
+                    ui.flash = match ui.flash {
+                        FlashMode::Off => FlashMode::Auto,
+                        FlashMode::Auto => FlashMode::On,
+                        FlashMode::On => FlashMode::Torch,
+                        FlashMode::Torch => FlashMode::Off,
+                    };
+                }
                 sync(ui);
             }
             1 => {
@@ -1042,7 +1077,9 @@ fn handle_camera_tap(
         let fx = ((x - lay.vf.x) / lay.vf.w.max(1.0)).clamp(0.05, 0.95);
         let fy = ((y - lay.vf.y) / lay.vf.h.max(1.0)).clamp(0.05, 0.95);
         ui.ae_af_locked = false;
+        ui.pro.ev_bias = 0.0;
         *focus_reticle = Some((x, y, Instant::now()));
+        sync(ui);
         let _ = cmd_tx.send(WorkerCommand::TapFocus { x: fx, y: fy });
     }
 }
@@ -1062,6 +1099,7 @@ fn draw_camera_ui(
     mode_scroll: f32,
     active_pro: ProParam,
     focus_reticle: Option<(f32, f32, Instant)>,
+    show_ev_slider: bool,
     show_zoom_badge: bool,
     countdown: Option<u32>,
     toast: Option<&str>,
@@ -1182,9 +1220,20 @@ fn draw_camera_ui(
             1.0 * s,
             [1.0, 1.0, 1.0, 0.42],
         );
-        let ev_t = (-ui.pro.ev_bias / 2.0).clamp(-1.0, 1.0);
+        let ev_t = (-ui.pro.ev_bias / 3.0).clamp(-1.0, 1.0);
         let sun_y = fy + ev_t * (bar_h * 0.46);
         dl.icon(ev_x, sun_y, 20.0 * s, 9, AMBER);
+        if ui.pro.ev_bias.abs() >= 0.05 {
+            let ev_txt = format!("{:+.1} EV", ui.pro.ev_bias);
+            dl.text_centered(
+                &mut gfx.atlas,
+                &ev_txt,
+                ev_x,
+                fy + bar_h * 0.5 + 14.0 * s,
+                11.0 * s,
+                AMBER,
+            );
+        }
 
         if ui.ae_af_locked {
             let bw = 96.0 * s;
@@ -1206,6 +1255,53 @@ fn draw_camera_ui(
                 AMBER,
             );
         }
+    } else if show_ev_slider {
+        // Dedicated floating EV sun slider when dragging vertically anywhere on viewfinder.
+        let ev_x = sw - 34.0 * s;
+        let ev_cy = lay.vf.cy();
+        let bar_h = 148.0 * s;
+        dl.rect_border(
+            ev_x - 16.0 * s,
+            ev_cy - bar_h * 0.5 - 14.0 * s,
+            32.0 * s,
+            bar_h + 28.0 * s,
+            16.0 * s,
+            [0.06, 0.06, 0.08, 0.72],
+            1.0 * s,
+            GLASS_BORDER,
+        );
+        dl.rect(
+            ev_x - 1.5 * s,
+            ev_cy - bar_h * 0.44,
+            3.0 * s,
+            bar_h * 0.88,
+            1.5 * s,
+            [1.0, 1.0, 1.0, 0.32],
+        );
+        let ev_t = (-ui.pro.ev_bias / 3.0).clamp(-1.0, 1.0);
+        let sun_y = ev_cy + ev_t * (bar_h * 0.42);
+        dl.icon(ev_x, sun_y, 22.0 * s, 9, AMBER);
+        let ev_badge = format!("EV {:+.1}", ui.pro.ev_bias);
+        let bw = gfx.atlas.measure_width(&ev_badge, 13.0 * s) + 22.0 * s;
+        let bh = 28.0 * s;
+        dl.rect_border(
+            (sw - bw) * 0.5,
+            lay.vf.y + 46.0 * s,
+            bw,
+            bh,
+            14.0 * s,
+            [0.06, 0.06, 0.08, 0.80],
+            1.0 * s,
+            AMBER,
+        );
+        dl.text_centered(
+            &mut gfx.atlas,
+            &ev_badge,
+            sw * 0.5,
+            lay.vf.y + 46.0 * s + bh * 0.5,
+            13.0 * s,
+            AMBER,
+        );
     }
 
     // 5. Top Scrim + Translucent Glass Bar
@@ -1402,6 +1498,43 @@ fn draw_camera_ui(
                 [1.0, 1.0, 1.0, 0.72],
             );
         }
+    } else {
+        // Always-visible sleek commercial exposure telemetry pill inside viewfinder top-left:
+        // live shutter speed, ISO, EV bias, and OIS/Microscope torch status.
+        let mut parts: Vec<String> = vec![format_shutter_speed(exp_us), format!("ISO {iso}")];
+        if ui.pro.ev_bias.abs() >= 0.05 {
+            parts.push(format!("EV {:+.1}", ui.pro.ev_bias));
+        }
+        if ui.mode == CameraMode::Microscope && ui.flash == FlashMode::Torch {
+            parts.push("环灯常亮".into());
+        } else if ois_locked {
+            parts.push("OIS".into());
+        }
+        let pill_txt = parts.join(" · ");
+        let pill_w = gfx.atlas.measure_width(&pill_txt, 11.5 * s) + 20.0 * s;
+        let pill_h = 24.0 * s;
+        let pill_x = lay.vf.x + 12.0 * s;
+        let pill_y = (lay.top_bar.y + lay.top_bar.h + 8.0 * s).max(lay.vf.y + 10.0 * s);
+        let ev_active = ui.pro.ev_bias.abs() >= 0.05
+            || (ui.mode == CameraMode::Microscope && ui.flash == FlashMode::Torch);
+        dl.rect_border(
+            pill_x,
+            pill_y,
+            pill_w,
+            pill_h,
+            12.0 * s,
+            [0.05, 0.05, 0.07, 0.62],
+            1.0 * s,
+            if ev_active { AMBER } else { GLASS_BORDER },
+        );
+        dl.text_centered(
+            &mut gfx.atlas,
+            &pill_txt,
+            pill_x + pill_w * 0.5,
+            pill_y + pill_h * 0.5,
+            11.5 * s,
+            if ev_active { AMBER } else { WHITE },
+        );
     }
 
     // 7. Bottom Dark Gradient Backdrop
@@ -1567,14 +1700,17 @@ fn draw_camera_ui(
         let items = [
             (
                 "ISO",
-                ui.pro.iso.map_or("AUTO".into(), |v| v.to_string()),
+                ui.pro
+                    .iso
+                    .map_or_else(|| format!("A {iso}"), |v| v.to_string()),
                 active_pro == ProParam::Iso,
             ),
             (
                 "快门",
-                ui.pro
-                    .exposure_us
-                    .map_or("AUTO".into(), format_shutter_speed),
+                ui.pro.exposure_us.map_or_else(
+                    || format!("A {}", format_shutter_speed(exp_us)),
+                    format_shutter_speed,
+                ),
                 active_pro == ProParam::Shutter,
             ),
             (
