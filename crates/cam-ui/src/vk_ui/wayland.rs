@@ -21,9 +21,19 @@ use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_ba
 /// Unified input event delivered in **physical surface pixels** (`0..phys_w`, `0..phys_h`).
 #[derive(Clone, Copy, Debug)]
 pub enum InputEvent {
-    TouchDown { id: i32, x: f32, y: f32 },
-    TouchMove { id: i32, x: f32, y: f32 },
-    TouchUp { id: i32 },
+    TouchDown {
+        id: i32,
+        x: f32,
+        y: f32,
+    },
+    TouchMove {
+        id: i32,
+        x: f32,
+        y: f32,
+    },
+    TouchUp {
+        id: i32,
+    },
     TouchCancel,
     /// Hardware volume up/down shutter or keyboard shortcut.
     ShutterKey,

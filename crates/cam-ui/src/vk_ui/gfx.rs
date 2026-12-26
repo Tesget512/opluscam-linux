@@ -255,7 +255,14 @@ impl DrawList {
         color: [f32; 4],
     ) {
         let w = atlas.measure_width(text, px_size);
-        self.text(atlas, text, cx - w * 0.5, cy + px_size * 0.34, px_size, color);
+        self.text(
+            atlas,
+            text,
+            cx - w * 0.5,
+            cy + px_size * 0.34,
+            px_size,
+            color,
+        );
     }
 }
 
@@ -353,12 +360,19 @@ impl GlyphAtlas {
                 }
             }
         }
-        let font_idx = chosen_font_idx.or_else(|| if self.fonts_data.is_empty() { None } else { Some(0) })?;
+        let font_idx = chosen_font_idx.or_else(|| {
+            if self.fonts_data.is_empty() {
+                None
+            } else {
+                Some(0)
+            }
+        })?;
         let font = FontRef::try_from_slice(&self.fonts_data[font_idx]).ok()?;
         let scaled = font.as_scaled(PxScale::from(key_px as f32));
         let gid = font.glyph_id(ch);
         let advance = scaled.h_advance(gid);
-        let glyph = gid.with_scale_and_position(PxScale::from(key_px as f32), ab_glyph::point(0.0, 0.0));
+        let glyph =
+            gid.with_scale_and_position(PxScale::from(key_px as f32), ab_glyph::point(0.0, 0.0));
 
         let Some(outlined) = font.outline_glyph(glyph) else {
             let info = GlyphInfo {
@@ -444,9 +458,12 @@ pub fn compile_ui_wgsl_to_spirv() -> Result<Vec<u32>, String> {
     let module = wgsl::parse_str(UI_SHADER_WGSL)
         .map_err(|e| format!("ui_shader WGSL parse: {}", e.emit_to_string(UI_SHADER_WGSL)))?;
     let mut validator = Validator::new(ValidationFlags::all(), Capabilities::PUSH_CONSTANT);
-    let info = validator
-        .validate(&module)
-        .map_err(|e| format!("ui_shader WGSL validate: {}", e.emit_to_string(UI_SHADER_WGSL)))?;
+    let info = validator.validate(&module).map_err(|e| {
+        format!(
+            "ui_shader WGSL validate: {}",
+            e.emit_to_string(UI_SHADER_WGSL)
+        )
+    })?;
     // Keep Vulkan clip-space Y pointing downward (top=0 -> NDC -1, bottom=H -> NDC +1).
     let opts = spv::Options {
         lang_version: (1, 3),
@@ -579,8 +596,8 @@ impl VulkanUiRenderer {
             chosen.ok_or_else(|| "no Vulkan graphics+Wayland present queue found".to_string())?;
         let mem_props = unsafe { instance.get_physical_device_memory_properties(pdev) };
 
-        let dev_exts_avail = unsafe { instance.enumerate_device_extension_properties(pdev) }
-            .unwrap_or_default();
+        let dev_exts_avail =
+            unsafe { instance.enumerate_device_extension_properties(pdev) }.unwrap_or_default();
         let has_ext = |target: &CStr| {
             dev_exts_avail.iter().any(|e| {
                 let c = unsafe { CStr::from_ptr(e.extension_name.as_ptr()) };
@@ -652,10 +669,8 @@ impl VulkanUiRenderer {
         }
         .map_err(|e| format!("allocate_command_buffers: {e}"))?;
         let upload_cmd = alloc_cmds[FRAMES_IN_FLIGHT];
-        let upload_fence = unsafe {
-            device.create_fence(&vk::FenceCreateInfo::default(), None)
-        }
-        .map_err(|e| format!("create_fence: {e}"))?;
+        let upload_fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
+            .map_err(|e| format!("create_fence: {e}"))?;
 
         // 16 MiB reusable staging buffer for gallery images & glyph atlas uploads.
         let staging_buf = Self::create_host_buffer(
@@ -674,14 +689,12 @@ impl VulkanUiRenderer {
                 inst_bytes,
                 vk::BufferUsageFlags::STORAGE_BUFFER,
             )?;
-            let image_avail = unsafe {
-                device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
-            }
-            .map_err(|e| format!("create_semaphore: {e}"))?;
-            let render_done = unsafe {
-                device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
-            }
-            .map_err(|e| format!("create_semaphore: {e}"))?;
+            let image_avail =
+                unsafe { device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }
+                    .map_err(|e| format!("create_semaphore: {e}"))?;
+            let render_done =
+                unsafe { device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }
+                    .map_err(|e| format!("create_semaphore: {e}"))?;
             let in_flight = unsafe {
                 device.create_fence(
                     &vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED),
@@ -741,13 +754,8 @@ impl VulkanUiRenderer {
             ATLAS_SIZE,
             vk::Format::R8_UNORM,
         )?;
-        let default_tex = Self::create_texture_image(
-            &device,
-            &mem_props,
-            4,
-            4,
-            vk::Format::R8G8B8A8_UNORM,
-        )?;
+        let default_tex =
+            Self::create_texture_image(&device, &mem_props, 4, 4, vk::Format::R8G8B8A8_UNORM)?;
 
         let mut textures: Vec<Option<GpuTexture>> = (0..MAX_TEXTURES).map(|_| None).collect();
         textures[TEX_VIEWFINDER as usize] = Some(default_tex);
@@ -824,7 +832,9 @@ impl VulkanUiRenderer {
                 return Ok(i);
             }
         }
-        Err(format!("no suitable Vulkan memory type (flags={required:?})"))
+        Err(format!(
+            "no suitable Vulkan memory type (flags={required:?})"
+        ))
     }
 
     fn create_host_buffer(
@@ -1094,10 +1104,9 @@ impl VulkanUiRenderer {
             .render_pass(render_pass)
             .subpass(0)];
 
-        let pipes = unsafe {
-            device.create_graphics_pipelines(vk::PipelineCache::null(), &gp_info, None)
-        }
-        .map_err(|(_, e)| format!("create_graphics_pipelines: {e}"))?;
+        let pipes =
+            unsafe { device.create_graphics_pipelines(vk::PipelineCache::null(), &gp_info, None) }
+                .map_err(|(_, e)| format!("create_graphics_pipelines: {e}"))?;
         unsafe { device.destroy_shader_module(module, None) };
         Ok((ds_layout, pipe_layout, pipes[0]))
     }
@@ -1123,8 +1132,14 @@ impl VulkanUiRenderer {
             caps.current_extent
         } else {
             vk::Extent2D {
-                width: req_w.clamp(caps.min_image_extent.width, caps.max_image_extent.width.max(req_w)),
-                height: req_h.clamp(caps.min_image_extent.height, caps.max_image_extent.height.max(req_h)),
+                width: req_w.clamp(
+                    caps.min_image_extent.width,
+                    caps.max_image_extent.width.max(req_w),
+                ),
+                height: req_h.clamp(
+                    caps.min_image_extent.height,
+                    caps.max_image_extent.height.max(req_h),
+                ),
             }
         };
         let min_images = (caps.min_image_count + 1).min(if caps.max_image_count > 0 {
@@ -1460,9 +1475,7 @@ impl VulkanUiRenderer {
                     }
                 }
             }
-            let dup_fd = fd
-                .try_clone()
-                .map_err(|e| format!("dup dmabuf fd: {e}"))?;
+            let dup_fd = fd.try_clone().map_err(|e| format!("dup dmabuf fd: {e}"))?;
             let mut ext_buf = vk::ExternalMemoryBufferCreateInfo::default()
                 .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
             let buf = unsafe {
@@ -1478,7 +1491,8 @@ impl VulkanUiRenderer {
             .map_err(|e| format!("create_buffer(dmabuf): {e}"))?;
             let req = unsafe { self.device.get_buffer_memory_requirements(buf) };
 
-            let ext_fd_loader = ash::khr::external_memory_fd::Device::new(&self.instance, &self.device);
+            let ext_fd_loader =
+                ash::khr::external_memory_fd::Device::new(&self.instance, &self.device);
             let mut fd_props = vk::MemoryFdPropertiesKHR::default();
             let fd_bits = unsafe {
                 ext_fd_loader
@@ -1544,7 +1558,11 @@ impl VulkanUiRenderer {
         }
 
         self.ensure_slot_texture(TEX_VIEWFINDER, width, height)?;
-        let src_buf = self.dmabuf_cache.get(&key).ok_or("dmabuf cache miss")?.buffer;
+        let src_buf = self
+            .dmabuf_cache
+            .get(&key)
+            .ok_or("dmabuf cache miss")?
+            .buffer;
         let dst_img = self.textures[TEX_VIEWFINDER as usize]
             .as_ref()
             .ok_or("missing viewfinder tex")?
@@ -1605,8 +1623,12 @@ impl VulkanUiRenderer {
         }
 
         let acquire = unsafe {
-            self.swapchain_loader
-                .acquire_next_image(self.swapchain, 1_000_000_000, image_avail, vk::Fence::null())
+            self.swapchain_loader.acquire_next_image(
+                self.swapchain,
+                1_000_000_000,
+                image_avail,
+                vk::Fence::null(),
+            )
         };
         let img_idx = match acquire {
             Ok((idx, _suboptimal)) => idx,
@@ -1736,7 +1758,10 @@ impl VulkanUiRenderer {
                 .swapchains(&scs)
                 .image_indices(&img_idxs);
             self.frame_idx = (self.frame_idx + 1) % FRAMES_IN_FLIGHT;
-            match self.swapchain_loader.queue_present(self.queue, &present_info) {
+            match self
+                .swapchain_loader
+                .queue_present(self.queue, &present_info)
+            {
                 Ok(suboptimal) => Ok(suboptimal),
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Ok(true),
                 Err(e) => Err(format!("queue_present: {e}")),
@@ -1777,7 +1802,8 @@ impl Drop for VulkanUiRenderer {
             self.device.destroy_descriptor_pool(self.desc_pool, None);
             self.device.destroy_sampler(self.sampler, None);
             self.device.destroy_pipeline(self.pipeline, None);
-            self.device.destroy_pipeline_layout(self.pipeline_layout, None);
+            self.device
+                .destroy_pipeline_layout(self.pipeline_layout, None);
             self.device
                 .destroy_descriptor_set_layout(self.desc_set_layout, None);
             for fb in self.framebuffers.drain(..) {
@@ -1787,7 +1813,8 @@ impl Drop for VulkanUiRenderer {
                 self.device.destroy_image_view(iv, None);
             }
             if self.swapchain != vk::SwapchainKHR::null() {
-                self.swapchain_loader.destroy_swapchain(self.swapchain, None);
+                self.swapchain_loader
+                    .destroy_swapchain(self.swapchain, None);
             }
             self.device.destroy_render_pass(self.render_pass, None);
             self.device.destroy_device(None);

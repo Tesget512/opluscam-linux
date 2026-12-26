@@ -166,22 +166,44 @@ impl Layout {
             AspectRatio::Ratio16x9 => {
                 let h = (sw * 16.0 / 9.0).min(sh);
                 let y = ((sh - dock_h - h) * 0.45).max(0.0);
-                Rect { x: 0.0, y, w: sw, h }
+                Rect {
+                    x: 0.0,
+                    y,
+                    w: sw,
+                    h,
+                }
             }
             AspectRatio::Ratio21x9 => {
                 let h = (sw * 21.0 / 9.0).min(sh);
                 let y = ((sh - h) * 0.45).max(0.0);
-                Rect { x: 0.0, y, w: sw, h }
+                Rect {
+                    x: 0.0,
+                    y,
+                    w: sw,
+                    h,
+                }
             }
             AspectRatio::Ratio1x1 => {
                 let h = sw;
-                let y = top_bar.y + top_bar.h + ((lens_y - top_bar.y - top_bar.h - h) * 0.42).max(8.0 * s);
-                Rect { x: 0.0, y, w: sw, h }
+                let y = top_bar.y
+                    + top_bar.h
+                    + ((lens_y - top_bar.y - top_bar.h - h) * 0.42).max(8.0 * s);
+                Rect {
+                    x: 0.0,
+                    y,
+                    w: sw,
+                    h,
+                }
             }
             AspectRatio::Ratio4x3 => {
                 let h = (sw * 4.0 / 3.0).min(sh - top_bar.h - dock_h);
                 let y = top_bar.y + top_bar.h + 10.0 * s;
-                Rect { x: 0.0, y, w: sw, h }
+                Rect {
+                    x: 0.0,
+                    y,
+                    w: sw,
+                    h,
+                }
             }
         };
 
@@ -227,12 +249,8 @@ impl Layout {
 pub fn run_vk_application(profile: DeviceProfile) -> Result<(), String> {
     let mut win = WaylandWindow::connect(crate::APPLICATION_ID, "OplusCam")?;
     let (init_w, init_h) = win.physical_size();
-    let mut gfx = VulkanUiRenderer::new(
-        win.raw_display_ptr(),
-        win.raw_surface_ptr(),
-        init_w,
-        init_h,
-    )?;
+    let mut gfx =
+        VulkanUiRenderer::new(win.raw_display_ptr(), win.raw_surface_ptr(), init_w, init_h)?;
 
     let mut ui = CameraUiState::from_profile(&profile);
     let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCommand>();
@@ -324,7 +342,10 @@ pub fn run_vk_application(profile: DeviceProfile) -> Result<(), String> {
 
     while !win.is_closed() {
         let now = Instant::now();
-        let dt_s = now.duration_since(last_tick).as_secs_f32().clamp(0.001, 0.05);
+        let dt_s = now
+            .duration_since(last_tick)
+            .as_secs_f32()
+            .clamp(0.001, 0.05);
         last_tick = now;
 
         // 1. Poll Wayland input & window events (non-blocking if frame is ready, else 4ms wait).
@@ -339,7 +360,13 @@ pub fn run_vk_application(profile: DeviceProfile) -> Result<(), String> {
         let sw = ew as f32;
         let sh = eh as f32;
         let scale = win.scale_factor();
-        let lay = Layout::compute(sw, sh, scale, ui.effective_aspect(), ui.mode == CameraMode::Pro);
+        let lay = Layout::compute(
+            sw,
+            sh,
+            scale,
+            ui.effective_aspect(),
+            ui.mode == CameraMode::Pro,
+        );
 
         // 2. Drain camera worker events.
         while let Ok(ev) = event_rx.try_recv() {
@@ -447,7 +474,6 @@ pub fn run_vk_application(profile: DeviceProfile) -> Result<(), String> {
                         continue;
                     }
                     let dx = x - touch_last.0;
-                    let dy = y - touch_last.1;
                     let tot_dx = x - touch_start.0;
                     let tot_dy = y - touch_start.1;
                     touch_last = (x, y);
@@ -727,15 +753,13 @@ fn step_pro_param(ui: &mut CameraUiState, p: ProParam, dir: i32) {
                 (None, d) if d > 0 => ui.pro.iso = Some(PRO_ISO_STEPS[0]),
                 (None, _) => {}
                 (Some(v), d) => {
-                    let idx = PRO_ISO_STEPS
-                        .iter()
-                        .position(|&s| s >= v)
-                        .unwrap_or(0) as isize;
+                    let idx = PRO_ISO_STEPS.iter().position(|&s| s >= v).unwrap_or(0) as isize;
                     let next = idx + d as isize;
                     if next < 0 {
                         ui.pro.iso = None;
                     } else {
-                        ui.pro.iso = Some(PRO_ISO_STEPS[(next as usize).min(PRO_ISO_STEPS.len() - 1)]);
+                        ui.pro.iso =
+                            Some(PRO_ISO_STEPS[(next as usize).min(PRO_ISO_STEPS.len() - 1)]);
                     }
                 }
             }
@@ -755,7 +779,8 @@ fn step_pro_param(ui: &mut CameraUiState, p: ProParam, dir: i32) {
                         ui.pro.exposure_us = None;
                     } else {
                         ui.pro.exposure_us = Some(
-                            PRO_SHUTTER_US_STEPS[(next as usize).min(PRO_SHUTTER_US_STEPS.len() - 1)],
+                            PRO_SHUTTER_US_STEPS
+                                [(next as usize).min(PRO_SHUTTER_US_STEPS.len() - 1)],
                         );
                     }
                 }
@@ -782,10 +807,7 @@ fn step_pro_param(ui: &mut CameraUiState, p: ProParam, dir: i32) {
                 (None, d) if d > 0 => ui.pro.wb_kelvin = Some(5200),
                 (None, _) => {}
                 (Some(v), d) => {
-                    let idx = PRO_WB_STEPS
-                        .iter()
-                        .position(|&s| s >= v)
-                        .unwrap_or(6) as isize;
+                    let idx = PRO_WB_STEPS.iter().position(|&s| s >= v).unwrap_or(6) as isize;
                     let next = idx + d as isize;
                     if next < 0 {
                         ui.pro.wb_kelvin = None;
@@ -811,7 +833,11 @@ fn focal_pills_for_mode(ui: &CameraUiState) -> Vec<FocalPreset> {
         CameraMode::Macro => vec![FocalPreset::Macro1x, FocalPreset::Macro2x],
         CameraMode::HiRes => vec![FocalPreset::Ultrawide06x, FocalPreset::Wide1x],
         CameraMode::Video | CameraMode::Movie | CameraMode::Timelapse => {
-            vec![FocalPreset::Ultrawide06x, FocalPreset::Wide1x, FocalPreset::Crop2x]
+            vec![
+                FocalPreset::Ultrawide06x,
+                FocalPreset::Wide1x,
+                FocalPreset::Crop2x,
+            ]
         }
         _ => vec![
             FocalPreset::Ultrawide06x,
@@ -869,7 +895,10 @@ fn handle_camera_tap(
     // 2. Gallery Thumbnail button (instant <16ms switch to 120fps GPU Gallery!)
     if !ui.recording && lay.thumb_btn.contains(x, y) {
         if !gallery.open_latest() {
-            *toast = Some(("相册暂无照片或视频".into(), Instant::now() + Duration::from_millis(1600)));
+            *toast = Some((
+                "相册暂无照片或视频".into(),
+                Instant::now() + Duration::from_millis(1600),
+            ));
         }
         return;
     }
@@ -913,7 +942,11 @@ fn handle_camera_tap(
                 } else {
                     ui.hdr_enabled = !ui.hdr_enabled;
                     *toast = Some((
-                        if ui.hdr_enabled { "HDR+ 已开启".into() } else { "HDR+ 已关闭".into() },
+                        if ui.hdr_enabled {
+                            "HDR+ 已开启".into()
+                        } else {
+                            "HDR+ 已关闭".into()
+                        },
                         Instant::now() + Duration::from_millis(1500),
                     ));
                 }
@@ -994,7 +1027,9 @@ fn handle_camera_tap(
                 ui.pro.still_format = match ui.pro.still_format {
                     StillFormat::Jpeg => StillFormat::RawPlusJpeg,
                     StillFormat::RawPlusJpeg => StillFormat::DngRaw,
-                    StillFormat::DngRaw => StillFormat::Jpeg,
+                    StillFormat::DngRaw | StillFormat::Heif8 | StillFormat::Heif10 => {
+                        StillFormat::Jpeg
+                    }
                 };
                 sync(ui);
             }
@@ -1058,7 +1093,12 @@ fn draw_camera_ui(
         let pad = (1.0 - keep) * 0.5;
         (0.0, pad, 1.0, 1.0 - pad)
     };
-    let vf_tint = [1.0 - switch_dim * 0.65, 1.0 - switch_dim * 0.65, 1.0 - switch_dim * 0.65, 1.0];
+    let vf_tint = [
+        1.0 - switch_dim * 0.65,
+        1.0 - switch_dim * 0.65,
+        1.0 - switch_dim * 0.65,
+        1.0,
+    ];
     let vf_radius = if ui.effective_aspect() == AspectRatio::Full {
         0.0
     } else {
@@ -1096,11 +1136,22 @@ fn draw_camera_ui(
     if att.available && att.roll_deg.abs() < 28.0 {
         let cx = lay.vf.cx();
         let cy = lay.vf.cy();
-        let col = if att.is_level { AMBER } else { [1.0, 1.0, 1.0, 0.50] };
+        let col = if att.is_level {
+            AMBER
+        } else {
+            [1.0, 1.0, 1.0, 0.50]
+        };
         let half_w = 24.0 * s;
         let gap = 8.0 * s;
         let dy = (att.roll_deg.to_radians().sin()) * half_w;
-        dl.rect(cx - half_w - gap, cy - 1.0 * s - dy, half_w, 2.0 * s, 1.0 * s, col);
+        dl.rect(
+            cx - half_w - gap,
+            cy - 1.0 * s - dy,
+            half_w,
+            2.0 * s,
+            1.0 * s,
+            col,
+        );
         dl.rect(cx + gap, cy - 1.0 * s + dy, half_w, 2.0 * s, 1.0 * s, col);
     }
 
@@ -1109,13 +1160,28 @@ fn draw_camera_ui(
         let age = ts.elapsed().as_secs_f32();
         let pop = 1.0 + 0.24 * (-age * 14.0).exp();
         let rsz = 68.0 * s * pop;
-        let rcol = if ui.ae_af_locked || af_locked { AMBER } else { WHITE };
+        let rcol = if ui.ae_af_locked || af_locked {
+            AMBER
+        } else {
+            WHITE
+        };
         dl.icon(fx, fy, rsz, 10, rcol);
 
         // EV bar beside reticle
-        let ev_x = if fx > sw * 0.72 { fx - 48.0 * s } else { fx + 48.0 * s };
+        let ev_x = if fx > sw * 0.72 {
+            fx - 48.0 * s
+        } else {
+            fx + 48.0 * s
+        };
         let bar_h = 84.0 * s;
-        dl.rect(ev_x - 1.0 * s, fy - bar_h * 0.5, 2.0 * s, bar_h, 1.0 * s, [1.0, 1.0, 1.0, 0.42]);
+        dl.rect(
+            ev_x - 1.0 * s,
+            fy - bar_h * 0.5,
+            2.0 * s,
+            bar_h,
+            1.0 * s,
+            [1.0, 1.0, 1.0, 0.42],
+        );
         let ev_t = (-ui.pro.ev_bias / 2.0).clamp(-1.0, 1.0);
         let sun_y = fy + ev_t * (bar_h * 0.46);
         dl.icon(ev_x, sun_y, 20.0 * s, 9, AMBER);
@@ -1123,19 +1189,45 @@ fn draw_camera_ui(
         if ui.ae_af_locked {
             let bw = 96.0 * s;
             let bh = 22.0 * s;
-            dl.rect(fx - bw * 0.5, fy - rsz * 0.5 - bh - 6.0 * s, bw, bh, 11.0 * s, [0.0, 0.0, 0.0, 0.65]);
-            dl.text_centered(&mut gfx.atlas, "AE/AF 锁定", fx, fy - rsz * 0.5 - bh * 0.5 - 6.0 * s, 11.0 * s, AMBER);
+            dl.rect(
+                fx - bw * 0.5,
+                fy - rsz * 0.5 - bh - 6.0 * s,
+                bw,
+                bh,
+                11.0 * s,
+                [0.0, 0.0, 0.0, 0.65],
+            );
+            dl.text_centered(
+                &mut gfx.atlas,
+                "AE/AF 锁定",
+                fx,
+                fy - rsz * 0.5 - bh * 0.5 - 6.0 * s,
+                11.0 * s,
+                AMBER,
+            );
         }
     }
 
     // 5. Top Scrim + Translucent Glass Bar
-    dl.gradient_v(0.0, 0.0, sw, lay.top_bar.y + lay.top_bar.h + 18.0 * s, 0.0, [0.0, 0.0, 0.0, 0.74], [0.0, 0.0, 0.0, 0.0]);
+    dl.gradient_v(
+        0.0,
+        0.0,
+        sw,
+        lay.top_bar.y + lay.top_bar.h + 18.0 * s,
+        0.0,
+        [0.0, 0.0, 0.0, 0.74],
+        [0.0, 0.0, 0.0, 0.0],
+    );
     let tb_cy = lay.top_bar.cy();
     let slot_w = sw / 6.0;
 
     // [0] Flash icon
     let flash_icon = if ui.flash == FlashMode::Off { 4 } else { 3 };
-    let flash_col = if ui.flash == FlashMode::Off { WHITE_DIM } else { AMBER };
+    let flash_col = if ui.flash == FlashMode::Off {
+        WHITE_DIM
+    } else {
+        AMBER
+    };
     dl.icon(slot_w * 0.5, tb_cy, 24.0 * s, flash_icon, flash_col);
     let flash_sub = match ui.flash {
         FlashMode::Auto => "A",
@@ -1143,12 +1235,22 @@ fn draw_camera_ui(
         _ => "",
     };
     if !flash_sub.is_empty() {
-        dl.text(&mut gfx.atlas, flash_sub, slot_w * 0.5 + 10.0 * s, tb_cy + 12.0 * s, 10.0 * s, AMBER);
+        dl.text(
+            &mut gfx.atlas,
+            flash_sub,
+            slot_w * 0.5 + 10.0 * s,
+            tb_cy + 12.0 * s,
+            10.0 * s,
+            AMBER,
+        );
     }
 
     // [1] HDR / EIS pill
     let (p1_lbl, p1_on) = if ui.is_video_shutter() {
-        ("EIS", ui.eis_enabled && ui.focal.target_role() != CameraRole::Front)
+        (
+            "EIS",
+            ui.eis_enabled && ui.focal.target_role() != CameraRole::Front,
+        )
     } else {
         ("HDR", ui.hdr_enabled)
     };
@@ -1166,13 +1268,35 @@ fn draw_camera_ui(
             AspectRatio::Ratio21x9 => "21:9".into(),
         }
     };
-    draw_top_pill(dl, gfx, slot_w * 2.5, tb_cy, &p2_lbl, ui.is_video_shutter() && ui.video_profile.fps >= 60, s);
+    draw_top_pill(
+        dl,
+        gfx,
+        slot_w * 2.5,
+        tb_cy,
+        &p2_lbl,
+        ui.is_video_shutter() && ui.video_profile.fps >= 60,
+        s,
+    );
 
     // [3] Grid
-    dl.icon(slot_w * 3.5, tb_cy, 22.0 * s, 8, if ui.grid != GridStyle::Off { AMBER } else { WHITE_DIM });
+    dl.icon(
+        slot_w * 3.5,
+        tb_cy,
+        22.0 * s,
+        8,
+        if ui.grid != GridStyle::Off {
+            AMBER
+        } else {
+            WHITE_DIM
+        },
+    );
 
     // [4] Timer
-    let t_lbl = if ui.timer_sec == 0 { "定时".into() } else { format!("{}s", ui.timer_sec) };
+    let t_lbl = if ui.timer_sec == 0 {
+        "定时".into()
+    } else {
+        format!("{}s", ui.timer_sec)
+    };
     draw_top_pill(dl, gfx, slot_w * 4.5, tb_cy, &t_lbl, ui.timer_sec > 0, s);
 
     // [5] HUD
@@ -1180,17 +1304,53 @@ fn draw_camera_ui(
 
     // 6. Recording Red Timer Pill OR Live Diagnostic HUD + Histogram
     if ui.recording {
-        let rec_txt = format!("● {:02}:{:02}", rec_elapsed_secs / 60, rec_elapsed_secs % 60);
+        let rec_txt = format!(
+            "● {:02}:{:02}",
+            rec_elapsed_secs / 60,
+            rec_elapsed_secs % 60
+        );
         let pw = 98.0 * s;
         let ph = 30.0 * s;
         let py = lay.top_bar.y + lay.top_bar.h + 6.0 * s;
-        dl.rect_border((sw - pw) * 0.5, py, pw, ph, 15.0 * s, [0.0, 0.0, 0.0, 0.72], 1.2 * s, CRIMSON);
-        dl.text_centered(&mut gfx.atlas, &rec_txt, sw * 0.5, py + ph * 0.5, 14.0 * s, CRIMSON);
+        dl.rect_border(
+            (sw - pw) * 0.5,
+            py,
+            pw,
+            ph,
+            15.0 * s,
+            [0.0, 0.0, 0.0, 0.72],
+            1.2 * s,
+            CRIMSON,
+        );
+        dl.text_centered(
+            &mut gfx.atlas,
+            &rec_txt,
+            sw * 0.5,
+            py + ph * 0.5,
+            14.0 * s,
+            CRIMSON,
+        );
     } else if ui.show_debug_hud {
         let hy = lay.top_bar.y + lay.top_bar.h + 6.0 * s;
         let hh = 52.0 * s;
-        dl.rect_border(12.0 * s, hy, sw - 24.0 * s, hh, 12.0 * s, [0.05, 0.05, 0.07, 0.78], 1.0 * s, GLASS_BORDER);
-        dl.text(&mut gfx.atlas, hud_str, 22.0 * s, hy + 21.0 * s, 11.5 * s, WHITE);
+        dl.rect_border(
+            12.0 * s,
+            hy,
+            sw - 24.0 * s,
+            hh,
+            12.0 * s,
+            [0.05, 0.05, 0.07, 0.78],
+            1.0 * s,
+            GLASS_BORDER,
+        );
+        dl.text(
+            &mut gfx.atlas,
+            hud_str,
+            22.0 * s,
+            hy + 21.0 * s,
+            11.5 * s,
+            WHITE,
+        );
         let status_line = format!(
             "Vulkan Native 120Hz UI  |  VF {:.1}fps  |  OIS {} ({:.0}Hz)  |  AF {}",
             measured_fps,
@@ -1198,14 +1358,30 @@ fn draw_camera_ui(
             ois_hz,
             focus_pos.map_or_else(|| "FF".into(), |p| p.to_string()),
         );
-        dl.text(&mut gfx.atlas, &status_line, 22.0 * s, hy + 41.0 * s, 11.0 * s, AMBER);
+        dl.text(
+            &mut gfx.atlas,
+            &status_line,
+            22.0 * s,
+            hy + 41.0 * s,
+            11.0 * s,
+            AMBER,
+        );
 
         // Live compact 64-bin luminance histogram
         let hist_w = 136.0 * s;
         let hist_h = 44.0 * s;
         let hx = sw - hist_w - 16.0 * s;
         let hy2 = hy + hh + 6.0 * s;
-        dl.rect_border(hx, hy2, hist_w, hist_h, 8.0 * s, [0.05, 0.05, 0.07, 0.70], 1.0 * s, GLASS_BORDER);
+        dl.rect_border(
+            hx,
+            hy2,
+            hist_w,
+            hist_h,
+            8.0 * s,
+            [0.05, 0.05, 0.07, 0.70],
+            1.0 * s,
+            GLASS_BORDER,
+        );
         let mut bins = [0u32; 64];
         let mut max_b = 1u32;
         for (i, &c) in histogram.iter().enumerate() {
@@ -1230,7 +1406,15 @@ fn draw_camera_ui(
 
     // 7. Bottom Dark Gradient Backdrop
     let bot_bg_top = lay.lens_bar.y - 16.0 * s;
-    dl.gradient_v(0.0, bot_bg_top, sw, sh - bot_bg_top, 0.0, [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.92]);
+    dl.gradient_v(
+        0.0,
+        bot_bg_top,
+        sw,
+        sh - bot_bg_top,
+        0.0,
+        [0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.92],
+    );
 
     // 8. Floating Focal Lens Pill Bar
     let pills = focal_pills_for_mode(ui);
@@ -1239,7 +1423,16 @@ fn draw_camera_ui(
         let px = (sw - pill_w) * 0.5;
         let py = lay.lens_bar.y;
         let ph = lay.lens_bar.h;
-        dl.rect_border(px, py, pill_w, ph, ph * 0.5, GLASS_BG, 1.0 * s, GLASS_BORDER);
+        dl.rect_border(
+            px,
+            py,
+            pill_w,
+            ph,
+            ph * 0.5,
+            GLASS_BG,
+            1.0 * s,
+            GLASS_BORDER,
+        );
         let cell_w = (pill_w - 12.0 * s) / pills.len() as f32;
         for (i, &fp) in pills.iter().enumerate() {
             let cx = px + 6.0 * s + (i as f32 + 0.5) * cell_w;
@@ -1274,8 +1467,24 @@ fn draw_camera_ui(
         let zw = 68.0 * s;
         let zh = 30.0 * s;
         let zy = lay.lens_bar.y - zh - 10.0 * s;
-        dl.rect_border((sw - zw) * 0.5, zy, zw, zh, 15.0 * s, GLASS_BG, 1.0 * s, AMBER);
-        dl.text_centered(&mut gfx.atlas, &ztxt, sw * 0.5, zy + zh * 0.5, 14.0 * s, AMBER);
+        dl.rect_border(
+            (sw - zw) * 0.5,
+            zy,
+            zw,
+            zh,
+            15.0 * s,
+            GLASS_BG,
+            1.0 * s,
+            AMBER,
+        );
+        dl.text_centered(
+            &mut gfx.atlas,
+            &ztxt,
+            sw * 0.5,
+            zy + zh * 0.5,
+            14.0 * s,
+            AMBER,
+        );
     }
 
     // 9. Pro Mode Parameter Strip + 120fps Precision Ruler Dial
@@ -1306,23 +1515,42 @@ fn draw_camera_ui(
                 2.0 * s,
                 th,
                 1.0 * s,
-                if t == 0 { AMBER } else if major { WHITE } else { WHITE_DIM },
+                if t == 0 {
+                    AMBER
+                } else if major {
+                    WHITE
+                } else {
+                    WHITE_DIM
+                },
             );
         }
         let dial_val = match active_pro {
-            ProParam::Iso => ui.pro.iso.map_or_else(|| format!("ISO AUTO ({iso})"), |v| format!("ISO {v}")),
-            ProParam::Shutter => ui
+            ProParam::Iso => ui
                 .pro
-                .exposure_us
-                .map_or_else(|| format!("S AUTO ({})", format_shutter_speed(exp_us)), format_shutter_speed),
+                .iso
+                .map_or_else(|| format!("ISO AUTO ({iso})"), |v| format!("ISO {v}")),
+            ProParam::Shutter => ui.pro.exposure_us.map_or_else(
+                || format!("S AUTO ({})", format_shutter_speed(exp_us)),
+                format_shutter_speed,
+            ),
             ProParam::Focus => ui
                 .pro
                 .manual_focus_pos
                 .map_or_else(|| "MF AUTO".into(), |v| format!("MF {v}")),
-            ProParam::Wb => ui.pro.wb_kelvin.map_or_else(|| "WB AUTO".into(), |v| format!("WB {v}K")),
+            ProParam::Wb => ui
+                .pro
+                .wb_kelvin
+                .map_or_else(|| "WB AUTO".into(), |v| format!("WB {v}K")),
             ProParam::Ev => format!("EV {:+.2}", ui.pro.ev_bias),
         };
-        dl.text_centered(&mut gfx.atlas, &dial_val, d_cx, lay.pro_dial.y + 13.0 * s, 12.0 * s, AMBER);
+        dl.text_centered(
+            &mut gfx.atlas,
+            &dial_val,
+            d_cx,
+            lay.pro_dial.y + 13.0 * s,
+            12.0 * s,
+            AMBER,
+        );
 
         // 6 Pro parameter pills
         dl.rect_border(
@@ -1337,24 +1565,57 @@ fn draw_camera_ui(
         );
         let cw = lay.pro_bar.w / 6.0;
         let items = [
-            ("ISO", ui.pro.iso.map_or("AUTO".into(), |v| v.to_string()), active_pro == ProParam::Iso),
-            ("快门", ui.pro.exposure_us.map_or("AUTO".into(), format_shutter_speed), active_pro == ProParam::Shutter),
-            ("对焦", ui.pro.manual_focus_pos.map_or("AF".into(), |v| v.to_string()), active_pro == ProParam::Focus),
-            ("色温", ui.pro.wb_kelvin.map_or("AWB".into(), |v| format!("{v}K")), active_pro == ProParam::Wb),
-            ("EV", format!("{:+.1}", ui.pro.ev_bias), active_pro == ProParam::Ev),
+            (
+                "ISO",
+                ui.pro.iso.map_or("AUTO".into(), |v| v.to_string()),
+                active_pro == ProParam::Iso,
+            ),
+            (
+                "快门",
+                ui.pro
+                    .exposure_us
+                    .map_or("AUTO".into(), format_shutter_speed),
+                active_pro == ProParam::Shutter,
+            ),
+            (
+                "对焦",
+                ui.pro
+                    .manual_focus_pos
+                    .map_or("AF".into(), |v| v.to_string()),
+                active_pro == ProParam::Focus,
+            ),
+            (
+                "色温",
+                ui.pro.wb_kelvin.map_or("AWB".into(), |v| format!("{v}K")),
+                active_pro == ProParam::Wb,
+            ),
+            (
+                "EV",
+                format!("{:+.1}", ui.pro.ev_bias),
+                active_pro == ProParam::Ev,
+            ),
             (
                 "格式",
                 match ui.pro.still_format {
                     StillFormat::Jpeg => "JPG".into(),
                     StillFormat::RawPlusJpeg => "RAW+".into(),
                     StillFormat::DngRaw => "DNG".into(),
+                    StillFormat::Heif8 => "HEIF".into(),
+                    StillFormat::Heif10 => "HE10".into(),
                 },
                 ui.pro.still_format != StillFormat::Jpeg,
             ),
         ];
         for (i, (title, val, sel)) in items.iter().enumerate() {
             let cx = lay.pro_bar.x + (i as f32 + 0.5) * cw;
-            dl.text_centered(&mut gfx.atlas, title, cx, lay.pro_bar.y + 13.0 * s, 10.5 * s, WHITE_DIM);
+            dl.text_centered(
+                &mut gfx.atlas,
+                title,
+                cx,
+                lay.pro_bar.y + 13.0 * s,
+                10.5 * s,
+                WHITE_DIM,
+            );
             dl.text_centered(
                 &mut gfx.atlas,
                 val,
@@ -1378,7 +1639,11 @@ fn draw_camera_ui(
             let dist = (i as f32 - mode_scroll).abs();
             let alpha = (1.0 - dist * 0.28).clamp(0.20, 1.0);
             let active = m == ui.mode;
-            let col = if active { AMBER } else { [1.0, 1.0, 1.0, alpha * 0.82] };
+            let col = if active {
+                AMBER
+            } else {
+                [1.0, 1.0, 1.0, alpha * 0.82]
+            };
             dl.text_centered(
                 &mut gfx.atlas,
                 m.label(),
@@ -1409,7 +1674,16 @@ fn draw_camera_ui(
                 [1.0, 1.0, 1.0, 0.45],
             );
         } else {
-            dl.rect_border(tb.x, tb.y, tb.w, tb.h, 14.0 * s, GLASS_BG, 1.5 * s, GLASS_BORDER);
+            dl.rect_border(
+                tb.x,
+                tb.y,
+                tb.w,
+                tb.h,
+                14.0 * s,
+                GLASS_BG,
+                1.5 * s,
+                GLASS_BORDER,
+            );
         }
     }
 
@@ -1420,7 +1694,11 @@ fn draw_camera_ui(
     dl.circle_border(scx, scy, outer_r, [0.0, 0.0, 0.0, 0.25], 3.5 * s, WHITE);
 
     let is_vid = ui.is_video_shutter();
-    let inner_col = if is_vid || rec_morph > 0.05 { CRIMSON } else { WHITE };
+    let inner_col = if is_vid || rec_morph > 0.05 {
+        CRIMSON
+    } else {
+        WHITE
+    };
     let base_r = 31.0 * s * shutter_scale;
     let half_sz = base_r * (1.0 - 0.42 * rec_morph);
     let corner_r = half_sz * (1.0 - 0.68 * rec_morph);
@@ -1435,7 +1713,14 @@ fn draw_camera_ui(
 
     // Right: Flip Camera (or Video Snapshot while recording)
     let fb = lay.flip_btn;
-    dl.circle_border(fb.cx(), fb.cy(), fb.w * 0.5, GLASS_BG, 1.2 * s, GLASS_BORDER);
+    dl.circle_border(
+        fb.cx(),
+        fb.cy(),
+        fb.w * 0.5,
+        GLASS_BG,
+        1.2 * s,
+        GLASS_BORDER,
+    );
     if ui.recording {
         dl.circle(fb.cx(), fb.cy(), 14.0 * s, WHITE);
     } else {
@@ -1444,17 +1729,53 @@ fn draw_camera_ui(
 
     // 12. Countdown Overlay, Shutter Flash & Toast
     if let Some(n) = countdown {
-        dl.text_centered(&mut gfx.atlas, &n.to_string(), lay.vf.cx(), lay.vf.cy(), 84.0 * s, WHITE);
+        dl.text_centered(
+            &mut gfx.atlas,
+            &n.to_string(),
+            lay.vf.cx(),
+            lay.vf.cy(),
+            84.0 * s,
+            WHITE,
+        );
     }
     if flash_alpha > 0.01 {
-        dl.rect(lay.vf.x, lay.vf.y, lay.vf.w, lay.vf.h, vf_radius, [1.0, 1.0, 1.0, flash_alpha]);
+        dl.rect(
+            lay.vf.x,
+            lay.vf.y,
+            lay.vf.w,
+            lay.vf.h,
+            vf_radius,
+            [1.0, 1.0, 1.0, flash_alpha],
+        );
     }
     if let Some(msg) = toast {
         let tw = gfx.atlas.measure_width(msg, 13.5 * s) + 30.0 * s;
         let th = 34.0 * s;
-        let ty = lay.top_bar.y + lay.top_bar.h + if ui.show_debug_hud { 66.0 * s } else { 10.0 * s };
-        dl.rect_border((sw - tw) * 0.5, ty, tw, th, 17.0 * s, [0.08, 0.08, 0.10, 0.86], 1.0 * s, GLASS_BORDER);
-        dl.text_centered(&mut gfx.atlas, msg, sw * 0.5, ty + th * 0.5, 13.5 * s, WHITE);
+        let ty = lay.top_bar.y
+            + lay.top_bar.h
+            + if ui.show_debug_hud {
+                66.0 * s
+            } else {
+                10.0 * s
+            };
+        dl.rect_border(
+            (sw - tw) * 0.5,
+            ty,
+            tw,
+            th,
+            17.0 * s,
+            [0.08, 0.08, 0.10, 0.86],
+            1.0 * s,
+            GLASS_BORDER,
+        );
+        dl.text_centered(
+            &mut gfx.atlas,
+            msg,
+            sw * 0.5,
+            ty + th * 0.5,
+            13.5 * s,
+            WHITE,
+        );
     }
 }
 
@@ -1476,7 +1797,11 @@ fn draw_top_pill(
         pw,
         ph,
         13.0 * s,
-        if active { [1.0, 0.72, 0.0, 0.20] } else { [0.12, 0.12, 0.14, 0.65] },
+        if active {
+            [1.0, 0.72, 0.0, 0.20]
+        } else {
+            [0.12, 0.12, 0.14, 0.65]
+        },
         1.0 * s,
         if active { AMBER } else { GLASS_BORDER },
     );

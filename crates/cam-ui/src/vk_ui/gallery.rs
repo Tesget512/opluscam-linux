@@ -10,9 +10,7 @@
 //!   scrubber, EXIF info sheet, video playback launcher, and safe 2-tap delete.
 
 use crate::vk_ui::gfx::{DrawList, VulkanUiRenderer};
-use crate::vk_ui::turbojpeg::{
-    decode_media_image, decode_media_thumb, DecodedRgba, MediaItem,
-};
+use crate::vk_ui::turbojpeg::{decode_media_image, decode_media_thumb, DecodedRgba, MediaItem};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -369,12 +367,7 @@ impl VkGallery {
                     if let Some(buf) = rgba {
                         let slot = self.allocate_thumb_slot();
                         if gfx
-                            .upload_rgba_texture(
-                                slot,
-                                FILMSTRIP_THUMB_PX,
-                                FILMSTRIP_THUMB_PX,
-                                &buf,
-                            )
+                            .upload_rgba_texture(slot, FILMSTRIP_THUMB_PX, FILMSTRIP_THUMB_PX, &buf)
                             .is_ok()
                         {
                             self.lru_clock += 1;
@@ -559,8 +552,8 @@ impl VkGallery {
         }
         let cell = 58.0 * scale;
         let offset_cells = ((x - sw * 0.5) / cell).round() as isize;
-        let target = (self.index as isize + offset_cells)
-            .clamp(0, (self.items.len() - 1) as isize) as usize;
+        let target =
+            (self.index as isize + offset_cells).clamp(0, (self.items.len() - 1) as isize) as usize;
         if target != self.index {
             self.index = target;
             self.reset_view_transform();
@@ -670,14 +663,14 @@ impl VkGallery {
         }
         self.reset_view_transform();
         self.prefetch_around_current();
-        self.toast = Some(("已删除".into(), Instant::now() + Duration::from_millis(1400)));
+        self.toast = Some((
+            "已删除".into(),
+            Instant::now() + Duration::from_millis(1400),
+        ));
     }
 
     fn launch_video_player(path: &Path) {
-        for (cmd, args) in [
-            ("mpv", vec!["--fs", "--hwdec=auto"]),
-            ("xdg-open", vec![]),
-        ] {
+        for (cmd, args) in [("mpv", vec!["--fs", "--hwdec=auto"]), ("xdg-open", vec![])] {
             let mut c = Command::new(cmd);
             c.args(&args)
                 .arg(path)
@@ -698,7 +691,14 @@ impl VkGallery {
     }
 
     /// Draws the entire 120fps GPU gallery into `dl`.
-    pub fn draw(&mut self, dl: &mut DrawList, gfx: &mut VulkanUiRenderer, sw: f32, sh: f32, scale: f32) {
+    pub fn draw(
+        &mut self,
+        dl: &mut DrawList,
+        gfx: &mut VulkanUiRenderer,
+        sw: f32,
+        sh: f32,
+        scale: f32,
+    ) {
         let dismiss_frac = (self.dismiss_y / (sh * 0.45)).clamp(0.0, 1.0);
         let bg_alpha = (1.0 - dismiss_frac * 0.85).clamp(0.15, 1.0);
         dl.rect(0.0, 0.0, sw, sh, 0.0, [0.0, 0.0, 0.0, bg_alpha]);
@@ -780,7 +780,13 @@ impl VkGallery {
                     2.0 * scale,
                     [1.0, 1.0, 1.0, 0.90],
                 );
-                dl.icon(base_cx + 2.0 * scale, base_cy, 30.0 * scale, 5, [1.0, 1.0, 1.0, 0.96]);
+                dl.icon(
+                    base_cx + 2.0 * scale,
+                    base_cy,
+                    30.0 * scale,
+                    5,
+                    [1.0, 1.0, 1.0, 0.96],
+                );
             }
         }
 
@@ -790,7 +796,15 @@ impl VkGallery {
 
         // Top floating gradient + glass header
         let top_h = 84.0 * scale;
-        dl.gradient_v(0.0, 0.0, sw, top_h + 24.0 * scale, 0.0, [0.0, 0.0, 0.0, 0.78], [0.0, 0.0, 0.0, 0.0]);
+        dl.gradient_v(
+            0.0,
+            0.0,
+            sw,
+            top_h + 24.0 * scale,
+            0.0,
+            [0.0, 0.0, 0.0, 0.78],
+            [0.0, 0.0, 0.0, 0.0],
+        );
         let btn_y = 46.0 * scale;
         dl.circle_border(
             36.0 * scale,
@@ -803,7 +817,14 @@ impl VkGallery {
         dl.icon(36.0 * scale, btn_y, 22.0 * scale, 1, [1.0, 1.0, 1.0, 0.96]);
 
         let counter = format!("{} / {}", self.index + 1, self.items.len());
-        dl.text_centered(&mut gfx.atlas, &counter, sw * 0.5, btn_y, 16.0 * scale, [1.0, 1.0, 1.0, 0.96]);
+        dl.text_centered(
+            &mut gfx.atlas,
+            &counter,
+            sw * 0.5,
+            btn_y,
+            16.0 * scale,
+            [1.0, 1.0, 1.0, 0.96],
+        );
 
         dl.circle_border(
             sw - 36.0 * scale,
@@ -835,7 +856,15 @@ impl VkGallery {
 
         // Bottom gradient + 120fps GPU filmstrip scrubber + action bar
         let bot_h = 166.0 * scale;
-        dl.gradient_v(0.0, sh - bot_h, sw, bot_h, 0.0, [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.86]);
+        dl.gradient_v(
+            0.0,
+            sh - bot_h,
+            sw,
+            bot_h,
+            0.0,
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.86],
+        );
 
         let strip_cy = sh - 108.0 * scale;
         let cell = 56.0 * scale;
@@ -887,7 +916,11 @@ impl VkGallery {
         let act_y = sh - 38.0 * scale;
         dl.text_centered(
             &mut gfx.atlas,
-            if self.show_info { "隐藏详情" } else { "照片详情" },
+            if self.show_info {
+                "隐藏详情"
+            } else {
+                "照片详情"
+            },
             sw * 0.22,
             act_y,
             14.0 * scale,

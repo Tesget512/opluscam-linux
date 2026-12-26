@@ -15,7 +15,7 @@ use cam_backend::{
 use cam_core::{
     AeState, AspectRatio, AwbController, CameraMode, CameraProfile, CameraRole, DeviceProfile,
     FlashMode, FocalPreset, FrameStats, HybridAfController, HybridAfPhase, PhotoStyle, RawFrame,
-    SensorCalibration, StillFormat, StreamIntent, VideoCodec, VideoProfile,
+    SensorCalibration, StillFormat, StreamIntent, VideoProfile,
 };
 use cam_isp::{IspConfig, LensShadingGrid};
 use cam_photo::capture::{
@@ -336,28 +336,39 @@ impl AsyncStillWorker {
             }
         }
 
-        let req = CaptureRequest {
-            camera: &cam,
-            device_name: &device_name,
-            mode,
-            format,
-            jpeg_quality: 94,
-            isp_config: &cfg,
-            calibration: &calibration,
-            enable_hdr: hdr_enabled,
-            hdr_strength,
-            rotation_cw: rot,
-            aspect,
-        };
-        let pipeline = StillCapturePipeline::new();
-        match pipeline.process_and_save(&frames, &req, &out_dir, &stem) {
+        let mut req = CaptureRequest::standard(device_name, mode, format, aspect, cfg);
+        req.reference_index = ref_index;
+        req.enable_local_tone_map = hdr_enabled && !matches!(mode, CameraMode::Pro);
+        req.tone_lut = Some(if mode == CameraMode::Pro {
+            calibration.master_tone_lut()
+        } else {
+            calibration.photo_tone_lut()
+        });
+        req.dng_color_matrix1 = Some(calibration.dng_color_matrix_d65());
+        req.exif_extra = exif_extra;
+
+        match StillCapturePipeline::execute(&cam, &frames, &req) {
             Ok(art) => {
-                if let Some(p) = art.jpeg_path {
-                    let thumb = Some(SquareThumbRgba {
+                let mut saved_jpg: Option<PathBuf> = None;
+                if let Some(dng) = &art.dng_bytes {
+                    let _ = fs::write(out_dir.join(format!("{stem}.dng")), dng);
+                }
+                if let Some(jpg) = &art.jpeg_bytes {
+                    let p = out_dir.join(format!("{stem}.jpg"));
+                    if fs::write(&p, jpg).is_ok() {
+                        saved_jpg = Some(p);
+                    }
+                }
+                let thumb = art
+                    .thumb_rgba8
+                    .as_ref()
+                    .map(|(w, h, rgba)| SquareThumbRgba {
                         size: 128,
-                        rgba8: make_square_thumb(&art.rgba8, art.width, art.height, 128),
+                        rgba8: make_square_thumb(rgba, *w, *h, 128),
                     });
+                if let Some(p) = saved_jpg {
                     let tag = match mode {
+                        CameraMode::Night => format!("夜景 {}帧HDR 已保存", art.frames_merged),
                         CameraMode::HiRes => format!("{hires_tag} 超清已保存"),
                         _ if want_dng => "RAW+JPG 已保存".into(),
                         _ if art.frames_merged > 1 => {
@@ -804,8 +815,7 @@ impl CameraRuntime {
             } else {
                 PhotoStyle::Flagship
             },
-            skip_stats: false,
-            emit_nv12: false,
+            ..IspConfig::default()
         }
     }
 
@@ -863,7 +873,9 @@ impl CameraRuntime {
         let mut best_shake = f32::MAX;
 
         if mode == CameraMode::Night && !is_manual {
-            let _ = event_tx.send(WorkerEvent::Toast("夜景 8帧HDR+ 融合中，请拿稳手机…".into()));
+            let _ = event_tx.send(WorkerEvent::Toast(
+                "夜景 8帧HDR+ 融合中，请拿稳手机…".into(),
+            ));
             for f in self.zsl_ring.take_fresh_best(2, exp_w, exp_h) {
                 let prod = (f.exposure_us.max(1) as f64) * (f.analogue_gain.max(1.0) as f64);
                 let ratio = prod / base_exp_prod.max(1.0);
@@ -1025,7 +1037,10 @@ impl CameraRuntime {
         if let Some(rec) = self.recorder.take() {
             let path = self.rec_output_path.take();
             let thumb = self.rec_first_thumb.take();
-            self.rec_started_at = None;
+            let elapsed = self
+                .rec_started_at
+                .take()
+                .map_or(0.0, |t| t.elapsed().as_secs_f32());
             let _ = event_tx.send(WorkerEvent::RecordingState(false));
             match rec.finish() {
                 Ok(summary) => {
@@ -1035,7 +1050,7 @@ impl CameraRuntime {
                     }
                     let _ = event_tx.send(WorkerEvent::Toast(format!(
                         "录像已保存 ({}帧 {:.1}s)",
-                        summary.frames_written, summary.duration_secs
+                        summary.frames_written, elapsed
                     )));
                 }
                 Err(e) => {
@@ -1058,8 +1073,12 @@ impl CameraRuntime {
         let stem = timestamp_stem("VID");
         let path = media_dir().join(format!("{stem}.mp4"));
         let opts = LiveVideoOptions {
-            profile: vp,
-            enable_audio: self.state.audio_enabled && self.state.mode != CameraMode::Timelapse,
+            width: vp.width,
+            height: vp.height,
+            fps: vp.fps,
+            bitrate_bps: vp.bitrate_bps,
+            codec: vp.codec,
+            with_audio: self.state.audio_enabled && self.state.mode != CameraMode::Timelapse,
             rotation_deg,
         };
 
@@ -1098,7 +1117,11 @@ impl CameraRuntime {
         };
         match recorder_res {
             Ok(rec) => {
-                let aud = if rec.audio_recorded() { "" } else { " (静音)" };
+                let aud = if rec.audio_recorded() {
+                    ""
+                } else {
+                    " (静音)"
+                };
                 let mode_tag = rec.mode_label();
                 self.recorder = Some(rec);
                 self.rec_output_path = Some(path);
@@ -1424,9 +1447,9 @@ pub fn spawn_vk_camera_worker(
                                             if let Some(&(fd, _)) = dmabuf_fds.get(slot) {
                                                 let pts_us =
                                                     started_at.elapsed().as_micros() as u64;
-                                                match encoder.submit_dmabuf_slot(
-                                                    slot, fd, bytesused, pts_us,
-                                                ) {
+                                                match encoder
+                                                    .submit_dmabuf_slot(slot, fd, bytesused, pts_us)
+                                                {
                                                     Ok(()) => rec_pushed = true,
                                                     Err(e) => rec_push_err = Some(e),
                                                 }
@@ -1455,9 +1478,9 @@ pub fn spawn_vk_camera_worker(
                                             if let Some(&(fd, _)) = dmabuf_fds.get(slot) {
                                                 let pts_us =
                                                     started_at.elapsed().as_micros() as u64;
-                                                match encoder.submit_dmabuf_slot(
-                                                    slot, fd, bytesused, pts_us,
-                                                ) {
+                                                match encoder
+                                                    .submit_dmabuf_slot(slot, fd, bytesused, pts_us)
+                                                {
                                                     Ok(()) => rec_pushed = true,
                                                     Err(e) => rec_push_err = Some(e),
                                                 }
@@ -1572,7 +1595,8 @@ pub fn spawn_vk_camera_worker(
                         let dr_ratio = (out.stats.p96_luma / out.stats.mean_luma.max(0.02)) - 2.2;
                         let target_hdr =
                             (dr_ratio * 0.35 + out.stats.clipped_fraction * 2.5).clamp(0.0, 0.85);
-                        rt.hdr_preview_strength = rt.hdr_preview_strength * 0.85 + target_hdr * 0.15;
+                        rt.hdr_preview_strength =
+                            rt.hdr_preview_strength * 0.85 + target_hdr * 0.15;
                     } else {
                         rt.hdr_preview_strength = 0.0;
                     }

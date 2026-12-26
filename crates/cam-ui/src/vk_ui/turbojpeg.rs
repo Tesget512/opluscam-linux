@@ -235,7 +235,13 @@ fn decode_jpeg_turbo(bytes: &[u8], max_edge: u32) -> Option<(Vec<u8>, u32, u32, 
         if rc != 0 {
             return None;
         }
-        Some((rgba, dst_w as u32, dst_h as u32, orig_w as u32, orig_h as u32))
+        Some((
+            rgba,
+            dst_w as u32,
+            dst_h as u32,
+            orig_w as u32,
+            orig_h as u32,
+        ))
     }
 }
 
@@ -416,7 +422,9 @@ pub fn decode_media_image(path: &Path, is_video: bool, max_edge: u32) -> Option<
 /// Decodes a small square thumbnail (`thumb_px x thumb_px`) at maximum speed.
 pub fn decode_media_thumb(path: &Path, is_video: bool, thumb_px: u32) -> Option<Vec<u8>> {
     let img = decode_media_image(path, is_video, thumb_px.max(160))?;
-    Some(make_square_thumb(&img.rgba8, img.width, img.height, thumb_px))
+    Some(make_square_thumb(
+        &img.rgba8, img.width, img.height, thumb_px,
+    ))
 }
 
 #[allow(dead_code)]
