@@ -469,8 +469,12 @@ fn main(
                 let gx_v = abs(gr - gl);
                 let gy_v = abs(gb - gt);
                 let lap = abs(4.0 * g0 - gl - gr - gt - gb) * 0.5;
-                let iso_g = max(f32(params.nv12_layout.w) * 0.01, 1.0);
-                let noise_floor = 0.008 + 0.0045 * sqrt(iso_g * digital);
+                // Luminance-aware Poisson shot-noise coring: scales with sqrt(g0 * iso)
+                // so real dim-room optical edges survive at ISO 6400 instead of zeroing out.
+                let iso_g = clamp(f32(params.nv12_layout.w) * 0.01, 1.0, 64.0);
+                let noise_floor = 0.0025
+                    + 0.0038 * sqrt(max(g0, 0.004) * iso_g)
+                    + 0.0008 * sqrt(iso_g);
                 let raw_e = max(0.0, (gx_v + gy_v + lap) - noise_floor);
                 let energy = min(raw_e * raw_e * 65536.0 + raw_e * 2048.0, 65535.0);
                 atomicAdd(&wg_sharp, u32(energy));

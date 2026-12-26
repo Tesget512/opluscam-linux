@@ -25,7 +25,7 @@ use crate::state::CameraUiState;
 use crate::viewfinder::{DmabufFrameDesc, ViewfinderTransport};
 use cam_backend::{
     CameraBackend, CaptureControls, EisTransform, GyroEisController, GyroEisFilter,
-    MockReplayBackend, MockSceneConfig, QrtrOisController, StreamFormat, V4l2McBackend,
+    MockReplayBackend, MockSceneConfig, OisMode, QrtrOisController, StreamFormat, V4l2McBackend,
 };
 use cam_core::{
     AeState, AspectRatio, AwbController, CameraMode, CameraProfile, CameraRole, ColorFilter,
@@ -1056,7 +1056,13 @@ impl CameraRuntime {
         self.active_role = role;
         self.active_intent = actual_intent;
         self.active_stream_fmt = fmt;
-        // Engage native SLPI AK7322C 200Hz hardware OIS closed-loop whenever RearMain (IMX766) is active.
+        // Engage native SLPI AK7322C 2 kHz hardware OIS closed-loop whenever RearMain (IMX766)
+        // is active, switching dynamically between Still (Photo/Night) and Movie (Video) profiles.
+        self.ois.set_mode(if self.state.is_video_shutter() {
+            OisMode::Movie
+        } else {
+            OisMode::Still
+        });
         self.ois.set_enabled(role == CameraRole::RearMain);
         self.ae = AeState::new(cam.max_analogue_gain_for_intent(actual_intent));
         if self.state.mode == CameraMode::Night {
@@ -1440,13 +1446,13 @@ impl CameraRuntime {
         } else if matches!(mode, CameraMode::Pro) {
             0.25
         } else if mode == CameraMode::Night {
-            0.90
+            0.92
         } else if need_hi_bracket {
-            0.78
+            0.85
         } else if self.ae.analogue_gain >= 8.0 {
-            0.68
+            0.78
         } else {
-            0.50
+            0.68
         };
 
         let job = AsyncStillJob {
@@ -4724,13 +4730,20 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
                     }
 
                     // Non-destructively mirror HUD & recording timer when DPMS-off pauses
-                    // the Wayland frame clock (does not steal DMA-BUF frames from tick cb).
-                    if let Ok(guard) = latest_frame_ctrl.lock() {
-                        if let Some(frame) = guard.as_ref() {
-                            debug_hud_ctrl.set_text(&frame.hud);
-                            if frame.recording {
-                                let s = frame.rec_elapsed_secs;
-                                rec_timer_ctrl.set_text(&format!("● {:02}:{:02}", s / 60, s % 60));
+                    // the Wayland frame clock (skip locking/relayout when HUD is hidden!).
+                    let hud_visible = debug_hud_ctrl.is_visible();
+                    let rec_visible = rec_timer_ctrl.is_visible();
+                    if hud_visible || rec_visible {
+                        if let Ok(guard) = latest_frame_ctrl.try_lock() {
+                            if let Some(frame) = guard.as_ref() {
+                                if hud_visible {
+                                    debug_hud_ctrl.set_text(&frame.hud);
+                                }
+                                if frame.recording {
+                                    let s = frame.rec_elapsed_secs;
+                                    rec_timer_ctrl
+                                        .set_text(&format!("● {:02}:{:02}", s / 60, s % 60));
+                                }
                             }
                         }
                     }

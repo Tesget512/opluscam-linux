@@ -286,8 +286,8 @@ fn main(
     if (valid) {
         let is_master = (params.flags & 32u) != 0u;
         let eff_gain = max(params.tuning_params.w, 1.0);
-        let style_sharp = select(1.0, 0.62, is_master);
-        let sharp_str = params.wb_gains.w * style_sharp * clamp(1.15 - 0.16 * log2(eff_gain), 0.35, 1.0);
+        let style_sharp = select(1.0, 0.65, is_master);
+        let sharp_str = params.wb_gains.w * style_sharp * clamp(1.18 - 0.14 * log2(eff_gain), 0.48, 1.05);
         if (sharp_str > 0.02 && in_bounds) {
             let dim_x = select(params.dst_width, params.dst_height, is_rot90);
             let dim_y = select(params.dst_height, params.dst_width, is_rot90);
@@ -304,12 +304,12 @@ fn main(
             let l_b = tile_luma[ly_p * 16u + lid.x];
             let avg_n = 0.25 * (l_l + l_r + l_t + l_b);
             let diff = tile_g - avg_n;
-            // Gain-adaptive coring: only sharpen genuine optical edges, never high-ISO grain.
-            let coring = 0.004 + 0.0045 * sqrt(eff_gain) * (0.5 + params.tuning_params.y);
+            // Gain-adaptive coring: restore crisp optical edges without amplifying grain.
+            let coring = 0.003 + 0.0022 * sqrt(min(eff_gain, 64.0)) * (0.4 + 0.6 * params.tuning_params.y);
             if (abs(diff) > coring) {
-                let dark_gate = smoothstep(0.020, 0.090, tile_g);
-                let boost = clamp(diff * sharp_str * 1.25 * dark_gate, -0.15, 0.15);
-                let scale = clamp(1.0 + boost / max(tile_g, 0.025), 0.74, 1.32);
+                let dark_gate = smoothstep(0.015, 0.075, tile_g);
+                let boost = clamp(diff * sharp_str * 1.35 * dark_gate, -0.18, 0.18);
+                let scale = clamp(1.0 + boost / max(tile_g, 0.025), 0.72, 1.36);
                 rgb = rgb * scale;
             }
         }

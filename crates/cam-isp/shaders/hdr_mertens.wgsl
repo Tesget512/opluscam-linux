@@ -147,7 +147,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // 3 virtual exposures covering extreme backlight + dim indoor rooms smoothly.
         let s0 = select(0.32, 0.48, is_master);
         let s1 = 1.0;
-        let lift_ev = select(1.45 + 1.80 * hdr, 0.55 + 0.85 * hdr, is_master);
+        let lift_ev = select(1.85 + 1.75 * hdr, 0.70 + 0.90 * hdr, is_master);
         let s2 = exp2(lift_ev);
 
         let e0 = perceptual_encode(y_avg * s0);
@@ -157,15 +157,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // Mertens well-exposedness bell curve centered at perceptual mid-grey (0.50).
         let d0 = (e0 - 0.52) / 0.24;
         let d1 = (e1 - 0.50) / 0.24;
-        let d2 = (e2 - 0.50) / 0.25;
+        let d2 = (e2 - 0.50) / 0.28;
         var w0 = exp(-0.5 * d0 * d0) * (0.30 + 0.45 * local_c);
         var w1 = exp(-0.5 * d1 * d1) * (0.35 + 0.45 * local_c);
-        var w2 = exp(-0.5 * d2 * d2) * (0.30 + 0.45 * local_c);
+        var w2 = exp(-0.5 * d2 * d2) * (0.35 + 0.45 * local_c);
 
-        // Anchor true deep blacks (< 0.2% linear reflectance) so OLED blacks stay rich and crisp,
-        // while lifting genuine dim indoor walls (0.6%..8% linear) cleanly with zero fog.
-        let black_anchor = smoothstep(0.0010, 0.0065, y_avg);
-        w2 = w2 * (0.14 + 0.86 * black_anchor) * (0.20 + 0.80 * hdr);
+        // Anchor true deep blacks (< 0.15% linear reflectance) so OLED blacks stay rich,
+        // while lifting backlit indoor foregrounds cleanly (no double `hdr` attenuation).
+        let black_anchor = smoothstep(0.0008, 0.0045, y_avg);
+        let shadow_pref = 1.0 + select(1.35, 0.45, is_master) * (1.0 - smoothstep(0.14, 0.42, e1));
+        w2 = w2 * (0.18 + 0.82 * black_anchor) * shadow_pref;
 
         // Prioritize highlight rescue exposure on bright screens, lamps & sunlit skies.
         let hi_boost = 1.0 + 3.2 * hdr * smoothstep(0.55, 1.35, y_avg);

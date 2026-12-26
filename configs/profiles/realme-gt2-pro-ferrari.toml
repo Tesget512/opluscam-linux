@@ -89,10 +89,10 @@ max_gain = 64.0
 [cameras.focus]
 min_position = 0
 max_position = 1023
-default_position = 260
+default_position = 185
 coarse_step = 48
 fine_step = 12
-settle_frames = 2
+settle_frames = 3
 
 [[cameras]]
 id = "rear_ultrawide"

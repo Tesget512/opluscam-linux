@@ -151,22 +151,27 @@ impl AwbController {
     /// gain-adaptive chroma saturation (`effective_gain = analogue_gain * digital_gain`).
     pub fn update_with_gain(&mut self, stats: &FrameStats, is_video: bool, effective_gain: f32) {
         const LOCUS_BAND: f32 = 0.08;
-        const ZONE_FLOOR: f32 = 4.0 / 1023.0;
         const SHOWN_CT_TARGET: f32 = 5500.0;
-        const KEEP_WARM: f32 = 0.42;
+        const KEEP_WARM: f32 = 0.28;
 
+        // Adaptive noise floor: reject dark ISO-6400 shadow zones so sensor read/shot
+        // noise never biases backlit daylight rooms warm (causing cyan-green window tint).
+        let zone_floor = (0.005 + 0.0012 * effective_gain.max(1.0).sqrt()).min(0.032);
         let speed = if is_video { 0.08_f32 } else { 0.22_f32 };
         let mut sum = [0.0_f64; 3];
         let mut fallback = [0.0_f64; 3];
 
         if !stats.zone_rgb.is_empty() && stats.zone_rgb.len() == stats.zone_counts.len() {
             for (rgb, &cnt) in stats.zone_rgb.iter().zip(&stats.zone_counts) {
-                if cnt == 0 || rgb[1] < ZONE_FLOOR {
+                if cnt == 0 || rgb[1] < zone_floor {
                     continue;
                 }
                 let rg = rgb[0] / rgb[1];
                 let bg = rgb[2] / rgb[1];
-                let weight = cnt as f64;
+                // Weight brighter neutral zones higher (Chromatix bright-neutral weighting)
+                // so a sunlit window curtain or white ceiling anchors CCT over dim warm wood.
+                let luma_w = 0.25 + (rgb[1].clamp(0.0, 0.90) as f64).sqrt() * 2.4;
+                let weight = (cnt as f64) * luma_w;
                 fallback[0] += rgb[0] as f64 * weight;
                 fallback[1] += rgb[1] as f64 * weight;
                 fallback[2] += rgb[2] as f64 * weight;
@@ -731,6 +736,15 @@ pub struct AfCalibration {
 }
 
 impl AfCalibration {
+    /// Returns a true hyperfocal / medium-far safe DAC (~1.5m to infinity on IMX766 f/1.8)
+    /// rather than `middle_dac` (which is a ~45-50 cm close-up factory test chart distance).
+    pub fn hyperfocal_dac(&self) -> u32 {
+        let mid_delta = self.middle_dac.saturating_sub(self.infinity_dac);
+        self.infinity_dac
+            .saturating_add(mid_delta / 3)
+            .clamp(self.infinity_dac, self.macro_dac)
+    }
+
     pub fn from_profile(profile: &FocusProfile, eeprom: Option<EepromAfCalib>) -> Self {
         let is_12bit = profile.max_position > 1500;
         let scale = if is_12bit { 4 } else { 1 };
@@ -849,7 +863,7 @@ pub struct HybridAfController {
 
 impl HybridAfController {
     pub fn new(cal: AfCalibration) -> Self {
-        let start = cal.middle_dac.clamp(cal.infinity_dac, cal.macro_dac);
+        let start = cal.hyperfocal_dac();
         Self {
             cal,
             phase: HybridAfPhase::Idle,
@@ -1018,8 +1032,10 @@ impl HybridAfController {
             return 0;
         }
         let dist = target.abs_diff(self.current_pos);
+        // On live RMX3301 (settle_frames = 3), small steps still wait 2 frames to clear
+        // CAMSS 4-buffer latency while large coarse jumps wait the full 3 frames.
         if dist <= self.cal.coarse_step {
-            self.cal.settle_frames.min(1)
+            self.cal.settle_frames.saturating_sub(1).max(1)
         } else {
             self.cal.settle_frames
         }
@@ -1120,12 +1136,16 @@ impl HybridAfController {
         };
         // Low-light / flat-contrast safety guard: never lock at extreme close-up macro
         // (e.g. DAC 843 = 5cm) on a noisy dark room curve without a strong unmistakable peak.
+        // Fall back to true hyperfocal (~1.5m..infinity) rather than 50cm `middle_dac`.
         if !self.is_macro_mode {
-            let safe_hyperfocal = self.cal.middle_dac.clamp(self.range_lo, self.range_hi);
-            let macro_guard = self.cal.middle_dac.saturating_add(220);
+            let safe_hyperfocal = self
+                .cal
+                .hyperfocal_dac()
+                .clamp(self.range_lo, self.range_hi);
+            let macro_guard = self.cal.middle_dac.saturating_add(200);
             if self.best_sharpness <= 1e-4
-                || peak_ratio < 1.12
-                || (peak > macro_guard && peak_ratio < 1.45)
+                || peak_ratio < 1.07
+                || (peak > macro_guard && peak_ratio < 1.32)
             {
                 peak = safe_hyperfocal;
             }
@@ -1672,9 +1692,42 @@ mod tests {
                 (pos as i32 - true_peak as i32).abs()
             );
             assert!(
-                frames <= 32,
+                frames <= 44,
                 "golden-section AF should converge rapidly (peak={true_peak} took {frames} frames)"
             );
         }
+    }
+
+    #[test]
+    fn low_light_flat_contrast_falls_back_to_hyperfocal_not_closeup_middle() {
+        let prof = FocusProfile {
+            min_position: 0,
+            max_position: 1023,
+            default_position: 185,
+            coarse_step: 48,
+            fine_step: 12,
+            settle_frames: 3,
+        };
+        let eeprom = EepromAfCalib {
+            infinity_dac: 147,
+            macro_dac: 875,
+            middle_dac: Some(260),
+        };
+        let mut af = HybridAfController::from_profile(&prof, Some(eeprom));
+        assert!(
+            af.calibration().hyperfocal_dac() < 200,
+            "hyperfocal must be near infinity (~168..185), not 50cm middle_dac=260"
+        );
+        let mut pos = af.trigger();
+        for _ in 0..120 {
+            if let Some(next) = af.step_frame(0.0, 0.05) {
+                pos = next;
+            }
+            if af.is_locked() {
+                break;
+            }
+        }
+        assert!(af.is_locked());
+        assert_eq!(pos, af.calibration().hyperfocal_dac());
     }
 }

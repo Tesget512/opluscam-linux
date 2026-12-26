@@ -11,7 +11,8 @@
 //!   close) when switching to non-OIS lenses (`rear_ultrawide`, `rear_microscope`, `front_main`)
 //!   or exiting the app, ensuring zero idle SLPI/PMIC power draw.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -19,16 +20,126 @@ use std::thread::{self, JoinHandle};
 pub const QMI_SNS_CLIENT_SERVICE_ID: u32 = 400;
 /// QMI message ID for `SNS_CLIENT_REQ_V01`.
 pub const QMI_SNS_CLIENT_REQ_MSG_ID: u16 = 0x0020;
+/// `SNS_CLIENT_MSGID_SNS_CLIENT_DISABLE_REQ`: cleanly tears down SEE client stream.
+pub const SNS_CLIENT_MSGID_DISABLE_REQ: u32 = 10;
 /// `ois_system` (`slpi_ois` / `AKMOISMANAGER00Q`) SUID low 64 bits (`"AKMOISMA"` LE).
 pub const OIS_SYSTEM_SUID_LOW: u64 = 0x414d_5349_4f4d_4b41;
 /// `ois_system` (`slpi_ois` / `AKMOISMANAGER00Q`) SUID high 64 bits (`"NAGER00Q"` LE).
 pub const OIS_SYSTEM_SUID_HIGH: u64 = 0x5130_3052_4547_414e;
-/// `SNS_OIS_SYSTEM_MSGID_START`: enables 200 Hz AK7322C + BMI260 closed-loop OIS servo.
-pub const OIS_SYSTEM_MSGID_START: u32 = 514;
-/// `SNS_OIS_SYSTEM_MSGID_STOP`: cleanly stops OIS servo loop and releases actuator power.
-pub const OIS_SYSTEM_MSGID_STOP: u32 = 524;
-/// `SNS_OIS_SYSTEM_MSGID_DATA_EVENT`: 200 Hz telemetry indication `[gx_dps, gy_dps, gz, hall_x, hall_y]`.
+/// `SNS_OIS_SYSTEM_MSGID_START` (`0x20c`): starts 2 kHz AK7322C + BMI260 closed-loop OIS servo.
+pub const OIS_SYSTEM_MSGID_START: u32 = 524;
+/// `SNS_OIS_SYSTEM_MSGID_CONFIG` (`0x20d`): dynamically updates active OIS mode/params.
+pub const OIS_SYSTEM_MSGID_CONFIG: u32 = 525;
+/// `SNS_OIS_SYSTEM_MSGID_EXT` (`0x20e`): extended OIS command channel.
+pub const OIS_SYSTEM_MSGID_EXT: u32 = 526;
+/// `SNS_OIS_SYSTEM_EVENTS` (`0x401`): 200 Hz telemetry `[gx_dps, gy_dps, gz, hall_x, hall_y]`.
 pub const OIS_SYSTEM_EVENT_DATA: u32 = 1025;
+
+/// Stock `sns_ois_system` actuator stabilization mode (`sns_oisparams_config` field `#1`).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OisMode {
+    /// Hold lens centered without active gyro tracking.
+    Centering = 0,
+    /// High-gain handheld photo / low-light still stabilization.
+    #[default]
+    Still = 1,
+    /// Smooth video panning stabilization (reduced snap-back during pans).
+    Movie = 2,
+}
+
+impl OisMode {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Centering,
+            2 => Self::Movie,
+            _ => Self::Still,
+        }
+    }
+}
+
+/// Factory per-unit AK7322C + BMI260 OIS calibration loaded from
+/// `/run/persist/camera/mas_calibration.txt` (or `/mnt/vendor/persist/camera/mas_calibration.txt`).
+///
+/// Format verified against stock `camera.qcom.so` `InitOISParams`:
+/// 7 NUL/whitespace-separated signed integers `[gain_x, gain_y, delay_x, delay_y, off_x, off_y, off_z]`,
+/// where `gain = 10000` represents `1.0000x` unit servo gain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OisFactoryCalib {
+    pub gain_x: i32,
+    pub gain_y: i32,
+    pub delay_x: i32,
+    pub delay_y: i32,
+    pub offset_x: i32,
+    pub offset_y: i32,
+    pub offset_z: i32,
+}
+
+impl Default for OisFactoryCalib {
+    fn default() -> Self {
+        Self {
+            gain_x: 10_000,
+            gain_y: 10_000,
+            delay_x: 10,
+            delay_y: 10,
+            offset_x: 0,
+            offset_y: 0,
+            offset_z: 0,
+        }
+    }
+}
+
+impl OisFactoryCalib {
+    /// Parses NUL- or whitespace-delimited integers from `mas_calibration.txt` bytes.
+    pub fn parse_bytes(raw: &[u8]) -> Option<Self> {
+        let mut vals = Vec::with_capacity(7);
+        for tok in raw.split(|&b| b == 0 || b.is_ascii_whitespace() || b == b',') {
+            if tok.is_empty() {
+                continue;
+            }
+            let s = std::str::from_utf8(tok).ok()?;
+            if let Ok(v) = s.parse::<i32>() {
+                vals.push(v);
+                if vals.len() == 7 {
+                    break;
+                }
+            }
+        }
+        if vals.len() < 4 {
+            return None;
+        }
+        let gain_x = vals[0];
+        let gain_y = vals[1];
+        if !(1_000..=50_000).contains(&gain_x) || !(1_000..=50_000).contains(&gain_y) {
+            return None;
+        }
+        Some(Self {
+            gain_x,
+            gain_y,
+            delay_x: vals[2],
+            delay_y: vals[3],
+            offset_x: vals.get(4).copied().unwrap_or(0),
+            offset_y: vals.get(5).copied().unwrap_or(0),
+            offset_z: vals.get(6).copied().unwrap_or(0),
+        })
+    }
+
+    /// Loads per-unit OIS calibration from persist storage, falling back to nominal 1.0x gain.
+    pub fn load_or_default() -> Self {
+        const PATHS: [&str; 2] = [
+            "/run/persist/camera/mas_calibration.txt",
+            "/mnt/vendor/persist/camera/mas_calibration.txt",
+        ];
+        for path in PATHS {
+            if let Ok(bytes) = std::fs::read(Path::new(path)) {
+                if let Some(cal) = Self::parse_bytes(&bytes) {
+                    return cal;
+                }
+            }
+        }
+        Self::default()
+    }
+}
 
 /// Live telemetry reported by SLPI `sns_ois_system` (`AKMOISMANAGER00Q`) at 200 Hz.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -84,8 +195,52 @@ fn pb_field_bytes(out: &mut Vec<u8>, field_num: u32, data: &[u8]) {
     out.extend_from_slice(data);
 }
 
+fn pb_field_int32(out: &mut Vec<u8>, field_num: u32, val: i32) {
+    pb_varint(out, (field_num as u64) << 3);
+    // Protobuf wire format sign-extends negative int32 to 64-bit two's complement varint.
+    pb_varint(out, val as i64 as u64);
+}
+
+/// Encodes the 24 required `int32` fields of stock `sns_oisparams_config`
+/// (`libsnsapi.so` + `camera.qcom.so` `OisStart` / `CONFIG`) so SLPI `AKMOISMANAGER00Q`
+/// engages active AK7322C closed-loop optical stabilization with factory gain/delay/offset.
+pub fn encode_ois_params_config(mode: OisMode, calib: &OisFactoryCalib, af_code: i32) -> Vec<u8> {
+    let fields: [i32; 24] = [
+        mode as i32,    // #1  mode (0=Center, 1=Still, 2=Movie)
+        2000,           // #2  work_frequency (2000 Hz closed-loop servo)
+        0,              // #3  reserved / ext_param
+        0,              // #4  reserved / af_mode
+        0,              // #5  reserved
+        calib.gain_x,   // #6  gain_x (10000 = 1.0x from mas_calibration.txt)
+        calib.gain_y,   // #7  gain_y (10000 = 1.0x from mas_calibration.txt)
+        calib.delay_x,  // #8  delay_x
+        calib.delay_y,  // #9  delay_y
+        calib.offset_x, // #10 gyro offset_x
+        calib.offset_y, // #11 gyro offset_y
+        calib.offset_z, // #12 gyro offset_z
+        af_code,        // #13 distance / af_code
+        200,            // #14 report_frequency (200 Hz telemetry)
+        2,              // #15 ois_algo_vendor (2 = OPPO/AKM mvg_fusion)
+        0,              // #16 ois_gyro_direction
+        0,              // #17 pulse_type
+        0,              // #18 pulse_gpio_num
+        10,             // #19 default_sth
+        9,              // #20 m_sth
+        6,              // #21 t_sth
+        6,              // #22 s_sth
+        1,              // #23 use_ocs (Optical Center Shift compensation)
+        0,              // #24 gyrodev_id (0 = BMI260)
+    ];
+    let mut out = Vec::with_capacity(96);
+    for (idx, &val) in fields.iter().enumerate() {
+        pb_field_int32(&mut out, (idx + 1) as u32, val);
+    }
+    out
+}
+
 /// Builds a complete QMI `SNS_CLIENT_REQ_V01` (`0x0020`) packet targeting `ois_system`
-/// (`AKMOISMANAGER00Q`) with the given SEE `msg_id` (`514` = start, `524` = stop).
+/// (`AKMOISMANAGER00Q`) with the given SEE `msg_id` (`524` = start, `525` = config,
+/// `10` = disable client).
 pub fn build_ois_qmi_request(txn_id: u16, msg_id: u32, payload: Option<&[u8]>) -> Vec<u8> {
     let mut suid = Vec::with_capacity(18);
     pb_field_fixed64(&mut suid, 1, OIS_SYSTEM_SUID_LOW);
@@ -200,8 +355,10 @@ pub fn decode_ois_qmi_indication(raw: &[u8]) -> Option<DecodedOisSample> {
     }
     let payload = pb_payload?;
 
-    // Parse sns_client_event_msg: field 2 (bytes) = sns_client_event
+    // Parse sns_client_event_msg: field 2 (bytes) = sns_client_event.
+    // Keep the latest sample when SLPI batches multiple events into a single QMI indication.
     let mut p = 0usize;
+    let mut latest: Option<DecodedOisSample> = None;
     while p < payload.len() {
         let tag = read_pb_varint(payload, &mut p)?;
         let fnum = (tag >> 3) as u32;
@@ -209,18 +366,18 @@ pub fn decode_ois_qmi_indication(raw: &[u8]) -> Option<DecodedOisSample> {
         if fnum == 2 && wire == 2 {
             let len = read_pb_varint(payload, &mut p)? as usize;
             if p + len > payload.len() {
-                return None;
+                return latest;
             }
             let ev = &payload[p..p + len];
             p += len;
             if let Some(sample) = decode_ois_event_msg(ev) {
-                return Some(sample);
+                latest = Some(sample);
             }
         } else if !skip_pb_field(payload, &mut p, wire) {
-            return None;
+            return latest;
         }
     }
-    None
+    latest
 }
 
 fn decode_ois_event_msg(ev: &[u8]) -> Option<DecodedOisSample> {
@@ -330,6 +487,7 @@ fn decode_ois_event_msg(ev: &[u8]) -> Option<DecodedOisSample> {
 /// `AF_QIPCRTR` or SLPI Service `400` is unavailable.
 pub struct QrtrOisController {
     enabled: bool,
+    desired_mode: Arc<AtomicU8>,
     stop_flag: Arc<AtomicBool>,
     telemetry: Arc<Mutex<OisTelemetry>>,
     worker: Option<JoinHandle<()>>,
@@ -345,6 +503,7 @@ impl QrtrOisController {
     pub fn new() -> Self {
         Self {
             enabled: false,
+            desired_mode: Arc::new(AtomicU8::new(OisMode::Still as u8)),
             stop_flag: Arc::new(AtomicBool::new(false)),
             telemetry: Arc::new(Mutex::new(OisTelemetry::default())),
             worker: None,
@@ -366,6 +525,12 @@ impl QrtrOisController {
         self.enabled = enable;
     }
 
+    /// Selects active OIS servo profile (`Still` for Photo/Night, `Movie` for Video).
+    /// When the worker is already running, dispatches `SNS_OIS_SYSTEM_MSGID_CONFIG (525)` live.
+    pub fn set_mode(&mut self, mode: OisMode) {
+        self.desired_mode.store(mode as u8, Ordering::Relaxed);
+    }
+
     pub fn is_enabled(&self) -> bool {
         self.enabled
     }
@@ -384,10 +549,11 @@ impl QrtrOisController {
         #[cfg(target_os = "linux")]
         {
             let stop = Arc::clone(&self.stop_flag);
+            let mode = Arc::clone(&self.desired_mode);
             let telem = Arc::clone(&self.telemetry);
             self.worker = thread::Builder::new()
                 .name("ois-qrtr-loop".into())
-                .spawn(move || linux_impl::run_ois_loop(stop, telem))
+                .spawn(move || linux_impl::run_ois_loop(stop, mode, telem))
                 .ok();
         }
     }
@@ -522,7 +688,11 @@ mod linux_impl {
         (9, 12)
     }
 
-    pub fn run_ois_loop(stop: Arc<AtomicBool>, telemetry: Arc<Mutex<OisTelemetry>>) {
+    pub fn run_ois_loop(
+        stop: Arc<AtomicBool>,
+        desired_mode: Arc<AtomicU8>,
+        telemetry: Arc<Mutex<OisTelemetry>>,
+    ) {
         let fd = unsafe { libc::socket(AF_QIPCRTR, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
         if fd < 0 {
             return;
@@ -536,7 +706,11 @@ mod linux_impl {
             sq_port: port,
         };
 
-        let start_pkt = build_ois_qmi_request(1, OIS_SYSTEM_MSGID_START, None);
+        let calib = OisFactoryCalib::load_or_default();
+        let mut active_mode = OisMode::from_u8(desired_mode.load(Ordering::Relaxed));
+        let start_payload = encode_ois_params_config(active_mode, &calib, 0);
+        let mut txn_id: u16 = 1;
+        let start_pkt = build_ois_qmi_request(txn_id, OIS_SYSTEM_MSGID_START, Some(&start_payload));
         let sent = unsafe {
             libc::sendto(
                 fd,
@@ -552,12 +726,45 @@ mod linux_impl {
             return;
         }
 
+        // Also send an explicit CONFIG(525) immediately so if SLPI already kept an
+        // existing ois_system instance running, factory gain/mode take effect at once.
+        txn_id = txn_id.wrapping_add(1).max(1);
+        let cfg_pkt = build_ois_qmi_request(txn_id, OIS_SYSTEM_MSGID_CONFIG, Some(&start_payload));
+        unsafe {
+            let _ = libc::sendto(
+                fd,
+                cfg_pkt.as_ptr().cast::<libc::c_void>(),
+                cfg_pkt.len(),
+                0,
+                (&dst as *const SockAddrQrtr).cast::<libc::sockaddr>(),
+                mem::size_of::<SockAddrQrtr>() as libc::socklen_t,
+            );
+        }
+
         let mut buf = vec![0u8; 4096];
         let mut prev_ts: Option<u64> = None;
         let mut ema_rate_hz = 0.0f32;
         let mut samples = 0u64;
 
         while !stop.load(Ordering::Relaxed) {
+            let next_mode = OisMode::from_u8(desired_mode.load(Ordering::Relaxed));
+            if next_mode != active_mode {
+                active_mode = next_mode;
+                txn_id = txn_id.wrapping_add(1).max(1);
+                let pl = encode_ois_params_config(active_mode, &calib, 0);
+                let pkt = build_ois_qmi_request(txn_id, OIS_SYSTEM_MSGID_CONFIG, Some(&pl));
+                unsafe {
+                    let _ = libc::sendto(
+                        fd,
+                        pkt.as_ptr().cast::<libc::c_void>(),
+                        pkt.len(),
+                        0,
+                        (&dst as *const SockAddrQrtr).cast::<libc::sockaddr>(),
+                        mem::size_of::<SockAddrQrtr>() as libc::socklen_t,
+                    );
+                }
+            }
+
             let mut pfd = libc::pollfd {
                 fd,
                 events: libc::POLLIN,
@@ -609,8 +816,9 @@ mod linux_impl {
             }
         }
 
-        // Cleanly stop OIS servo before closing QRTR socket (releases SLPI & PMIC rail).
-        let stop_pkt = build_ois_qmi_request(2, OIS_SYSTEM_MSGID_STOP, None);
+        // Cleanly disable SEE client stream before closing QRTR socket (releases SLPI & PMIC rail).
+        txn_id = txn_id.wrapping_add(1).max(1);
+        let stop_pkt = build_ois_qmi_request(txn_id, SNS_CLIENT_MSGID_DISABLE_REQ, None);
         unsafe {
             let _ = libc::sendto(
                 fd,
@@ -630,8 +838,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn qmi_ois_start_packet_encodes_suid_and_fixed32_msgid() {
-        let pkt = build_ois_qmi_request(1, OIS_SYSTEM_MSGID_START, None);
+    fn qmi_ois_start_packet_encodes_suid_24fields_and_msgid_524() {
+        let cal = OisFactoryCalib::parse_bytes(b"10000\010000\010\010\0-16\06\00\00\0")
+            .expect("must parse RMX3301 mas_calibration.txt");
+        assert_eq!(cal.gain_x, 10_000);
+        assert_eq!(cal.gain_y, 10_000);
+        assert_eq!(cal.delay_x, 10);
+        assert_eq!(cal.offset_x, -16);
+        assert_eq!(cal.offset_y, 6);
+
+        let pl = encode_ois_params_config(OisMode::Still, &cal, 0);
+        // Verify all 24 required int32 fields (#1..#24) decode cleanly from protobuf payload.
+        let mut pos = 0usize;
+        let mut count = 0u32;
+        while pos < pl.len() {
+            let tag = read_pb_varint(&pl, &mut pos).expect("tag");
+            let fnum = (tag >> 3) as u32;
+            let wire = (tag & 7) as u32;
+            assert_eq!(wire, 0);
+            let _val = read_pb_varint(&pl, &mut pos).expect("val");
+            count += 1;
+            assert_eq!(fnum, count);
+        }
+        assert_eq!(count, 24);
+
+        let pkt = build_ois_qmi_request(1, OIS_SYSTEM_MSGID_START, Some(&pl));
         // QMI request flag=0x00, txn=1, msg_id=0x0020
         assert_eq!(pkt[0], 0x00);
         assert_eq!(u16::from_le_bytes([pkt[1], pkt[2]]), 1);
@@ -639,8 +870,8 @@ mod tests {
         // Contains ASCII SUID "AKMOISMANAGER00Q"
         assert!(pkt.windows(8).any(|w| w == b"AKMOISMA"));
         assert!(pkt.windows(8).any(|w| w == b"NAGER00Q"));
-        // Contains fixed32 field 2 (tag 0x15) with value 514 (0x00000202)
-        let needle = [0x15, 0x02, 0x02, 0x00, 0x00];
+        // Contains fixed32 field 2 (tag 0x15) with value 524 (0x0000020c)
+        let needle = [0x15, 0x0c, 0x02, 0x00, 0x00];
         assert!(pkt.windows(needle.len()).any(|w| w == needle));
     }
 
