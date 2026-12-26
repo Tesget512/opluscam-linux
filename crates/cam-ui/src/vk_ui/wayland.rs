@@ -1,8 +1,8 @@
 //! Native Pure-Rust Wayland Client Window for `com.opluscam.linux` (`deniald` / wlroots).
 //!
 //! Zero GTK / Cairo / X11 dependencies: speaks directly to `wl_compositor`, `xdg_wm_base`,
-//! `wp_fractional_scale_manager_v1`, `wp_viewporter`, `wl_seat` (`wl_touch` + `wl_pointer`
-//! + `wl_keyboard`), and `wl_surface.frame` (120 Hz LTPO OLED vblank pacing), exposing raw
+//! `wp_fractional_scale_manager_v1`, `wp_viewporter`, `wl_seat` (`wl_touch`, `wl_pointer`,
+//! `wl_keyboard`), and `wl_surface.frame` (120 Hz LTPO OLED vblank pacing), exposing raw
 //! `wl_display` / `wl_surface` pointers directly to `ash::khr::wayland_surface`.
 
 use std::collections::HashMap;
@@ -596,10 +596,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WlState {
                 }
             }
             wl_pointer::Event::Button {
-                button,
+                button: 272,
                 state: WEnum::Value(bstate),
                 ..
-            } if button == 272 => {
+            } => {
                 // BTN_LEFT
                 let (px, py) = state.pointer_xy;
                 match bstate {
@@ -611,11 +611,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WlState {
                             y: py,
                         });
                     }
-                    wl_pointer::ButtonState::Released => {
-                        if state.pointer_down {
-                            state.pointer_down = false;
-                            state.pending_events.push(InputEvent::TouchUp { id: -100 });
-                        }
+                    wl_pointer::ButtonState::Released if state.pointer_down => {
+                        state.pointer_down = false;
+                        state.pending_events.push(InputEvent::TouchUp { id: -100 });
                     }
                     _ => {}
                 }

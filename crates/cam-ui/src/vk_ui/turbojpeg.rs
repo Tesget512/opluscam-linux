@@ -4,7 +4,7 @@
 //! 12.5MP JPEGs down to screen resolution in ~10-15 ms with zero C link-time dependency),
 //! transparently falling back to `zune-jpeg` when `libturbojpeg` is unavailable.
 
-use std::ffi::{c_char, c_int, c_uchar, c_ulong, c_void, CStr};
+use std::ffi::{c_char, c_int, c_uchar, c_ulong, c_void};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -430,9 +430,4 @@ pub fn decode_media_thumb(path: &Path, is_video: bool, thumb_px: u32) -> Option<
 #[allow(dead_code)]
 pub fn turbojpeg_available() -> bool {
     turbojpeg_api().is_some()
-}
-
-#[allow(dead_code)]
-fn _keep_cstr_import() {
-    let _ = CStr::from_bytes_with_nul(b"\0");
 }

@@ -266,6 +266,12 @@ impl DrawList {
     }
 }
 
+impl Default for DrawList {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 // ============================================================================
 // Dynamic CJK + Latin GPU Glyph Atlas (`ab_glyph`, zero FreeType/Pango deps)
 // ============================================================================
@@ -360,12 +366,10 @@ impl GlyphAtlas {
                 }
             }
         }
-        let font_idx = chosen_font_idx.or_else(|| {
-            if self.fonts_data.is_empty() {
-                None
-            } else {
-                Some(0)
-            }
+        let font_idx = chosen_font_idx.or(if self.fonts_data.is_empty() {
+            None
+        } else {
+            Some(0)
         })?;
         let font = FontRef::try_from_slice(&self.fonts_data[font_idx]).ok()?;
         let scaled = font.as_scaled(PxScale::from(key_px as f32));
