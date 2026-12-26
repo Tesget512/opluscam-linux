@@ -4741,8 +4741,11 @@ fn run_app_internal(profile: DeviceProfile, snapshot_dir: Option<PathBuf>) -> gl
                                 }
                                 if frame.recording {
                                     let s = frame.rec_elapsed_secs;
-                                    rec_timer_ctrl
-                                        .set_text(&format!("● {:02}:{:02}", s / 60, s % 60));
+                                    rec_timer_ctrl.set_text(&format!(
+                                        "● {:02}:{:02}",
+                                        s / 60,
+                                        s % 60
+                                    ));
                                 }
                             }
                         }
