@@ -67,6 +67,37 @@ fn main() -> ExitCode {
         };
     }
 
+    #[cfg(feature = "vk-ui")]
+    {
+        if args.iter().any(|a| a == "--verify-vk-ui") {
+            return match cam_ui::vk_ui::gfx::compile_ui_wgsl_to_spirv() {
+                Ok(spv) => {
+                    println!(
+                        "{APPLICATION_ID}: native Wayland+Vulkan UI self-test OK (spv_words={}, turbojpeg={})",
+                        spv.len(),
+                        cam_ui::vk_ui::turbojpeg::turbojpeg_available()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{APPLICATION_ID}: verify-vk-ui failed: {e}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        if !args.iter().any(|a| a == "--headless-selftest")
+            && !args.iter().any(|a| a == "--gtk-legacy")
+        {
+            return match cam_ui::vk_ui::run_vk_application(profile) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("{APPLICATION_ID}: native Wayland+Vulkan UI failed: {e}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+    }
+
     #[cfg(feature = "gtk-ui")]
     {
         if args.iter().any(|a| a == "--verify-preview") {

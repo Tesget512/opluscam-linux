@@ -1,7 +1,7 @@
-//! Wayland mobile UI (`com.opluscam.linux`, GTK4 >= 4.14 + libadwaita) with
-//! 1:1 Realme UI / OplusCamera layout, Vulkan Compute GPU-ISP, DMA-BUF modifier
-//! negotiation, automatic CPU fallback, live SM8450 hardware runner, and
-//! `org.steinerd` horizon-level orientation tracking.
+//! Mobile camera UI (`com.opluscam.linux`) featuring a zero-GTK Pure-Rust Native
+//! Wayland + Vulkan 120fps frontend (`vk-ui`, default on Realme GT2 Pro), optional
+//! legacy GTK4 frontend (`gtk-ui`), Vulkan Compute GPU-ISP, DMA-BUF zero-copy
+//! viewfinder, 200 Hz SLPI OIS, and `org.steinerd` orientation tracking.
 
 pub mod controller;
 #[cfg(feature = "gtk-ui")]
@@ -16,6 +16,8 @@ pub mod overlay_draw;
 pub mod sensor_level;
 pub mod state;
 pub mod viewfinder;
+#[cfg(feature = "vk-ui")]
+pub mod vk_ui;
 
 pub const APPLICATION_ID: &str = cam_core::APP_ID;
 
